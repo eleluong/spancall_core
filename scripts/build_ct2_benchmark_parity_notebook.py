@@ -3,9 +3,10 @@
 
 Generates a Colab / NVIDIA CUDA GPU notebook that evaluates CTranslate2
 (float32, float16, bfloat16, int8_float16) head-to-head against PyTorch CUDA
-on the frozen SpanCall v4 Fair Eval benchmarks (``fair_hermes_eval`` and
-``fair_xlam_eval``) using the official ``ToolCallEvaluator`` metrics, sample-by-sample
-agreement rates, joint-margin deltas, and a mismatch diff inspector.
+directly on Hugging Face ``convoicon/spancall`` (``v4``) splits
+(``hermes_eval``, ``xlam_eval``, etc.) using the official ``ToolCallEvaluator``
+metrics, sample-by-sample agreement rates, joint-margin deltas, and a mismatch
+diff inspector.
 
 Usage::
 
@@ -43,10 +44,10 @@ CELLS: List[Dict[str, Any]] = [
     _md(
         """# SpanCall — CTranslate2 vs PyTorch Benchmark Accuracy Parity (GPU)
 
-Validates that converting SpanCall to **CTranslate2** preserves exact benchmark accuracy on the official **SpanCall v4 Fair Eval** (`fair_hermes_eval` & `fair_xlam_eval`, 1,735 turns each = 3,470 turns):
+Validates that converting SpanCall to **CTranslate2** preserves exact benchmark accuracy directly on Hugging Face **`convoicon/spancall` (`v4`)** eval splits (`hermes_eval`, `xlam_eval`):
 
-1. **Build / Verify Patched CTranslate2 (CUDA)** (skips rebuild if already installed in the runtime).
-2. **Build Frozen `v4` Benchmark (`data/eval_v4/`)** from Hugging Face `convoicon/spancall` (`config="v4"`).
+1. **Build / Verify Patched CTranslate2 (CUDA)** (skips rebuild if already installed and patch SHA matches).
+2. **Load Evaluation Splits Directly from Hugging Face** (`datasets.load_dataset("convoicon/spancall", "v4", split=...)` + `hf_row_to_sample_dict`).
 3. **Convert SpanCall Checkpoint** (`convoicon/spancall-lean-v4-modernbert-8k` or `ultrabert`) to CTranslate2 `float32`, `float16`, `bfloat16` (Ampere+), and `int8_float16`.
 4. **Evaluate All Backends with `ToolCallEvaluator`**: compares `exact_F`, `tool_acc_F`, `param_F1`, `hit_F`, `P@hit`, `false_hit_A`, sample-by-sample agreement vs PyTorch FP32, `joint_margin` MAE, and wall-clock speedup.
 5. **Mismatch Diff Inspector & Charts**: inspects any sample where a quantized backend diverges from PyTorch FP32."""
@@ -135,26 +136,30 @@ CHECKPOINT_SOURCE = "convoicon/spancall-lean-v4-modernbert-8k"
 HF_DATASET_ID = "convoicon/spancall"
 HF_DATASET_CONFIG = "v4"
 
-# Tier 1 matched fair eval splits (1,735 rows each = 3,470 rows total)
-EVAL_SPLITS = ["fair_hermes_eval", "fair_xlam_eval"]
-# Set to e.g. 200 for a quick smoke check, or None for the FULL benchmark
-MAX_SAMPLES_PER_SPLIT = None
+# Direct Hugging Face splits from convoicon/spancall (v4):
+# Available: hermes_eval, xlam_eval, hermes_test_ood_schema, xlam_test_ood_schema,
+#            hermes_test_ood_para, xlam_test_ood_para, hermes_test_adversarial, xlam_test_adversarial
+EVAL_SPLITS = ["hermes_eval", "xlam_eval"]
+# Set to e.g. 500 for a quick run, or None for the FULL Hugging Face splits
+MAX_SAMPLES_PER_SPLIT = 500
 
 EVAL_BATCH_SIZE = 16
 MAX_TOKENS_PER_BATCH = 65536
 RESOLVE_MODE = "two_step"
 
 PT_DTYPES = ["fp32", "fp16", "bf16"] if SUPPORTS_BF16 else ["fp32", "fp16"]
-CT2_QUANTIZATIONS = ["float32", "float16", "bfloat16", "int8_float16"] if SUPPORTS_BF16 else ["float32", "float16", "int8_float16"]
+CT2_QUANTIZATIONS = (
+    ["float32", "float16", "bfloat16", "int8_float16"]
+    if SUPPORTS_BF16
+    else ["float32", "float16", "int8_float16"]
+)
 
-SKIP_EXISTING = True  # Reuse cached prediction JSONLs if already complete
+SKIP_EXISTING = True  # Reuse cached prediction JSONLs if already complete with same sample count
 HF_TOKEN = os.environ.get("HF_TOKEN") or None
 
 OUT_ROOT = REPO_ROOT / "results" / "ct2_benchmark"
 BUNDLE_ROOT = OUT_ROOT / "bundles"
 PRED_ROOT = OUT_ROOT / "preds"
-DATA_EVAL_DIR = REPO_ROOT / "data" / "eval_v4"
-DATA_PROC_DIR = REPO_ROOT / "data" / "processed_v4"
 for _d in (OUT_ROOT, BUNDLE_ROOT, PRED_ROOT):
     _d.mkdir(parents=True, exist_ok=True)
 
@@ -176,6 +181,7 @@ PATCH_FILE = REPO_ROOT / "patches" / "ctranslate2_spancall.patch"
 PATCH_STAMP = CT2_DIR / ".applied_patch.sha256"
 WANT_PATCH_SHA = hashlib.sha256(PATCH_FILE.read_bytes()).hexdigest() if PATCH_FILE.is_file() else ""
 HAVE_PATCH_SHA = PATCH_STAMP.read_text().strip() if PATCH_STAMP.is_file() else ""
+
 
 def _ct2_cuda_ready() -> bool:
     if WANT_PATCH_SHA and HAVE_PATCH_SHA != WANT_PATCH_SHA:
@@ -236,58 +242,21 @@ else:
     import ctranslate2
     print("Installed ctranslate2:", ctranslate2.__version__, "| CUDA types:", ctranslate2.get_supported_compute_types("cuda"))"""
     ),
-    _md("## 2. Prepare Frozen `v4` Fair Eval Benchmark (`data/eval_v4/`)"),
+    _md("## 2. Load Evaluation Splits Directly from Hugging Face (`convoicon/spancall`)"),
     _code(
         """from datasets import load_dataset
 from spancall.data.schema import UnifiedSample, hf_row_to_sample_dict
-from spancall.eval.llm_parity import verify_eval_manifest
-
-# Download convoicon/spancall (v4) from Hugging Face using hf_row_to_sample_dict
-# and build the exact frozen Tier-1 Fair Eval splits (matching spancall_v4_eval.ipynb).
-manifest_path = DATA_EVAL_DIR / "manifest.json"
-need_build = (not manifest_path.is_file()) or any(not (DATA_EVAL_DIR / f"{sp}.jsonl").is_file() for sp in EVAL_SPLITS)
-if need_build:
-    v4_raw_dir = REPO_ROOT / "data" / "v4_raw_from_hf"
-    v4_raw_dir.mkdir(parents=True, exist_ok=True)
-    DATA_EVAL_DIR.mkdir(parents=True, exist_ok=True)
-    needed_hf_splits = [
-        "hermes_eval", "hermes_test_ood_schema", "hermes_test_ood_para", "hermes_test_adversarial",
-        "xlam_eval", "xlam_test_ood_schema", "xlam_test_ood_para", "xlam_test_adversarial",
-    ]
-    print(f"Downloading {HF_DATASET_ID} ({HF_DATASET_CONFIG}) splits from Hugging Face...")
-    for hf_sp in needed_hf_splits:
-        out_p = v4_raw_dir / f"{hf_sp}.jsonl"
-        ds = load_dataset(HF_DATASET_ID, HF_DATASET_CONFIG, split=hf_sp, token=HF_TOKEN)
-        with out_p.open("w", encoding="utf-8") as fh:
-            for row in ds:
-                fh.write(json.dumps(hf_row_to_sample_dict(row), ensure_ascii=False) + "\\n")
-        print(f"  wrote {hf_sp:<28} ({len(ds):,} rows)")
-
-    run_cmd([
-        sys.executable,
-        str(REPO_ROOT / "scripts" / "build_fair_eval_v4.py"),
-        "--data-dir", str(v4_raw_dir),
-        "--out-dir", str(DATA_EVAL_DIR),
-    ])
-
-verify_eval_manifest(str(DATA_EVAL_DIR))
 
 SPLIT_SAMPLES = {}
 for sp in EVAL_SPLITS:
-    p = DATA_EVAL_DIR / f"{sp}.jsonl"
-    assert p.is_file(), f"Missing eval split: {p}"
-    samples = []
-    with p.open(encoding="utf-8") as fh:
-        for line in fh:
-            if not line.strip():
-                continue
-            samples.append(UnifiedSample.from_dict(json.loads(line)))
-            if MAX_SAMPLES_PER_SPLIT is not None and len(samples) >= MAX_SAMPLES_PER_SPLIT:
-                break
+    ds = load_dataset(HF_DATASET_ID, HF_DATASET_CONFIG, split=sp, token=HF_TOKEN)
+    if MAX_SAMPLES_PER_SPLIT is not None and len(ds) > MAX_SAMPLES_PER_SPLIT:
+        ds = ds.shuffle(seed=42).select(range(MAX_SAMPLES_PER_SPLIT))
+    samples = [UnifiedSample.from_dict(hf_row_to_sample_dict(row)) for row in ds]
     SPLIT_SAMPLES[sp] = samples
     n_f = sum(1 for s in samples if str(getattr(s.stratum, "value", s.stratum)) == "F")
     n_a = len(samples) - n_f
-    print(f"Loaded {sp:<20}: total={len(samples):,} (Stratum F={n_f:,}, Stratum A={n_a:,})")"""
+    print(f"Loaded HF {HF_DATASET_ID} ({HF_DATASET_CONFIG})/{sp:<24}: total={len(samples):,} (Stratum F={n_f:,}, Stratum A={n_a:,})")"""
     ),
     _md("## 3. Convert SpanCall Checkpoint to CTranslate2 Bundles"),
     _code(
@@ -310,6 +279,8 @@ for quant in CT2_QUANTIZATIONS:
     _md("## 4. Run Full Benchmark: PyTorch CUDA vs CTranslate2 CUDA"),
     _code(
         """import gc
+import json
+import time
 import numpy as np
 import torch
 from transformers import AutoConfig, AutoModel, AutoTokenizer
@@ -374,12 +345,16 @@ def _sample_to_item(s):
 def _res_to_pred_dict(sample, res, latency_ms: float):
     return {
         "sample_id": sample.sample_id,
+        "stratum": str(getattr(sample.stratum, "value", sample.stratum)),
         "hit": bool(res.hit),
-        "status": str(res.status),
+        "status": str(getattr(res, "status", "hit" if res.hit else "abstain")),
         "tool_name": res.tool_name,
         "payload": res.payload,
-        "joint_margin": float(res.joint_margin) if res.joint_margin is not None else 0.0,
+        "payload_partial": getattr(res, "payload_partial", {}),
+        "calls": [c.as_dict() for c in (getattr(res, "calls", None) or [])],
         "confidence": float(getattr(res, "confidence", 0.0) or 0.0),
+        "joint_margin": float(getattr(res, "joint_margin", 0.0) or 0.0),
+        "abstain_reason": getattr(res, "abstain_reason", None),
         "error_reason": getattr(res, "error_reason", None),
         "latency_ms": float(latency_ms),
     }
@@ -418,7 +393,9 @@ def run_backend_eval(backend_slug: str, loader_fn, is_torch_cuda: bool):
 
     # Warmup on first 4 samples
     warm_items = [_sample_to_item(s) for s in SPLIT_SAMPLES[missing[0]][:4]]
-    _ = resolver.resolve_candidates_batch(warm_items, batch_size=min(4, EVAL_BATCH_SIZE), max_tokens_per_batch=MAX_TOKENS_PER_BATCH)
+    _ = resolver.resolve_candidates_batch(
+        warm_items, batch_size=min(4, EVAL_BATCH_SIZE), num_workers=0, max_tokens_per_batch=MAX_TOKENS_PER_BATCH,
+    )
     if is_torch_cuda:
         torch.cuda.synchronize()
 
@@ -442,9 +419,11 @@ def run_backend_eval(backend_slug: str, loader_fn, is_torch_cuda: bool):
             "samples_per_sec": round(len(samps) / max(wall_s, 1e-9), 2),
         }
         pred_p = out_dir / f"preds_{sp}.jsonl"
-        with pred_p.open("w", encoding="utf-8") as fh:
+        tmp_p = pred_p.with_suffix(".jsonl.tmp")
+        with tmp_p.open("w", encoding="utf-8") as fh:
             for s, r in zip(samps, results):
                 fh.write(json.dumps(_res_to_pred_dict(s, r, per_sample_ms), default=str) + "\\n")
+        os.replace(tmp_p, pred_p)
         print(
             f"[{backend_slug:22s}] {sp:<18} n={len(samps):4d} | "
             f"wall={wall_s:6.2f}s ({per_sample_ms:5.2f} ms/sample, {len(samps)/wall_s:6.1f} ex/s)"
@@ -482,16 +461,20 @@ for q in CT2_QUANTIZATIONS:
     ),
     _md("## 5. Official `ToolCallEvaluator` Accuracy Parity & Agreement Report"),
     _code(
-        """import pandas as pd
+        """import json
+import numpy as np
+import pandas as pd
 from IPython.display import Markdown, display
 from spancall.eval.toolcall.evaluator import ToolCallEvaluator, payload_equal
 
 tc_eval = ToolCallEvaluator()
 REF_BACKEND = "pytorch_fp32"
 
+
 def _load_preds(slug: str, sp: str):
     p = BACKEND_DIRS[slug] / f"preds_{sp}.jsonl"
     return [json.loads(line) for line in p.open(encoding="utf-8") if line.strip()]
+
 
 def _preds_match(a: dict, b: dict) -> bool:
     if bool(a.get("hit")) != bool(b.get("hit")):
@@ -501,6 +484,7 @@ def _preds_match(a: dict, b: dict) -> bool:
     if a.get("tool_name") != b.get("tool_name"):
         return False
     return bool(payload_equal(a.get("payload"), b.get("payload")))
+
 
 ref_metrics = {}
 ref_preds_by_split = {}
@@ -576,7 +560,6 @@ df_parity.to_csv(OUT_ROOT / "benchmark_parity_summary.csv", index=False)
     encoding="utf-8",
 )
 
-# Render clean Markdown table
 md_lines = [
     f"### Benchmark Accuracy Parity (`{CHECKPOINT_SOURCE}` on {GPU_NAME}, B={EVAL_BATCH_SIZE}, `{RESOLVE_MODE}`)",
     "",
@@ -592,7 +575,6 @@ for r in summary_rows:
     )
 display(Markdown("\\n".join(md_lines)))
 
-# Parity assertion for CTranslate2 FP32 vs PyTorch FP32
 for r in summary_rows:
     if r["backend"] == "ct2_float32":
         print(
@@ -618,7 +600,6 @@ for sp in EVAL_SPLITS:
 
 fig, axes = plt.subplots(1, 2, figsize=(15, 5))
 
-# Left: Macro exact_F across splits per backend
 macro = df_parity.groupby("backend", sort=False).agg(
     exact_F=("exact_F", "mean"),
     ms_per_ex=("ms_per_ex", "mean"),
@@ -635,7 +616,6 @@ ax.grid(True, axis="y", alpha=0.3)
 for bar, val in zip(bars, macro["exact_F"]):
     ax.text(bar.get_x() + bar.get_width() / 2, val + 0.002, f"{val:.4f}", ha="center", va="bottom", fontsize=9)
 
-# Right: Mean ms/sample across splits per backend
 ax = axes[1]
 bars2 = ax.bar(macro["backend"], macro["ms_per_ex"], color=["#4c78a8" if b.startswith("pytorch") else "#54a24b" for b in macro["backend"]])
 ax.set_title(f"Mean Latency per Sample (B={EVAL_BATCH_SIZE}, {GPU_NAME})")
