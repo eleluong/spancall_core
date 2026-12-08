@@ -263,7 +263,7 @@ if need_build:
     run_cmd([
         sys.executable,
         str(REPO_ROOT / "scripts" / "build_fair_eval_v4.py"),
-        "--processed-dir", str(DATA_PROC_DIR),
+        "--data-dir", str(DATA_PROC_DIR),
         "--out-dir", str(DATA_EVAL_DIR),
     ])
 
