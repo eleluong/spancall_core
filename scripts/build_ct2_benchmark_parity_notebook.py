@@ -101,10 +101,10 @@ CUDA_ARCH = f"{SM_MAJOR}.{SM_MINOR}"
 SUPPORTS_BF16 = SM_MAJOR >= 8
 print(f"PyTorch {torch.__version__} | GPU: {GPU_NAME} | SM {CUDA_ARCH} | BF16={SUPPORTS_BF16}")
 
-if not Path("spancall").is_dir():
-    if Path("/content/spancall_core/spancall").is_dir():
+if not Path("spancall/__init__.py").is_file():
+    if Path("/content/spancall_core/spancall/__init__.py").is_file():
         os.chdir("/content/spancall_core")
-    elif Path("/content/spancall/spancall").is_dir():
+    elif Path("/content/spancall/spancall/__init__.py").is_file():
         os.chdir("/content/spancall")
     else:
         target = Path("/content/spancall_core") if IS_COLAB else Path("spancall_core")
