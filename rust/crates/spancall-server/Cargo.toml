@@ -1,0 +1,28 @@
+[package]
+name = "spancall-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+cuda = ["spancall-model/cuda"]
+metal = ["spancall-model/metal"]
+accelerate = ["spancall-model/accelerate"]
+mkl = ["spancall-model/mkl"]
+flash-attn = ["spancall-model/flash-attn"]
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+hyper = "1"
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1"] }
+serde.workspace = true
+serde_json.workspace = true
+spancall-model = { path = "../spancall-model" }
+spancall-pipeline = { path = "../spancall-pipeline" }
+tokio.workspace = true
+tower = "0.5"
+tracing.workspace = true
+tracing-subscriber.workspace = true

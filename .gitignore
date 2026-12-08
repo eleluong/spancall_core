@@ -1,0 +1,142 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual Environments
+.venv/
+venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+.uv/
+
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+
+# Unit test & coverage
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+.nox/
+.tox/
+
+# Type checking & linting
+.mypy_cache/
+.ruff_cache/
+
+# Jupyter Notebooks & Colab
+.ipynb_checkpoints
+*-checkpoint.ipynb
+
+# Notebooks that REQUIRE external API keys / credentials (never committed):
+# they call an LLM API, push to the Hugging Face Hub, or log to W&B. Their
+# generators (scripts/build_*_notebook.py) ARE committed, so the content stays
+# version-controlled while the runnable, key-bearing artifact does not.
+notebooks/*_llm_*.ipynb
+notebooks/*_hf_push*.ipynb
+notebooks/*_agentic*.ipynb
+notebooks/spancall_lean_v3_train_eval.ipynb
+
+# W&B local run dirs / offline sync cache
+.jupyter/
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+*.sublime-workspace
+*.sublime-project
+
+# Operating System files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Model weights, checkpoints & artifacts
+checkpoints/
+weights/
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.onnx
+*.gguf
+
+# Rust / Cargo
+target/
+rust/target/
+**/*.rs.bk
+*.pdb
+
+# Parity / server runtime artifacts
+*.sock
+*.tmp
+*.bak
+results/rust_python_parity*/
+results/candle_*/
+results/fair_eval_rust_vs_py/
+results/*.tar.gz
+
+# ML Experiment Tracking & Logging
+wandb/
+runs/
+lightning_logs/
+tensorboard/
+logs/
+*.log
+
+# Data & datasets
+/data/
+*.parquet
+*.arrow
+
+# Caches & temporary data
+.cache/
+hf_cache/
+huggingface/
+
+
+# research_paper
+notebooks/spancall_lean_v3_*.ipynb
+scripts/build_lean_v3_*
+# ...but the builders themselves are the source of truth and ARE tracked, so the
+# notebook text stays reviewable. The generated .ipynb above is what we ignore.
+!scripts/build_lean_v3_2_train_eval_notebook.py
+!scripts/build_lean_v3_3_train_eval_notebook.py

@@ -1,0 +1,165 @@
+use candle_core::{DType, Device};
+use serde::{Deserialize, Serialize};
+
+fn default_head_dim() -> usize {
+    256
+}
+fn default_max_span_width() -> usize {
+    16
+}
+fn default_max_seq_len() -> usize {
+    8192
+}
+fn default_max_cands() -> Option<usize> {
+    // Matches LeanResolver.__init__ default (2048); never hardcode 1024 when absent.
+    Some(2048)
+}
+fn default_resolve_mode() -> String {
+    "two_step".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_max_calls() -> usize {
+    1
+}
+fn default_call_min_prob() -> f64 {
+    0.25
+}
+fn default_call_min_prob_ratio() -> f64 {
+    0.5
+}
+fn default_k_recent() -> usize {
+    32
+}
+fn default_context_budget_tokens() -> usize {
+    4096
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackboneKind {
+    ModernBert,
+    UltraBert,
+}
+
+impl BackboneKind {
+    /// Parses a backbone tag. Unknown tags are an error: silently defaulting a
+    /// typo'd `backbone_type` to ModernBERT would fail later with confusing
+    /// missing-tensor errors.
+    pub fn parse(s: &str) -> anyhow::Result<Self> {
+        let low = s.to_ascii_lowercase();
+        if low.contains("ultrabert") {
+            Ok(Self::UltraBert)
+        } else if low.contains("modernbert") || low.contains("modern-bert") {
+            Ok(Self::ModernBert)
+        } else {
+            anyhow::bail!(
+                "unknown backbone type '{s}'; expected a tag containing 'modernbert' or 'ultrabert'"
+            )
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolveConfig {
+    #[serde(default)]
+    pub backbone_type: Option<String>,
+    #[serde(default)]
+    pub backbone_name: String,
+    #[serde(default)]
+    pub hidden_dim: usize,
+    #[serde(default = "default_head_dim")]
+    pub head_dim: usize,
+    #[serde(default = "default_max_span_width")]
+    pub max_span_width: usize,
+    #[serde(default = "default_max_seq_len")]
+    pub max_seq_len: usize,
+    #[serde(default = "default_max_cands")]
+    pub max_cands: Option<usize>,
+    #[serde(default)]
+    pub min_joint_margin: Option<f64>,
+    #[serde(default = "default_resolve_mode")]
+    pub resolve_mode: String,
+    #[serde(default = "default_true")]
+    pub collapse_guard: bool,
+    #[serde(default = "default_true")]
+    pub prevent_param_collapse: bool,
+    #[serde(default)]
+    pub backbone_dtype: Option<String>,
+    #[serde(default)]
+    pub head_dtype: Option<String>,
+    #[serde(default)]
+    pub head_param_count: Option<usize>,
+    #[serde(default)]
+    pub template_stamp: Option<String>,
+    #[serde(default = "default_max_calls")]
+    pub max_calls: usize,
+    #[serde(default = "default_call_min_prob")]
+    pub call_min_prob: f64,
+    #[serde(default = "default_call_min_prob_ratio")]
+    pub call_min_prob_ratio: f64,
+    #[serde(default = "default_k_recent")]
+    pub k_recent: usize,
+    #[serde(default = "default_context_budget_tokens")]
+    pub context_budget_tokens: usize,
+    /// Token id used to right-pad shorter rows when batching several calls
+    /// through one backbone forward. `0` matches most HF checkpoint defaults.
+    #[serde(default)]
+    pub pad_token_id: u32,
+    /// Cap on `batch_rows × padded_len` for a single batched Step-2 forward.
+    #[serde(default = "default_max_tokens_per_batch")]
+    pub max_tokens_per_batch: usize,
+}
+
+fn default_max_tokens_per_batch() -> usize {
+    65_536
+}
+
+impl ResolveConfig {
+    pub fn backbone_kind(&self) -> anyhow::Result<BackboneKind> {
+        let tag = self
+            .backbone_type
+            .as_deref()
+            .unwrap_or(&self.backbone_name);
+        BackboneKind::parse(tag)
+    }
+}
+
+pub fn parse_dtype(spec: &str, device: &Device) -> anyhow::Result<DType> {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "fp32" | "float32" | "f32" => Ok(DType::F32),
+        "fp16" | "float16" | "f16" => Ok(DType::F16),
+        "bf16" | "bfloat16" => Ok(DType::BF16),
+        "auto" => {
+            if device.is_cuda() {
+                Ok(DType::BF16)
+            } else if device.is_metal() {
+                Ok(DType::F16)
+            } else {
+                Ok(DType::F32)
+            }
+        }
+        other => anyhow::bail!("Unsupported dtype '{other}'; expected auto|fp32|fp16|bf16"),
+    }
+}
+
+pub fn select_device(spec: &str) -> anyhow::Result<Device> {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "cpu" => Ok(Device::Cpu),
+        "cuda" => Ok(Device::new_cuda(0)?),
+        "metal" => Ok(Device::new_metal(0)?),
+        "auto" => {
+            #[cfg(feature = "cuda")]
+            if let Ok(d) = Device::new_cuda(0) {
+                return Ok(d);
+            }
+            #[cfg(feature = "metal")]
+            if let Ok(d) = Device::new_metal(0) {
+                return Ok(d);
+            }
+            Ok(Device::Cpu)
+        }
+        other => anyhow::bail!("Unsupported device '{other}'; expected auto|cpu|cuda|metal"),
+    }
+}
