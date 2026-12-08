@@ -212,9 +212,16 @@ env = dict(os.environ)
 env["CTRANSLATE2_ROOT"] = str(CT2_INSTALL)
 env["LD_LIBRARY_PATH"] = f"{CT2_INSTALL}/lib:" + env.get("LD_LIBRARY_PATH", "")
 run_cmd(
-    [sys.executable, "-m", "pip", "install", "--no-build-isolation", "--no-deps", "--force-reinstall", "-e", str(CT2_DIR / "python")],
+    [sys.executable, "-m", "pip", "install", "--no-build-isolation", "--no-deps", "--force-reinstall", str(CT2_DIR / "python")],
     env=env,
 )
+
+# Refresh import caches so the running Jupyter kernel sees the newly installed package immediately
+import importlib
+import site
+importlib.invalidate_caches()
+for _sp in site.getsitepackages():
+    site.addsitedir(_sp)
 
 # Verify CUDA backend
 import ctranslate2
