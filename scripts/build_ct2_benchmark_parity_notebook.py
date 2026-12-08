@@ -364,10 +364,10 @@ def _load_pytorch_cuda(source: str, dtype_str: str):
 
 def _sample_to_item(s):
     return {
-        "candidate_schemas": s.candidate_tools,
+        "candidate_schemas": s.tools,
         "utterance": s.utterance,
         "recent_context": s.recent_context,
-        "now": s.now,
+        "now": s.current_time_iso,
     }
 
 
@@ -397,7 +397,12 @@ def run_backend_eval(backend_slug: str, loader_fn, is_torch_cuda: bool):
     out_dir.mkdir(parents=True, exist_ok=True)
     missing = [
         sp for sp, samps in SPLIT_SAMPLES.items()
-        if not (SKIP_EXISTING and _count_lines(out_dir / f"preds_{sp}.jsonl") == len(samps))
+        if not (
+            SKIP_EXISTING
+            and len(samps) > 0
+            and (out_dir / f"preds_{sp}.jsonl").is_file()
+            and _count_lines(out_dir / f"preds_{sp}.jsonl") == len(samps)
+        )
     ]
     timing_path = out_dir / "timing.json"
     timings = json.loads(timing_path.read_text(encoding="utf-8")) if timing_path.is_file() else {}
