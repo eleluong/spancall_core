@@ -173,10 +173,89 @@ index a73b9c1..15fbac0 100644
          if merged_encoder_attention:
              self.merged_encoder_attention = True
 diff --git a/src/layers/attention.cc b/src/layers/attention.cc
-index 9fc1b66..c46703c 100644
+index 9fc1b66..dd7a5d2 100644
 --- a/src/layers/attention.cc
 +++ b/src/layers/attention.cc
-@@ -215,15 +215,21 @@ namespace ctranslate2 {
+@@ -8,9 +8,14 @@
+ 
+ #include <algorithm>
+ #include <cmath>
+-#include <numeric>
+ #include <cstdint>
++#include <deque>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <numeric>
+ #include <stdexcept>
++#include <tuple>
+ 
+ #include "dispatch.h"
+ #include "cpu/parallel.h"
+@@ -186,6 +191,62 @@ namespace ctranslate2 {
+       }
+     }
+ 
++    static std::shared_ptr<const StorageView>
++    get_bidirectional_sliding_window_bias(dim_t query_length,
++                                          dim_t key_length,
++                                          dim_t half_window,
++                                          DataType dtype,
++                                          Device device,
++                                          int device_index) {
++      using CacheKey = std::tuple<int, int, int, dim_t, dim_t, dim_t>;
++      static constexpr size_t kMaxCacheEntries = 32;
++      static std::mutex cache_mutex;
++      static std::map<CacheKey, std::shared_ptr<const StorageView>> cache_map;
++      static std::deque<CacheKey> cache_order;
++
++      const CacheKey key{
++        static_cast<int>(device),
++        device_index,
++        static_cast<int>(dtype),
++        query_length,
++        key_length,
++        half_window,
++      };
++      {
++        std::lock_guard<std::mutex> lock(cache_mutex);
++        auto it = cache_map.find(key);
++        if (it != cache_map.end())
++          return it->second;
++      }
++
++      const float neg_val = (dtype == DataType::FLOAT16) ? -1e4f : -1e9f;
++      StorageView window_bias({query_length, key_length}, DataType::FLOAT32);
++      auto* bias_data = window_bias.data<float>();
++      cpu::parallel_for(0, query_length, 8, [&](const dim_t begin, const dim_t end) {
++        for (dim_t i = begin; i < end; ++i) {
++          auto* row = bias_data + i * key_length;
++          for (dim_t j = 0; j < key_length; ++j) {
++            row[j] = (std::abs(i - j) > half_window) ? neg_val : 0.f;
++          }
++        }
++      });
++
++      const ScopedDeviceSetter device_setter(device, device_index);
++      auto cached = std::make_shared<StorageView>(window_bias.to(dtype).to(device));
++      {
++        std::lock_guard<std::mutex> lock(cache_mutex);
++        auto [it, inserted] = cache_map.emplace(key, cached);
++        if (inserted) {
++          cache_order.push_back(key);
++          while (cache_order.size() > kMaxCacheEntries) {
++            cache_map.erase(cache_order.front());
++            cache_order.pop_front();
++          }
++        }
++        return it->second;
++      }
++    }
++
+     static const StorageView& as_dtype(const StorageView& input,
+                                        DataType dtype,
+                                        StorageView& converted) {
+@@ -215,15 +276,21 @@ namespace ctranslate2 {
                                 dim_t beam_size,
                                 Alibi* alibi,
                                 StorageView* position_bias,
@@ -199,7 +278,7 @@ index 9fc1b66..c46703c 100644
            && ops::FusedAttention()(queries,
                                     keys,
                                     values,
-@@ -260,7 +266,8 @@ namespace ctranslate2 {
+@@ -260,7 +327,8 @@ namespace ctranslate2 {
                                beam_size,
                                alibi,
                                position_bias,
@@ -209,35 +288,29 @@ index 9fc1b66..c46703c 100644
          transpose_op(standard_output, output);
          return;
        }
-@@ -349,6 +356,27 @@ namespace ctranslate2 {
+@@ -349,6 +417,21 @@ namespace ctranslate2 {
        if (alibi)
          alibi->apply(scores, queries_scale);
  
 +      if (use_bidirectional_sliding_window) {
-+        const dim_t query_length = queries.dim(2);
-+        const dim_t key_length = keys.dim(2);
-+        const dim_t half_window = sliding_window / 2;
-+        const float neg_val = (scores.dtype() == DataType::FLOAT16) ? -1e4f : -1e9f;
-+        StorageView window_bias({query_length, key_length}, DataType::FLOAT32);
-+        auto* bias_data = window_bias.data<float>();
-+        for (dim_t i = 0; i < query_length; ++i) {
-+          auto* row = bias_data + i * key_length;
-+          for (dim_t j = 0; j < key_length; ++j) {
-+            row[j] = (std::abs(i - j) > half_window) ? neg_val : 0.f;
-+          }
-+        }
-+        StorageView converted_bias = window_bias.to(scores.dtype()).to(scores.device());
++        const auto converted_bias = get_bidirectional_sliding_window_bias(
++          queries.dim(2),
++          keys.dim(2),
++          sliding_window / 2,
++          scores.dtype(),
++          scores.device(),
++          scores.device_index());
 +        DEVICE_AND_TYPE_DISPATCH(scores.device(), scores.dtype(),
-+                                 primitives<D>::add_batch_broadcast(converted_bias.data<T>(),
++                                 primitives<D>::add_batch_broadcast(converted_bias->data<T>(),
 +                                                                    scores.data<T>(),
-+                                                                    converted_bias.size(),
++                                                                    converted_bias->size(),
 +                                                                    scores.size()));
 +      }
 +
        StorageView attn(scores.dtype(), scores.device());
        if (attention && !return_normalized_attention) {
          ops::SoftMax()(scores, values_lengths, attn);
-@@ -700,7 +728,8 @@ namespace ctranslate2 {
+@@ -700,7 +783,8 @@ namespace ctranslate2 {
                              beam_size,
                              _alibi,
                              position_bias,
@@ -247,7 +320,7 @@ index 9fc1b66..c46703c 100644
  
        if (prefilling && cached_keys && cached_keys->shape()[2] > _sliding_window) {
          // set only last sliding_window tokens to cached_keys and cached_values after computing attention
-@@ -725,7 +754,7 @@ namespace ctranslate2 {
+@@ -725,7 +809,7 @@ namespace ctranslate2 {
        if (fuse_post_norm)
          _linear.back().forward_with_post_layer_norm(context, queries, *_layer_norm, output);
        else
@@ -256,7 +329,7 @@ index 9fc1b66..c46703c 100644
  
        if (_tensor_parallel) {
          Shape shape = output.shape();
-@@ -915,7 +944,7 @@ namespace ctranslate2 {
+@@ -915,7 +999,7 @@ namespace ctranslate2 {
        if (fuse_post_norm)
          _linear.back().forward_with_post_layer_norm(context, queries, *_layer_norm, output);
        else

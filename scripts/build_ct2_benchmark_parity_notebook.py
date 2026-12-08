@@ -333,14 +333,19 @@ def _load_pytorch_cuda(source: str, dtype_str: str):
     model.tool_head.to(dtype=torch.float32)
     model.pointer_head.to(dtype=torch.float32)
     torch.cuda.synchronize()
-    return LeanResolver(
-        model=model, encoder=enc, tokenizer=tok,
-        max_seq_len=cfg.get("max_seq_len"),
-        max_span_width=int(cfg.get("max_span_width", 16)),
-        max_cands=int(cfg.get("max_cands", 1024)),
-        min_joint_margin=cfg.get("min_joint_margin"),
-        resolve_mode=RESOLVE_MODE,
-    )
+    opts = {
+        "max_seq_len": cfg.get("max_seq_len"),
+        "max_span_width": int(cfg.get("max_span_width", 16)),
+        "max_cands": int(cfg.get("max_cands", 1024)),
+        "min_joint_margin": cfg.get("min_joint_margin"),
+        "resolve_mode": RESOLVE_MODE,
+        "collapse_guard": bool(cfg.get("collapse_guard", True)),
+        "prevent_param_collapse": bool(cfg.get("prevent_param_collapse", True)),
+    }
+    for k in ("max_calls", "call_min_prob", "call_min_prob_ratio"):
+        if k in cfg:
+            opts[k] = cfg[k]
+    return LeanResolver(model=model, encoder=enc, tokenizer=tok, **opts)
 
 
 def _sample_to_item(s):
