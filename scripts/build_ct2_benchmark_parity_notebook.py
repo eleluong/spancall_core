@@ -68,6 +68,7 @@ os.environ["HF_HUB_DISABLE_XET"] = "1"
 IS_COLAB = "COLAB_RELEASE_TAG" in os.environ
 GIT_REPO_URL = "https://github.com/eleluong/spancall_core.git"
 GIT_BRANCH = "main"
+AUTO_GIT_PULL = True  # Pull latest origin/<GIT_BRANCH> on Colab when repo already exists
 
 
 def run_cmd(cmd, *, cwd=None, env=None):
@@ -109,6 +110,10 @@ if not Path("spancall").is_dir():
         target = Path("/content/spancall_core") if IS_COLAB else Path("spancall_core")
         run_cmd(["git", "clone", "--depth", "1", "-b", GIT_BRANCH, GIT_REPO_URL, str(target)])
         os.chdir(target)
+
+if IS_COLAB and AUTO_GIT_PULL and Path(".git").is_dir():
+    run_cmd(["git", "fetch", "--depth", "1", "origin", GIT_BRANCH])
+    run_cmd(["git", "reset", "--hard", f"origin/{GIT_BRANCH}"])
 
 REPO_ROOT = Path.cwd()
 if str(REPO_ROOT) not in sys.path:
@@ -156,8 +161,20 @@ run_cmd([
     ),
     _md("## 1. Build / Verify Patched CTranslate2 (CUDA)"),
     _code(
-        """# Skip C++ build if patched ctranslate2 with CUDA is already installed in this runtime
+        """# Skip C++ build only if patched ctranslate2 with CUDA is installed AND matches current patch SHA
+import hashlib
+
+CT2_DIR = REPO_ROOT / "third_party" / "ctranslate2"
+CT2_BUILD = CT2_DIR / "build_cuda"
+CT2_INSTALL = CT2_DIR / "install_cuda"
+PATCH_FILE = REPO_ROOT / "patches" / "ctranslate2_spancall.patch"
+PATCH_STAMP = CT2_DIR / ".applied_patch.sha256"
+WANT_PATCH_SHA = hashlib.sha256(PATCH_FILE.read_bytes()).hexdigest() if PATCH_FILE.is_file() else ""
+HAVE_PATCH_SHA = PATCH_STAMP.read_text().strip() if PATCH_STAMP.is_file() else ""
+
 def _ct2_cuda_ready() -> bool:
+    if WANT_PATCH_SHA and HAVE_PATCH_SHA != WANT_PATCH_SHA:
+        return False
     try:
         import ctranslate2
         from ctranslate2.converters.transformers import ModernBertLoader  # noqa: F401
@@ -168,13 +185,8 @@ def _ct2_cuda_ready() -> bool:
 
 if _ct2_cuda_ready():
     import ctranslate2
-    print(f"Patched ctranslate2 {ctranslate2.__version__} with CUDA already installed — skipping build.")
+    print(f"Patched ctranslate2 {ctranslate2.__version__} ({WANT_PATCH_SHA[:12]}) with CUDA already installed — skipping build.")
 else:
-    CT2_DIR = REPO_ROOT / "third_party" / "ctranslate2"
-    CT2_BUILD = CT2_DIR / "build_cuda"
-    CT2_INSTALL = CT2_DIR / "install_cuda"
-    PATCH_FILE = REPO_ROOT / "patches" / "ctranslate2_spancall.patch"
-
     if not (CT2_DIR / "CMakeLists.txt").is_file():
         CT2_DIR.parent.mkdir(parents=True, exist_ok=True)
         run_cmd(["git", "clone", "--depth", "1", "https://github.com/opennmt/ctranslate2.git", str(CT2_DIR)])
@@ -184,13 +196,10 @@ else:
         ])
 
     if PATCH_FILE.is_file():
-        chk = subprocess.run(["git", "-C", str(CT2_DIR), "apply", "--check", str(PATCH_FILE)], capture_output=True, text=True)
-        if chk.returncode == 0:
-            run_cmd(["git", "-C", str(CT2_DIR), "apply", str(PATCH_FILE)])
-        else:
-            rev = subprocess.run(["git", "-C", str(CT2_DIR), "apply", "--reverse", "--check", str(PATCH_FILE)], capture_output=True, text=True)
-            if rev.returncode != 0:
-                raise RuntimeError(f"Patch failed:\\n{chk.stderr}")
+        run_cmd(["git", "-C", str(CT2_DIR), "checkout", "--", "."])
+        run_cmd(["git", "-C", str(CT2_DIR), "apply", str(PATCH_FILE)])
+        PATCH_STAMP.write_text(WANT_PATCH_SHA + "\\n")
+        print(f"Applied patches/ctranslate2_spancall.patch ({WANT_PATCH_SHA[:12]}).")
 
     cmake_bin = shutil.which("cmake") or "cmake"
     nprocs = str(os.cpu_count() or 4)

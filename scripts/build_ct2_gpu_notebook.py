@@ -64,6 +64,7 @@ os.environ["HF_HUB_DISABLE_XET"] = "1"
 IS_COLAB = "COLAB_RELEASE_TAG" in os.environ
 GIT_REPO_URL = "https://github.com/eleluong/spancall_core.git"
 GIT_BRANCH = "main"
+AUTO_GIT_PULL = True  # Pull latest origin/<GIT_BRANCH> on Colab when repo already exists
 
 
 def run_cmd(cmd, *, cwd=None, env=None):
@@ -100,12 +101,18 @@ print(f"PyTorch {torch.__version__} | GPU: {GPU_NAME} ({GPU_VRAM_GB:.1f} GB) | S
 
 # Ensure we are in the SpanCall repository root
 if not Path("spancall").is_dir():
-    if Path("/content/spancall/spancall").is_dir():
+    if Path("/content/spancall_core/spancall").is_dir():
+        os.chdir("/content/spancall_core")
+    elif Path("/content/spancall/spancall").is_dir():
         os.chdir("/content/spancall")
     else:
-        target = Path("/content/spancall") if IS_COLAB else Path("spancall")
+        target = Path("/content/spancall_core") if IS_COLAB else Path("spancall_core")
         run_cmd(["git", "clone", "--depth", "1", "-b", GIT_BRANCH, GIT_REPO_URL, str(target)])
         os.chdir(target)
+
+if IS_COLAB and AUTO_GIT_PULL and Path(".git").is_dir():
+    run_cmd(["git", "fetch", "--depth", "1", "origin", GIT_BRANCH])
+    run_cmd(["git", "reset", "--hard", f"origin/{GIT_BRANCH}"])
 
 REPO_ROOT = Path.cwd()
 if str(REPO_ROOT) not in sys.path:
@@ -166,18 +173,19 @@ if not (CT2_DIR / "CMakeLists.txt").is_file():
         ]
     )
 
-# Apply SpanCall patch (idempotent: checks if already applied)
+# Apply SpanCall patch (auto-updates if patches/ctranslate2_spancall.patch changed)
+import hashlib
+PATCH_STAMP = CT2_DIR / ".applied_patch.sha256"
 if PATCH_FILE.is_file():
-    check = subprocess.run(["git", "-C", str(CT2_DIR), "apply", "--check", str(PATCH_FILE)], capture_output=True, text=True)
-    if check.returncode == 0:
-        run_cmd(["git", "-C", str(CT2_DIR), "apply", str(PATCH_FILE)])
-        print("Applied patches/ctranslate2_spancall.patch")
+    want_sha = hashlib.sha256(PATCH_FILE.read_bytes()).hexdigest()
+    have_sha = PATCH_STAMP.read_text().strip() if PATCH_STAMP.is_file() else ""
+    if have_sha == want_sha:
+        print(f"Patch already up to date ({want_sha[:12]}).")
     else:
-        rev = subprocess.run(["git", "-C", str(CT2_DIR), "apply", "--reverse", "--check", str(PATCH_FILE)], capture_output=True, text=True)
-        if rev.returncode == 0:
-            print("Patch already applied.")
-        else:
-            raise RuntimeError(f"Patch failed to apply cleanly:\\n{check.stderr}")
+        run_cmd(["git", "-C", str(CT2_DIR), "checkout", "--", "."])
+        run_cmd(["git", "-C", str(CT2_DIR), "apply", str(PATCH_FILE)])
+        PATCH_STAMP.write_text(want_sha + "\\n")
+        print(f"Applied updated patches/ctranslate2_spancall.patch ({want_sha[:12]}).")
 else:
     print("WARNING: patches/ctranslate2_spancall.patch not found; assuming third_party/ctranslate2 is already patched.")"""
     ),
