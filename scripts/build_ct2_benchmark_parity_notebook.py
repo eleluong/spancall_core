@@ -65,6 +65,7 @@ from pathlib import Path
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 os.environ["HF_HUB_DISABLE_XET"] = "1"
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
 IS_COLAB = "COLAB_RELEASE_TAG" in os.environ
 GIT_REPO_URL = "https://github.com/eleluong/spancall_core.git"
@@ -98,9 +99,10 @@ import torch
 assert torch.cuda.is_available(), "CUDA GPU required! In Colab: Runtime -> Change runtime type -> GPU."
 SM_MAJOR, SM_MINOR = torch.cuda.get_device_capability()
 GPU_NAME = torch.cuda.get_device_name(0)
+GPU_VRAM_GB = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
 CUDA_ARCH = f"{SM_MAJOR}.{SM_MINOR}"
 SUPPORTS_BF16 = SM_MAJOR >= 8
-print(f"PyTorch {torch.__version__} | GPU: {GPU_NAME} | SM {CUDA_ARCH} | BF16={SUPPORTS_BF16}")
+print(f"PyTorch {torch.__version__} | GPU: {GPU_NAME} ({GPU_VRAM_GB:.1f} GB) | SM {CUDA_ARCH} | BF16={SUPPORTS_BF16}")
 
 if not Path("spancall/__init__.py").is_file():
     if Path("/content/spancall_core/spancall/__init__.py").is_file():
@@ -143,9 +145,11 @@ EVAL_SPLITS = ["hermes_eval", "xlam_eval"]
 # Set to e.g. 500 for a quick run, or None for the FULL Hugging Face splits
 MAX_SAMPLES_PER_SPLIT = 500
 
-EVAL_BATCH_SIZE = 16
-MAX_TOKENS_PER_BATCH = 65536
+# Auto-scale batch & token budget by GPU VRAM (prevents FP32 OOM on 15 GB T4)
+EVAL_BATCH_SIZE = 8 if GPU_VRAM_GB < 20 else (16 if GPU_VRAM_GB < 36 else 32)
+MAX_TOKENS_PER_BATCH = 8192 if GPU_VRAM_GB < 20 else (32768 if GPU_VRAM_GB < 36 else 65536)
 RESOLVE_MODE = "two_step"
+print(f"Eval batching: batch_size={EVAL_BATCH_SIZE}, max_tokens_per_batch={MAX_TOKENS_PER_BATCH}")
 
 PT_DTYPES = ["fp32", "fp16", "bf16"] if SUPPORTS_BF16 else ["fp32", "fp16"]
 CT2_QUANTIZATIONS = (
@@ -411,6 +415,7 @@ def run_backend_eval(backend_slug: str, loader_fn, is_torch_cuda: bool):
         )
         if is_torch_cuda:
             torch.cuda.synchronize()
+            torch.cuda.empty_cache()
         wall_s = time.perf_counter() - t0
         per_sample_ms = (wall_s * 1000.0) / max(len(samps), 1)
         timings[sp] = {
