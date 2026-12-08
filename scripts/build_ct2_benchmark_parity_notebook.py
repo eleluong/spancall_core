@@ -239,12 +239,16 @@ else:
     _md("## 2. Prepare Frozen `v4` Fair Eval Benchmark (`data/eval_v4/`)"),
     _code(
         """from datasets import load_dataset
-from spancall.data.schema import UnifiedSample
+from spancall.data.schema import UnifiedSample, hf_row_to_sample_dict
+from spancall.eval.llm_parity import verify_eval_manifest
 
-# Build data/eval_v4/ from HF convoicon/spancall (v4) if not already present
-need_build = any(not (DATA_EVAL_DIR / f"{sp}.jsonl").is_file() for sp in EVAL_SPLITS)
+# Download convoicon/spancall (v4) from Hugging Face using hf_row_to_sample_dict
+# and build the exact frozen Tier-1 Fair Eval splits (matching spancall_v4_eval.ipynb).
+manifest_path = DATA_EVAL_DIR / "manifest.json"
+need_build = (not manifest_path.is_file()) or any(not (DATA_EVAL_DIR / f"{sp}.jsonl").is_file() for sp in EVAL_SPLITS)
 if need_build:
-    DATA_PROC_DIR.mkdir(parents=True, exist_ok=True)
+    v4_raw_dir = REPO_ROOT / "data" / "v4_raw_from_hf"
+    v4_raw_dir.mkdir(parents=True, exist_ok=True)
     DATA_EVAL_DIR.mkdir(parents=True, exist_ok=True)
     needed_hf_splits = [
         "hermes_eval", "hermes_test_ood_schema", "hermes_test_ood_para", "hermes_test_adversarial",
@@ -252,25 +256,21 @@ if need_build:
     ]
     print(f"Downloading {HF_DATASET_ID} ({HF_DATASET_CONFIG}) splits from Hugging Face...")
     for hf_sp in needed_hf_splits:
-        out_p = DATA_PROC_DIR / f"{hf_sp}.jsonl"
-        if out_p.is_file() and out_p.stat().st_size > 0:
-            continue
+        out_p = v4_raw_dir / f"{hf_sp}.jsonl"
         ds = load_dataset(HF_DATASET_ID, HF_DATASET_CONFIG, split=hf_sp, token=HF_TOKEN)
         with out_p.open("w", encoding="utf-8") as fh:
             for row in ds:
-                raw = row.get("sample_json") if "sample_json" in row else row
-                if isinstance(raw, str):
-                    fh.write(raw.strip() + "\\n")
-                else:
-                    fh.write(json.dumps(raw, ensure_ascii=False) + "\\n")
+                fh.write(json.dumps(hf_row_to_sample_dict(row), ensure_ascii=False) + "\\n")
         print(f"  wrote {hf_sp:<28} ({len(ds):,} rows)")
 
     run_cmd([
         sys.executable,
         str(REPO_ROOT / "scripts" / "build_fair_eval_v4.py"),
-        "--data-dir", str(DATA_PROC_DIR),
+        "--data-dir", str(v4_raw_dir),
         "--out-dir", str(DATA_EVAL_DIR),
     ])
+
+verify_eval_manifest(str(DATA_EVAL_DIR))
 
 SPLIT_SAMPLES = {}
 for sp in EVAL_SPLITS:
