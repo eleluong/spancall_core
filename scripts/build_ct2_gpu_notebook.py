@@ -115,8 +115,13 @@ if IS_COLAB and AUTO_GIT_PULL and Path(".git").is_dir():
     run_cmd(["git", "reset", "--hard", f"origin/{GIT_BRANCH}"])
 
 REPO_ROOT = Path.cwd()
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+if str(REPO_ROOT) in sys.path:
+    sys.path.remove(str(REPO_ROOT))
+sys.path.insert(0, str(REPO_ROOT))
+# Clear any PEP 420 namespace 'spancall' shadowed by /content/spancall
+for _m in [k for k in list(sys.modules) if k == "spancall" or k.startswith("spancall.")]:
+    if getattr(sys.modules[_m], "__file__", None) is None:
+        del sys.modules[_m]
 print("Working directory:", REPO_ROOT)"""
     ),
     _code(
