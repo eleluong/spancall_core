@@ -111,8 +111,10 @@ rust/target/
 *.bak
 results/rust_python_parity*/
 results/candle_*/
+results/ct2_*/
 results/fair_eval_rust_vs_py/
 results/*.tar.gz
+third_party/ctranslate2/
 
 # ML Experiment Tracking & Logging
 wandb/
@@ -140,3 +142,6 @@ scripts/build_lean_v3_*
 # notebook text stays reviewable. The generated .ipynb above is what we ignore.
 !scripts/build_lean_v3_2_train_eval_notebook.py
 !scripts/build_lean_v3_3_train_eval_notebook.py
+
+# Local staging clone for public repo export (scripts/export_public.py)
+.public-export/

@@ -1,0 +1,306 @@
+diff --git a/include/ctranslate2/layers/attention_layer.h b/include/ctranslate2/layers/attention_layer.h
+index e55ecc5..0af817f 100644
+--- a/include/ctranslate2/layers/attention_layer.h
++++ b/include/ctranslate2/layers/attention_layer.h
+@@ -61,6 +61,7 @@ namespace ctranslate2 {
+       const dim_t _d_head;
+       const bool _pre_norm;
+       const std::unique_ptr<const LayerNorm> _layer_norm;
++      const bool _residual_connection;
+       const std::unique_ptr<RotaryEmbeddings> _rotary_embeddings;
+       Alibi* _alibi;
+       const float _queries_scale;
+diff --git a/python/ctranslate2/converters/transformers.py b/python/ctranslate2/converters/transformers.py
+index cdf175d..8133ca5 100644
+--- a/python/ctranslate2/converters/transformers.py
++++ b/python/ctranslate2/converters/transformers.py
+@@ -4310,6 +4310,136 @@ class CamembertLoader(ModelLoader):
+             spec.encodings = spec.encodings[offset + 1 :]
+ 
+ 
++@register_loader("ModernBertConfig")
++class ModernBertLoader(ModelLoader):
++    @property
++    def architecture_name(self):
++        return "ModernBertModel"
++
++    @staticmethod
++    def _set_no_bias_layer_norm(spec, module):
++        weight = module.weight
++        spec.gamma = weight
++        if getattr(module, "bias", None) is not None:
++            spec.beta = module.bias
++        else:
++            spec.beta = np.zeros(weight.shape, dtype=np.float32)
++
++    @staticmethod
++    def _resolve_rope_thetas(config):
++        rope_params = getattr(config, "rope_parameters", None) or {}
++        global_theta = getattr(config, "global_rope_theta", None)
++        if global_theta is None:
++            full_cfg = rope_params.get("full_attention") or {}
++            global_theta = full_cfg.get("rope_theta", 160000.0)
++        local_theta = getattr(config, "local_rope_theta", None)
++        if local_theta is None:
++            sliding_cfg = rope_params.get("sliding_attention") or {}
++            local_theta = sliding_cfg.get("rope_theta", 10000.0)
++        return float(global_theta), float(local_theta)
++
++    @staticmethod
++    def _layer_uses_local_attention(config, layer_idx):
++        layer_types = getattr(config, "layer_types", None)
++        if layer_types and layer_idx < len(layer_types):
++            return layer_types[layer_idx] == "sliding_attention"
++        every_n = int(getattr(config, "global_attn_every_n_layers", None) or 3)
++        return (layer_idx % every_n) != 0
++
++    def get_model_spec(self, model):
++        config = model.config
++        global_theta, local_theta = self._resolve_rope_thetas(config)
++        local_attention = int(getattr(config, "local_attention", 128) or 128)
++
++        encoder_spec = transformer_spec.TransformerEncoderSpec(
++            config.num_hidden_layers,
++            config.num_attention_heads,
++            pre_norm=True,
++            activation=common_spec.Activation.GELU,
++            layernorm_embedding=True,
++            ffn_glu=True,
++            rms_norm=False,
++            rotary_dim=0,
++            rotary_interleave=False,
++            rotary_base=global_theta,
++        )
++        if hasattr(encoder_spec, "position_encodings"):
++            del encoder_spec.position_encodings
++
++        spec = transformer_spec.TransformerEncoderModelSpec(
++            encoder_spec,
++            pooling_layer=False,
++        )
++        spec.encoder.scale_embeddings = False
++
++        self.set_embeddings(
++            spec.encoder.embeddings[0], model.embeddings.tok_embeddings
++        )
++        self._set_no_bias_layer_norm(
++            spec.encoder.layernorm_embedding, model.embeddings.norm
++        )
++        self._set_no_bias_layer_norm(spec.encoder.layer_norm, model.final_norm)
++
++        for layer_idx, (layer_spec, layer) in enumerate(
++            zip(spec.encoder.layer, model.layers)
++        ):
++            uses_local = self._layer_uses_local_attention(config, layer_idx)
++            layer_spec.self_attention.rotary_base = np.dtype("float32").type(
++                local_theta if uses_local else global_theta
++            )
++            if uses_local:
++                layer_spec.self_attention.sliding_window = np.dtype("int32").type(
++                    local_attention
++                )
++
++            attn_norm = getattr(layer, "attn_norm", None)
++            if attn_norm is not None and hasattr(attn_norm, "weight"):
++                self._set_no_bias_layer_norm(
++                    layer_spec.self_attention.layer_norm, attn_norm
++                )
++            else:
++                if hasattr(layer_spec.self_attention, "layer_norm"):
++                    del layer_spec.self_attention.layer_norm
++                layer_spec.self_attention.residual_connection = True
++
++            self.set_linear(layer_spec.self_attention.linear[0], layer.attn.Wqkv)
++            self.set_linear(layer_spec.self_attention.linear[1], layer.attn.Wo)
++
++            self._set_no_bias_layer_norm(layer_spec.ffn.layer_norm, layer.mlp_norm)
++            wi_weight = layer.mlp.Wi.weight
++            gate_w, val_w = wi_weight.chunk(2, dim=0)
++            layer_spec.ffn.linear_0.weight = gate_w.contiguous()
++            layer_spec.ffn.linear_0_noact.weight = val_w.contiguous()
++            if getattr(layer.mlp.Wi, "bias", None) is not None:
++                gate_b, val_b = layer.mlp.Wi.bias.chunk(2, dim=0)
++                layer_spec.ffn.linear_0.bias = gate_b.contiguous()
++                layer_spec.ffn.linear_0_noact.bias = val_b.contiguous()
++            self.set_linear(layer_spec.ffn.linear_1, layer.mlp.Wo)
++
++        return spec
++
++    def get_vocabulary(self, model, tokenizer):
++        tokens = super().get_vocabulary(model, tokenizer)
++        vocab_size = int(model.embeddings.tok_embeddings.weight.shape[0])
++        for i in range(max(0, vocab_size - len(tokens))):
++            tokens.append("<extra_id_%d>" % i)
++        return tokens[:vocab_size]
++
++    def set_vocabulary(self, spec, tokens):
++        spec.register_vocabulary(tokens)
++
++    def set_config(self, config, model, tokenizer):
++        if getattr(tokenizer, "unk_token", None) is not None:
++            config.unk_token = tokenizer.unk_token
++        config.layer_norm_epsilon = float(
++            getattr(
++                model.config,
++                "norm_eps",
++                getattr(model.config, "layer_norm_eps", 1e-5),
++            )
++        )
++
++
+ def main():
+     parser = argparse.ArgumentParser(
+         formatter_class=argparse.ArgumentDefaultsHelpFormatter
+diff --git a/python/ctranslate2/specs/attention_spec.py b/python/ctranslate2/specs/attention_spec.py
+index a73b9c1..15fbac0 100644
+--- a/python/ctranslate2/specs/attention_spec.py
++++ b/python/ctranslate2/specs/attention_spec.py
+@@ -41,6 +41,7 @@ class MultiHeadAttentionSpec(model_spec.LayerSpec):
+         self.queries_scale = model_spec.OPTIONAL
+         self.rotary_scaling_type = model_spec.OPTIONAL
+         self.rotary_scaling_factor = model_spec.OPTIONAL
++        self.residual_connection = model_spec.OPTIONAL
+ 
+         if has_norm:
+             self.layer_norm = common_spec.LayerNormSpec(rms_norm=rms_norm)
+@@ -103,6 +104,8 @@ class MultiHeadAttentionSpec(model_spec.LayerSpec):
+ 
+         if sliding_window is not None:
+             self.sliding_window = np.dtype("int32").type(sliding_window)
++        else:
++            self.sliding_window = model_spec.OPTIONAL
+ 
+         if merged_encoder_attention:
+             self.merged_encoder_attention = True
+diff --git a/src/layers/attention.cc b/src/layers/attention.cc
+index 9fc1b66..c46703c 100644
+--- a/src/layers/attention.cc
++++ b/src/layers/attention.cc
+@@ -215,15 +215,21 @@ namespace ctranslate2 {
+                                dim_t beam_size,
+                                Alibi* alibi,
+                                StorageView* position_bias,
+-                               bool interleaved_queries) {
++                               bool interleaved_queries,
++                               dim_t sliding_window) {
+       PROFILE("dot_product_attention");
+ 
++      const bool use_bidirectional_sliding_window =
++        !is_decoder && sliding_window > 0
++        && (queries.dim(2) > sliding_window / 2 + 1 || keys.dim(2) > sliding_window / 2 + 1);
++
+       if (!relative_position_keys
+           && !relative_asymmetric_position_keys
+           && !relative_position_values
+           && !relative_attention_bias
+           && !alibi
+           && !attention
++          && !use_bidirectional_sliding_window
+           && ops::FusedAttention()(queries,
+                                    keys,
+                                    values,
+@@ -260,7 +266,8 @@ namespace ctranslate2 {
+                               beam_size,
+                               alibi,
+                               position_bias,
+-                              false);
++                              false,
++                              sliding_window);
+         transpose_op(standard_output, output);
+         return;
+       }
+@@ -349,6 +356,27 @@ namespace ctranslate2 {
+       if (alibi)
+         alibi->apply(scores, queries_scale);
+ 
++      if (use_bidirectional_sliding_window) {
++        const dim_t query_length = queries.dim(2);
++        const dim_t key_length = keys.dim(2);
++        const dim_t half_window = sliding_window / 2;
++        const float neg_val = (scores.dtype() == DataType::FLOAT16) ? -1e4f : -1e9f;
++        StorageView window_bias({query_length, key_length}, DataType::FLOAT32);
++        auto* bias_data = window_bias.data<float>();
++        for (dim_t i = 0; i < query_length; ++i) {
++          auto* row = bias_data + i * key_length;
++          for (dim_t j = 0; j < key_length; ++j) {
++            row[j] = (std::abs(i - j) > half_window) ? neg_val : 0.f;
++          }
++        }
++        StorageView converted_bias = window_bias.to(scores.dtype()).to(scores.device());
++        DEVICE_AND_TYPE_DISPATCH(scores.device(), scores.dtype(),
++                                 primitives<D>::add_batch_broadcast(converted_bias.data<T>(),
++                                                                    scores.data<T>(),
++                                                                    converted_bias.size(),
++                                                                    scores.size()));
++      }
++
+       StorageView attn(scores.dtype(), scores.device());
+       if (attention && !return_normalized_attention) {
+         ops::SoftMax()(scores, values_lengths, attn);
+@@ -700,7 +728,8 @@ namespace ctranslate2 {
+                             beam_size,
+                             _alibi,
+                             position_bias,
+-                            interleaved_beam_layout);
++                            interleaved_beam_layout,
++                            _sliding_window);
+ 
+       if (prefilling && cached_keys && cached_keys->shape()[2] > _sliding_window) {
+         // set only last sliding_window tokens to cached_keys and cached_values after computing attention
+@@ -725,7 +754,7 @@ namespace ctranslate2 {
+       if (fuse_post_norm)
+         _linear.back().forward_with_post_layer_norm(context, queries, *_layer_norm, output);
+       else
+-        _linear.back()(context, output, _layer_norm ? &queries : nullptr);
++        _linear.back()(context, output, _residual_connection ? &queries : nullptr);
+ 
+       if (_tensor_parallel) {
+         Shape shape = output.shape();
+@@ -915,7 +944,7 @@ namespace ctranslate2 {
+       if (fuse_post_norm)
+         _linear.back().forward_with_post_layer_norm(context, queries, *_layer_norm, output);
+       else
+-        _linear.back()(context, output, _layer_norm ? &queries : nullptr);
++        _linear.back()(context, output, _residual_connection ? &queries : nullptr);
+ 
+       if (_layer_norm && !_pre_norm && !fuse_post_norm)
+         (*_layer_norm)(output, output);
+diff --git a/src/layers/attention_layer.cc b/src/layers/attention_layer.cc
+index d467ec4..c0a4401 100644
+--- a/src/layers/attention_layer.cc
++++ b/src/layers/attention_layer.cc
+@@ -126,6 +126,7 @@ namespace ctranslate2 {
+       , _d_head(model.get_attribute_with_default<int32_t >(scope + "/head_dim", _d_model / _num_heads))
+       , _pre_norm(pre_norm)
+       , _layer_norm(build_optional_layer<LayerNorm>(model, scope + "/layer_norm"))
++      , _residual_connection(model.get_flag_with_default(scope + "/residual_connection", bool(_layer_norm)))
+       , _rotary_embeddings(make_rotary_embeddings(model, scope, !is_flash_attn))
+       , _alibi(alibi)
+       , _queries_scale(model.get_attribute_with_default<float>(
+diff --git a/src/layers/attention_utils.h b/src/layers/attention_utils.h
+index a5f7e25..b971b63 100644
+--- a/src/layers/attention_utils.h
++++ b/src/layers/attention_utils.h
+@@ -25,7 +25,8 @@ namespace ctranslate2 {
+                                dim_t beam_size = 1,
+                                Alibi* alibi = nullptr,
+                                StorageView* position_bias = nullptr,
+-                               bool interleaved_queries = false);
++                               bool interleaved_queries = false,
++                               dim_t sliding_window = 0);
+ 
+   }
+ }
+diff --git a/src/layers/flash_attention.cc b/src/layers/flash_attention.cc
+index 0581245..b024f7f 100644
+--- a/src/layers/flash_attention.cc
++++ b/src/layers/flash_attention.cc
+@@ -127,7 +127,7 @@ namespace ctranslate2 {
+       }
+       combine_heads(context, _num_heads, queries_padder, beam_size);
+ 
+-      _linear.back()(context, output, _layer_norm ? &queries : nullptr);
++      _linear.back()(context, output, _residual_connection ? &queries : nullptr);
+       if (_tensor_parallel) {
+         StorageView tmp(output.shape(), output.dtype(), output.device());
+         ops::ReduceAll ops_reduce_all(ops::ReduceAll::RED_OP::SUM);
