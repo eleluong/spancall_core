@@ -1,11 +1,27 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use candle_core::{DType, Device, Module, Result, Tensor};
-use candle_nn::{embedding, linear_b, ops::softmax_last_dim, rms_norm, Embedding, Linear, RmsNorm, VarBuilder};
+use candle_nn::{
+    embedding, linear_b,
+    ops::{sdpa, softmax_last_dim},
+    rms_norm, RmsNorm, VarBuilder,
+};
 use serde::Deserialize;
 
 use crate::engine::SpanCallEncoder;
+use crate::hooks::{trace_tensor_op, ModelHook, NoopHook, OpKind};
+use crate::quant::{EmbeddingLayer, LinearLayer, QuantBundleContext};
+
+#[inline]
+fn ensure_contiguous(t: &Tensor) -> Result<(Tensor, bool)> {
+    if t.is_contiguous() {
+        Ok((t.clone(), true))
+    } else {
+        Ok((t.contiguous()?, false))
+    }
+}
 
 const MAX_LOCAL_MASK_CACHE_ENTRIES: usize = 64;
 
@@ -198,8 +214,8 @@ impl RotaryCache {
 }
 
 enum AttnProj {
-    Fused { wqkv: Linear, wo: Linear },
-    Split { q: Linear, k: Linear, v: Linear, o: Linear },
+    Fused { wqkv: LinearLayer, wo: LinearLayer },
+    Split { q: LinearLayer, k: LinearLayer, v: LinearLayer, o: LinearLayer },
 }
 
 struct UltraBertAttention {
@@ -212,17 +228,38 @@ struct UltraBertAttention {
 }
 
 impl UltraBertAttention {
-    fn load(vb: VarBuilder, cfg: &UltraBertConfig, window: Option<usize>, rope_theta: f64) -> Result<Self> {
+    fn load(
+        vb: VarBuilder,
+        cfg: &UltraBertConfig,
+        window: Option<usize>,
+        rope_theta: f64,
+        qctx: Option<&QuantBundleContext>,
+        attn_prefix: &str,
+        layer_idx: usize,
+    ) -> anyhow::Result<Self> {
         let d = cfg.hidden_size;
         let bias = cfg.attention_bias;
         let head_dim = cfg.effective_head_dim();
         let q_out = cfg.num_attention_heads * head_dim;
         let kv_heads = cfg.num_key_value_heads.unwrap_or(cfg.num_attention_heads);
         let kv_out = kv_heads * head_dim;
+        let load_lin = |in_d, out_d, name: &str| -> anyhow::Result<LinearLayer> {
+            match qctx {
+                Some(ctx) => ctx.load_linear(
+                    in_d,
+                    out_d,
+                    bias,
+                    vb.pp(name),
+                    &format!("{attn_prefix}.{name}"),
+                    Some(layer_idx),
+                ),
+                None => Ok(LinearLayer::Dense(linear_b(in_d, out_d, bias, vb.pp(name))?)),
+            }
+        };
         let proj = if vb.contains_tensor("Wqkv.weight") {
             AttnProj::Fused {
-                wqkv: linear_b(d, d * 3, bias, vb.pp("Wqkv"))?,
-                wo: linear_b(d, d, bias, vb.pp("Wo"))?,
+                wqkv: load_lin(d, d * 3, "Wqkv")?,
+                wo: load_lin(d, d, "Wo")?,
             }
         } else {
             let o_name = if vb.contains_tensor("o_proj.weight") {
@@ -231,10 +268,10 @@ impl UltraBertAttention {
                 "out_proj"
             };
             AttnProj::Split {
-                q: linear_b(d, q_out, bias, vb.pp("q_proj"))?,
-                k: linear_b(d, kv_out, bias, vb.pp("k_proj"))?,
-                v: linear_b(d, kv_out, bias, vb.pp("v_proj"))?,
-                o: linear_b(q_out, d, bias, vb.pp(o_name))?,
+                q: load_lin(d, q_out, "q_proj")?,
+                k: load_lin(d, kv_out, "k_proj")?,
+                v: load_lin(d, kv_out, "v_proj")?,
+                o: load_lin(q_out, d, o_name)?,
             }
         };
         Ok(Self {
@@ -247,74 +284,124 @@ impl UltraBertAttention {
         })
     }
 
-    fn forward(
+    fn forward_with_hook<H: ModelHook>(
         &self,
         xs: &Tensor,
         attention_bias_mask: Option<&Tensor>,
         window_bias: Option<&Tensor>,
         rope: &RotaryCache,
+        use_metal_sdpa: bool,
+        layer_idx: usize,
+        pass: &'static str,
+        origin: Instant,
+        hook: &mut H,
     ) -> Result<Tensor> {
+        let dev = xs.device();
+        let is_local = self.window.is_some();
         let (b, l, d) = xs.dims3()?;
-        let (q, k, v) = match &self.proj {
-            AttnProj::Fused { wqkv, .. } => {
-                let qkv = wqkv.forward(&xs.contiguous()?)?;
-                let qkv = qkv.reshape((b, l, 3, self.num_heads, self.head_dim))?;
-                let q = qkv.narrow(2, 0, 1)?.squeeze(2)?.transpose(1, 2)?;
-                let k = qkv.narrow(2, 1, 1)?.squeeze(2)?.transpose(1, 2)?;
-                let v = qkv.narrow(2, 2, 1)?.squeeze(2)?.transpose(1, 2)?;
-                (q, k, v)
-            }
-            AttnProj::Split { q, k, v, .. } => {
-                let xs_c = xs.contiguous()?;
-                let q = q.forward(&xs_c)?.reshape((b, l, self.num_heads, self.head_dim))?.transpose(1, 2)?;
-                let k = k.forward(&xs_c)?.reshape((b, l, self.num_heads, self.head_dim))?.transpose(1, 2)?;
-                let v = v.forward(&xs_c)?.reshape((b, l, self.num_heads, self.head_dim))?.transpose(1, 2)?;
-                (q, k, v)
-            }
-        };
+        let (xs_c, was_c) = ensure_contiguous(xs)?;
 
-        let q = rope.apply(&q, l, self.rope_theta)?;
-        let k = rope.apply(&k, l, self.rope_theta)?;
-        let v = v.contiguous()?;
-
-        #[cfg(feature = "flash-attn")]
-        let attn_out = {
-            // Only use non-varlen FlashAttention when there is no padding mask;
-            // padded batches fall back to dense SDPA so real tokens never attend to pad.
-            if attention_bias_mask.is_none()
-                && xs.device().is_cuda()
-                && (q.dtype() == DType::F16 || q.dtype() == DType::BF16)
-            {
-                let q_fa = q.transpose(1, 2)?.contiguous()?;
-                let k_fa = k.transpose(1, 2)?.contiguous()?;
-                let v_fa = v.transpose(1, 2)?.contiguous()?;
-                let out = match self.window {
-                    // UltraBERT's `attention_windows[i]` is already the one-sided radius
-                    // (`tril(w).triu(-w)` -> |i - j| <= w), NOT the full diameter.
-                    Some(w) => candle_flash_attn::flash_attn_windowed(
-                        &q_fa,
-                        &k_fa,
-                        &v_fa,
-                        self.scale as f32,
-                        Some(w),
-                        Some(w),
-                    )?,
-                    None => candle_flash_attn::flash_attn(&q_fa, &k_fa, &v_fa, self.scale as f32, false)?,
+        let mut k_opt: Option<Tensor> = None;
+        let mut v_opt: Option<Tensor> = None;
+        let q = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::QkvProj,
+            was_c,
+            origin,
+            || {
+                let (q, k, v) = match &self.proj {
+                    AttnProj::Fused { wqkv, .. } => {
+                        let qkv = wqkv.forward(&xs_c)?;
+                        let qkv = qkv.reshape((b, l, 3, self.num_heads, self.head_dim))?;
+                        let q = qkv.narrow(2, 0, 1)?.squeeze(2)?.transpose(1, 2)?;
+                        let k = qkv.narrow(2, 1, 1)?.squeeze(2)?.transpose(1, 2)?;
+                        let v = qkv.narrow(2, 2, 1)?.squeeze(2)?.transpose(1, 2)?;
+                        (q, k, v)
+                    }
+                    AttnProj::Split { q, k, v, .. } => {
+                        let q = q.forward(&xs_c)?.reshape((b, l, self.num_heads, self.head_dim))?.transpose(1, 2)?;
+                        let k = k.forward(&xs_c)?.reshape((b, l, self.num_heads, self.head_dim))?.transpose(1, 2)?;
+                        let v = v.forward(&xs_c)?.reshape((b, l, self.num_heads, self.head_dim))?.transpose(1, 2)?;
+                        (q, k, v)
+                    }
                 };
-                out.transpose(1, 2)?
-            } else {
-                self.dense_sdpa(&q, &k, &v, window_bias, attention_bias_mask)?
-            }
-        };
+                k_opt = Some(k);
+                v_opt = Some(v);
+                Ok(q)
+            },
+        )?;
+        let k = k_opt.expect("k");
+        let (v, _) = ensure_contiguous(&v_opt.expect("v"))?;
 
-        #[cfg(not(feature = "flash-attn"))]
-        let attn_out = self.dense_sdpa(&q, &k, &v, window_bias, attention_bias_mask)?;
+        let mut k_rope_opt: Option<Tensor> = None;
+        let q = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::RopeApply,
+            false,
+            origin,
+            || {
+                let qr = rope.apply(&q, l, self.rope_theta)?;
+                let kr = rope.apply(&k, l, self.rope_theta)?;
+                k_rope_opt = Some(kr);
+                Ok(qr)
+            },
+        )?;
+        let k = k_rope_opt.expect("k_rope");
 
-        let merged = attn_out.transpose(1, 2)?.contiguous()?.reshape((b, l, d))?;
-        match &self.proj {
-            AttnProj::Fused { wo, .. } => wo.forward(&merged),
-            AttnProj::Split { o, .. } => o.forward(&merged),
-        }
+        let merged = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::AttnCore,
+            v.is_contiguous(),
+            origin,
+            || {
+                let attn_out = if use_metal_sdpa {
+                    let combined_mask = match (window_bias, attention_bias_mask) {
+                        (Some(wb), Some(pm)) => Some(wb.broadcast_add(pm)?),
+                        (Some(wb), None) => Some(wb.clone()),
+                        (None, Some(pm)) => Some(pm.clone()),
+                        (None, None) => None,
+                    };
+                    let sdpa_mask = match combined_mask {
+                        Some(m) => Some(
+                            m.to_dtype(v.dtype())?
+                                .broadcast_as((b, self.num_heads, l, l))?,
+                        ),
+                        None => None,
+                    };
+                    sdpa(&q, &k, &v, sdpa_mask.as_ref(), false, self.scale as f32, 1.0)?
+                } else {
+                    self.dense_sdpa(&q, &k, &v, window_bias, attention_bias_mask)?
+                };
+                attn_out.transpose(1, 2)?.contiguous()?.reshape((b, l, d))
+            },
+        )?;
+        let (merged_c, proj_was_c) = ensure_contiguous(&merged)?;
+        trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::AttnProj,
+            proj_was_c,
+            origin,
+            || match &self.proj {
+                AttnProj::Fused { wo, .. } => wo.forward(&merged_c),
+                AttnProj::Split { o, .. } => o.forward(&merged_c),
+            },
+        )
     }
 
     fn dense_sdpa(
@@ -326,9 +413,15 @@ impl UltraBertAttention {
         pad_mask: Option<&Tensor>,
     ) -> Result<Tensor> {
         let orig_dtype = v.dtype();
-        let q_f32 = q.to_dtype(DType::F32)?;
-        let k_f32 = k.to_dtype(DType::F32)?;
-        let mut scores = (q_f32.matmul(&k_f32.transpose(2, 3)?.contiguous()?)? * self.scale)?;
+        let mut scores = if matches!(orig_dtype, DType::F16 | DType::BF16) && !v.device().is_cpu() {
+            // Native F16/BF16 Tensor Core matmul, F32 softmax for numerical stability.
+            let k_t = k.transpose(2, 3)?.contiguous()?;
+            (q.matmul(&k_t)?.to_dtype(DType::F32)? * self.scale)?
+        } else {
+            let q_f32 = q.to_dtype(DType::F32)?;
+            let k_f32 = k.to_dtype(DType::F32)?;
+            (q_f32.matmul(&k_f32.transpose(2, 3)?.contiguous()?)? * self.scale)?
+        };
         if let Some(wb) = window_bias {
             scores = scores.broadcast_add(wb)?;
         }
@@ -359,28 +452,93 @@ fn build_sliding_window_bias(
 }
 
 struct UltraBertSwiGlu {
-    gate_proj: Linear,
-    up_proj: Linear,
-    down_proj: Linear,
+    gate_proj: LinearLayer,
+    up_proj: LinearLayer,
+    down_proj: LinearLayer,
 }
 
 impl UltraBertSwiGlu {
-    fn load(vb: VarBuilder, cfg: &UltraBertConfig) -> Result<Self> {
+    fn load(
+        vb: VarBuilder,
+        cfg: &UltraBertConfig,
+        qctx: Option<&QuantBundleContext>,
+        mlp_prefix: &str,
+        layer_idx: usize,
+    ) -> anyhow::Result<Self> {
         let d = cfg.hidden_size;
         let m = cfg.intermediate_size;
         let b = cfg.mlp_bias;
+        let load_lin = |in_d, out_d, name: &str| -> anyhow::Result<LinearLayer> {
+            match qctx {
+                Some(ctx) => ctx.load_linear(
+                    in_d,
+                    out_d,
+                    b,
+                    vb.pp(name),
+                    &format!("{mlp_prefix}.{name}"),
+                    Some(layer_idx),
+                ),
+                None => Ok(LinearLayer::Dense(linear_b(in_d, out_d, b, vb.pp(name))?)),
+            }
+        };
         Ok(Self {
-            gate_proj: linear_b(d, m, b, vb.pp("gate_proj"))?,
-            up_proj: linear_b(d, m, b, vb.pp("up_proj"))?,
-            down_proj: linear_b(m, d, b, vb.pp("down_proj"))?,
+            gate_proj: load_lin(d, m, "gate_proj")?,
+            up_proj: load_lin(d, m, "up_proj")?,
+            down_proj: load_lin(m, d, "down_proj")?,
         })
     }
 
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let x = xs.contiguous()?;
-        let gate = self.gate_proj.forward(&x)?.silu()?;
-        let up = self.up_proj.forward(&x)?;
-        self.down_proj.forward(&(gate * up)?.contiguous()?)
+    fn forward_with_hook<H: ModelHook>(
+        &self,
+        xs: &Tensor,
+        layer_idx: usize,
+        is_local: bool,
+        pass: &'static str,
+        origin: Instant,
+        hook: &mut H,
+    ) -> Result<Tensor> {
+        let dev = xs.device();
+        let (x, was_c) = ensure_contiguous(xs)?;
+        let mut up_opt: Option<Tensor> = None;
+        let gate = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::MlpWi,
+            was_c,
+            origin,
+            || {
+                let g = self.gate_proj.forward(&x)?;
+                up_opt = Some(self.up_proj.forward(&x)?);
+                Ok(g)
+            },
+        )?;
+        let up = up_opt.expect("up_proj");
+        let act = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::MlpAct,
+            gate.is_contiguous(),
+            origin,
+            || gate.silu()? * &up,
+        )?;
+        let (act_c, act_was_c) = ensure_contiguous(&act)?;
+        trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::MlpWo,
+            act_was_c,
+            origin,
+            || self.down_proj.forward(&act_c),
+        )
     }
 }
 
@@ -392,7 +550,12 @@ struct UltraBertLayer {
 }
 
 impl UltraBertLayer {
-    fn load(vb: VarBuilder, cfg: &UltraBertConfig, layer_idx: usize) -> Result<Self> {
+    fn load(
+        vb: VarBuilder,
+        cfg: &UltraBertConfig,
+        layer_idx: usize,
+        qctx: Option<&QuantBundleContext>,
+    ) -> anyhow::Result<Self> {
         let attn_norm = if vb.contains_tensor("attn_norm.weight") {
             Some(rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("attn_norm"))?)
         } else if vb.contains_tensor("input_layernorm.weight") {
@@ -400,16 +563,20 @@ impl UltraBertLayer {
         } else {
             None
         };
-        let attn_vb = if vb.contains_tensor("attn.Wqkv.weight") || vb.contains_tensor("attn.q_proj.weight") {
-            vb.pp("attn")
+        let (attn_vb, attn_sub) = if vb.contains_tensor("attn.Wqkv.weight") || vb.contains_tensor("attn.q_proj.weight") {
+            (vb.pp("attn"), "attn")
         } else {
-            vb.pp("self_attn")
+            (vb.pp("self_attn"), "self_attn")
         };
+        let attn_prefix = format!("backbone.layers.{layer_idx}.{attn_sub}");
         let attn = UltraBertAttention::load(
             attn_vb,
             cfg,
             cfg.layer_window(layer_idx),
             cfg.layer_rope_theta(layer_idx),
+            qctx,
+            &attn_prefix,
+            layer_idx,
         )?;
         let mlp_norm_vb = if vb.contains_tensor("mlp_norm.weight") {
             vb.pp("mlp_norm")
@@ -417,7 +584,8 @@ impl UltraBertLayer {
             vb.pp("post_attention_layernorm")
         };
         let mlp_norm = rms_norm(cfg.hidden_size, cfg.rms_norm_eps, mlp_norm_vb)?;
-        let mlp = UltraBertSwiGlu::load(vb.pp("mlp"), cfg)?;
+        let mlp_prefix = format!("backbone.layers.{layer_idx}.mlp");
+        let mlp = UltraBertSwiGlu::load(vb.pp("mlp"), cfg, qctx, &mlp_prefix, layer_idx)?;
         Ok(Self {
             attn_norm,
             attn,
@@ -426,25 +594,86 @@ impl UltraBertLayer {
         })
     }
 
-    fn forward(
+    fn forward_with_hook<H: ModelHook>(
         &self,
         xs: &Tensor,
         pad_mask: Option<&Tensor>,
         window_bias: Option<&Tensor>,
         rope: &RotaryCache,
+        use_metal_sdpa: bool,
+        layer_idx: usize,
+        pass: &'static str,
+        origin: Instant,
+        hook: &mut H,
     ) -> Result<Tensor> {
+        let dev = xs.device();
+        let is_local = self.attn.window.is_some();
         let normed = match &self.attn_norm {
-            Some(n) => n.forward(xs)?,
+            Some(n) => trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::AttnNorm,
+                xs.is_contiguous(),
+                origin,
+                || n.forward(xs),
+            )?,
             None => xs.clone(),
         };
-        let xs = (xs + self.attn.forward(&normed, pad_mask, window_bias, rope)?)?;
-        let m = self.mlp.forward(&self.mlp_norm.forward(&xs)?)?;
-        xs + m
+        let attn_out = self.attn.forward_with_hook(
+            &normed,
+            pad_mask,
+            window_bias,
+            rope,
+            use_metal_sdpa,
+            layer_idx,
+            pass,
+            origin,
+            hook,
+        )?;
+        let post_attn = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::AttnResidual,
+            attn_out.is_contiguous(),
+            origin,
+            || xs + attn_out,
+        )?;
+        let mlp_in = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::MlpNorm,
+            post_attn.is_contiguous(),
+            origin,
+            || self.mlp_norm.forward(&post_attn),
+        )?;
+        let mlp_out = self
+            .mlp
+            .forward_with_hook(&mlp_in, layer_idx, is_local, pass, origin, hook)?;
+        trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::MlpResidual,
+            mlp_out.is_contiguous(),
+            origin,
+            || &post_attn + mlp_out,
+        )
     }
 }
 
 pub struct UltraBertEncoder {
-    word_embeddings: Embedding,
+    word_embeddings: EmbeddingLayer,
     emb_norm: Option<RmsNorm>,
     layers: Vec<UltraBertLayer>,
     final_norm: RmsNorm,
@@ -458,13 +687,45 @@ pub struct UltraBertEncoder {
 impl UltraBertEncoder {
     /// Load UltraBERT trunk from `vb.pp("backbone")`, discarding any MLM heads.
     pub fn load(vb: VarBuilder, config_json: &str) -> anyhow::Result<Self> {
+        Self::load_with_quant(vb, config_json, None)
+    }
+
+    pub fn load_with_quant(
+        vb: VarBuilder,
+        config_json: &str,
+        qctx: Option<&QuantBundleContext>,
+    ) -> anyhow::Result<Self> {
         let cfg: UltraBertConfig = serde_json::from_str(config_json)?;
         let root = vb.pp("backbone");
         let emb_vb = root.pp("embeddings");
         let word_embeddings = if emb_vb.contains_tensor("tok_embeddings.weight") {
-            embedding(cfg.vocab_size, cfg.hidden_size, emb_vb.pp("tok_embeddings"))?
+            match qctx {
+                Some(ctx) => ctx.load_embedding(
+                    cfg.vocab_size,
+                    cfg.hidden_size,
+                    emb_vb.pp("tok_embeddings"),
+                    "backbone.embeddings.tok_embeddings",
+                )?,
+                None => EmbeddingLayer::Dense(embedding(
+                    cfg.vocab_size,
+                    cfg.hidden_size,
+                    emb_vb.pp("tok_embeddings"),
+                )?),
+            }
         } else {
-            embedding(cfg.vocab_size, cfg.hidden_size, root.pp("embed_tokens"))?
+            match qctx {
+                Some(ctx) => ctx.load_embedding(
+                    cfg.vocab_size,
+                    cfg.hidden_size,
+                    root.pp("embed_tokens"),
+                    "backbone.embed_tokens",
+                )?,
+                None => EmbeddingLayer::Dense(embedding(
+                    cfg.vocab_size,
+                    cfg.hidden_size,
+                    root.pp("embed_tokens"),
+                )?),
+            }
         };
         let emb_norm = if emb_vb.contains_tensor("norm.weight") {
             Some(rms_norm(cfg.hidden_size, cfg.rms_norm_eps, emb_vb.pp("norm"))?)
@@ -475,7 +736,7 @@ impl UltraBertEncoder {
         let layers_vb = root.pp("layers");
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
-            layers.push(UltraBertLayer::load(layers_vb.pp(i), &cfg, i)?);
+            layers.push(UltraBertLayer::load(layers_vb.pp(i), &cfg, i, qctx)?);
         }
 
         let final_norm_vb = if root.contains_tensor("final_norm.weight") {
@@ -539,26 +800,83 @@ impl UltraBertEncoder {
         Ok(Some(mask))
     }
 
-    fn forward_impl(
+    pub fn hidden_size(&self) -> usize {
+        self.hidden_size
+    }
+
+    pub fn max_position_embeddings(&self) -> usize {
+        self.max_position_embeddings
+    }
+
+    pub fn forward_with_hook<H: ModelHook>(
         &self,
         input_ids: &Tensor,
         attention_mask: &Tensor,
         has_padding: bool,
+        pass: &'static str,
+        hook: &mut H,
     ) -> Result<Tensor> {
+        let origin = Instant::now();
+        let dev = input_ids.device();
         let seq_len = input_ids.dim(1)?;
-        let mut h = self.word_embeddings.forward(input_ids)?;
+        let mut h = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            None,
+            None,
+            OpKind::Embed,
+            input_ids.is_contiguous(),
+            origin,
+            || self.word_embeddings.forward(input_ids),
+        )?;
         if let Some(ref norm) = self.emb_norm {
-            h = norm.forward(&h)?;
+            h = trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                None,
+                None,
+                OpKind::EmbedNorm,
+                h.is_contiguous(),
+                origin,
+                || norm.forward(&h),
+            )?;
         }
 
-        // Convert binary attention_mask [B, L] (1=keep, 0=pad) into additive F32 [B, 1, 1, L] bias
-        // only when the batch actually has padding (letting unpadded batches use FlashAttention).
+        let head_dim = self
+            .layers
+            .first()
+            .map(|l| l.attn.head_dim)
+            .unwrap_or(64);
+        let use_metal_sdpa = h.device().is_metal()
+            && seq_len > 8
+            && matches!(head_dim, 32 | 64 | 72 | 80 | 96 | 128 | 256)
+            && matches!(h.dtype(), DType::BF16 | DType::F16 | DType::F32);
+
         let pad_bias = if has_padding {
-            let m = attention_mask.to_dtype(DType::F32)?;
-            let ones = Tensor::ones_like(&m)?;
-            let inv = (ones - m)?;
-            let scaled = (inv * (-1e9_f64))?;
-            Some(scaled.unsqueeze(1)?.unsqueeze(1)?)
+            Some(trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                None,
+                None,
+                OpKind::MaskPrep,
+                attention_mask.is_contiguous(),
+                origin,
+                || {
+                    let m = attention_mask.to_dtype(DType::F32)?;
+                    let ones = Tensor::ones_like(&m)?;
+                    let inv = (ones - m)?;
+                    let neg = if use_metal_sdpa && h.dtype() == DType::F16 {
+                        -1e4_f64
+                    } else {
+                        -1e9_f64
+                    };
+                    let scaled = (inv * neg)?;
+                    scaled.unsqueeze(1)?.unsqueeze(1)
+                },
+            )?)
         } else {
             None
         };
@@ -573,14 +891,44 @@ impl UltraBertEncoder {
             }
         }
 
-        for layer in &self.layers {
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
             let wb = layer
                 .attn
                 .window
                 .and_then(|w| win_biases.get(&w).and_then(|opt| opt.as_ref()));
-            h = layer.forward(&h, pad_bias.as_ref(), wb, &self.rope)?;
+            h = layer.forward_with_hook(
+                &h,
+                pad_bias.as_ref(),
+                wb,
+                &self.rope,
+                use_metal_sdpa,
+                layer_idx,
+                pass,
+                origin,
+                hook,
+            )?;
         }
-        self.final_norm.forward(&h)
+        trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            None,
+            None,
+            OpKind::FinalNorm,
+            h.is_contiguous(),
+            origin,
+            || self.final_norm.forward(&h),
+        )
+    }
+
+    fn forward_impl(
+        &self,
+        input_ids: &Tensor,
+        attention_mask: &Tensor,
+        has_padding: bool,
+    ) -> Result<Tensor> {
+        let mut hook = NoopHook;
+        self.forward_with_hook(input_ids, attention_mask, has_padding, "forward", &mut hook)
     }
 }
 

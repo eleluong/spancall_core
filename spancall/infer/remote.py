@@ -371,6 +371,7 @@ class RemoteResolver(BaseResolver):
         list_decode_step_ratio: float = 0.35,
         joint_search_max_nodes: int = 50_000,
         skip_step2_if_complex: bool = False,
+        resolve_mode: Optional[str] = "single_pass",
         verbose: bool = False,
     ) -> None:
         self._transport = _JsonTransport(
@@ -397,6 +398,7 @@ class RemoteResolver(BaseResolver):
             "list_decode_step_ratio": float(list_decode_step_ratio),
             "joint_search_max_nodes": max(1, int(joint_search_max_nodes)),
             "skip_step2_if_complex": bool(skip_step2_if_complex),
+            "resolve_mode": str(resolve_mode) if resolve_mode is not None else None,
             "verbose": bool(verbose),
         }
 

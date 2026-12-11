@@ -89,7 +89,11 @@ impl ToolHead {
         }
         all_idx.extend_from_slice(&cls_idx);
 
-        let h_flat = h.contiguous()?.reshape((b * max_l, d))?;
+        let h_flat = if h.is_contiguous() {
+            h.reshape((b * max_l, d))?
+        } else {
+            h.contiguous()?.reshape((b * max_l, d))?
+        };
         let idx_t = Tensor::from_vec(all_idx, total_t * 2, h.device())?;
         let gathered = h_flat
             .index_select(&idx_t, 0)?
@@ -359,7 +363,11 @@ impl LeanPointerHead {
         all_idx.extend_from_slice(&flat_start_idx);
         all_idx.extend_from_slice(&flat_end_idx);
 
-        let h_flat = h.contiguous()?.reshape((b * max_l, d))?;
+        let h_flat = if h.is_contiguous() {
+            h.reshape((b * max_l, d))?
+        } else {
+            h.contiguous()?.reshape((b * max_l, d))?
+        };
         let idx_t = Tensor::from_vec(all_idx, total_idx, h.device())?;
         let gathered = h_flat
             .index_select(&idx_t, 0)?

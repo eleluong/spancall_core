@@ -2543,6 +2543,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "spancall-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "candle-core",
+ "candle-nn",
+ "clap",
+ "serde",
+ "serde_json",
+ "spancall-model",
+]
+
+[[package]]
 name = "spancall-model"
 version = "0.1.0"
 dependencies = [
@@ -2550,6 +2563,10 @@ dependencies = [
  "candle-core",
  "candle-flash-attn",
  "candle-nn",
+ "cudarc 0.19.10",
+ "half",
+ "rayon",
+ "safetensors 0.7.0",
  "serde",
  "serde_json",
 ]
@@ -2558,6 +2575,7 @@ dependencies = [
 name = "spancall-pipeline"
 version = "0.1.0"
 dependencies = [
+ "ahash",
  "anyhow",
  "candle-core",
  "chrono",
@@ -2575,8 +2593,12 @@ dependencies = [
 name = "spancall-server"
 version = "0.1.0"
 dependencies = [
+ "ahash",
  "anyhow",
  "axum",
+ "bytes",
+ "candle-core",
+ "candle-nn",
  "clap",
  "hyper",
  "hyper-util",
@@ -2584,6 +2606,7 @@ dependencies = [
  "serde_json",
  "spancall-model",
  "spancall-pipeline",
+ "tokenizers",
  "tokio",
  "tower",
  "tracing",

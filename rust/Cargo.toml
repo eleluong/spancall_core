@@ -4,6 +4,7 @@ members = [
     "crates/spancall-model",
     "crates/spancall-pipeline",
     "crates/spancall-server",
+    "crates/spancall-bench",
 ]
 
 [workspace.package]
@@ -12,14 +13,22 @@ edition = "2021"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+ahash = "0.8"
 anyhow = "1.0"
 axum = "0.7"
+bytes = "1.12"
 candle-core = "0.9"
 candle-flash-attn = "0.9"
 candle-nn = "0.9"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.5", features = ["derive"] }
+cudarc = "0.19"
+half = "2.7"
+hyper = "1"
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1"] }
+rayon = "1.12"
 regex = "1.10"
+safetensors = "0.7"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "1.0"

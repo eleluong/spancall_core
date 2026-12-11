@@ -13,11 +13,13 @@ mkl = ["spancall-model/mkl"]
 flash-attn = ["spancall-model/flash-attn"]
 
 [dependencies]
+ahash.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+bytes.workspace = true
 clap.workspace = true
-hyper = "1"
-hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1"] }
+hyper.workspace = true
+hyper-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 spancall-model = { path = "../spancall-model" }
@@ -26,3 +28,8 @@ tokio.workspace = true
 tower = "0.5"
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+candle-core.workspace = true
+candle-nn.workspace = true
+tokenizers.workspace = true

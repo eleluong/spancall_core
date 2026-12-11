@@ -241,6 +241,9 @@ pub struct ResolveOptions {
     /// Opt-in Router+Schema optimization (default false; excluded from parity mode).
     #[serde(default)]
     pub skip_step2_if_complex: bool,
+    /// Optional resolution mode override: `"two_step"` or `"single_pass"`.
+    #[serde(default)]
+    pub resolve_mode: Option<String>,
     #[serde(default)]
     pub verbose: bool,
 }
@@ -265,6 +268,7 @@ impl Default for ResolveOptions {
             list_decode_step_ratio: default_list_decode_step_ratio(),
             joint_search_max_nodes: default_joint_search_max_nodes(),
             skip_step2_if_complex: false,
+            resolve_mode: None,
             verbose: false,
         }
     }

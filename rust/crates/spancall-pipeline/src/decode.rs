@@ -77,6 +77,7 @@ pub struct LeanJointDecoder {
     /// Set when the joint search hit `max_nodes`; the reported top-k may then be
     /// incomplete, so callers should treat `joint_margin` as a lower bound.
     pub last_budget_exhausted: bool,
+    pub last_nodes_visited: usize,
 }
 
 impl LeanJointDecoder {
@@ -97,6 +98,7 @@ impl LeanJointDecoder {
             min_posterior,
             last_refusals: HashMap::new(),
             last_budget_exhausted: false,
+            last_nodes_visited: 0,
         }
     }
 
@@ -324,6 +326,7 @@ impl LeanJointDecoder {
             }
         }
 
+        self.last_nodes_visited = nodes;
         if exhausted {
             self.last_budget_exhausted = true;
         }

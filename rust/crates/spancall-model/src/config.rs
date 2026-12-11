@@ -15,7 +15,7 @@ fn default_max_cands() -> Option<usize> {
     Some(2048)
 }
 fn default_resolve_mode() -> String {
-    "two_step".to_string()
+    "single_pass".to_string()
 }
 fn default_true() -> bool {
     true
@@ -110,6 +110,136 @@ pub struct ResolveConfig {
     /// Cap on `batch_rows × padded_len` for a single batched Step-2 forward.
     #[serde(default = "default_max_tokens_per_batch")]
     pub max_tokens_per_batch: usize,
+    /// Optional quantization tag written by exporter (e.g. "int8", "fp16", "bf16", "fp32").
+    #[serde(default)]
+    pub quantization: Option<String>,
+    /// Optional 0-based backbone layer indices kept in dense FP16/FP32 even in an int8 bundle.
+    #[serde(default)]
+    pub fp16_layers: Vec<usize>,
+    /// Optional template layout mode (`None` / `"bidirectional"` for v4, `"prefix_causal"` for v4.1).
+    #[serde(default)]
+    pub template_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputeType {
+    Auto,
+    Float32,
+    Float16,
+    BFloat16,
+    Int8Float32,
+    Int8Float16,
+    Int8BFloat16,
+}
+
+impl ComputeType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Float32 => "float32",
+            Self::Float16 => "float16",
+            Self::BFloat16 => "bfloat16",
+            Self::Int8Float32 => "int8_float32",
+            Self::Int8Float16 => "int8_float16",
+            Self::Int8BFloat16 => "int8_bfloat16",
+        }
+    }
+
+    pub fn is_int8(self) -> bool {
+        matches!(
+            self,
+            Self::Int8Float32 | Self::Int8Float16 | Self::Int8BFloat16
+        )
+    }
+
+    pub fn output_dtype(self) -> DType {
+        match self {
+            Self::Auto | Self::Float32 | Self::Int8Float32 => DType::F32,
+            Self::Float16 | Self::Int8Float16 => DType::F16,
+            Self::BFloat16 | Self::Int8BFloat16 => DType::BF16,
+        }
+    }
+}
+
+pub fn parse_compute_type(spec: &str) -> anyhow::Result<ComputeType> {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "auto" | "default" => Ok(ComputeType::Auto),
+        "fp32" | "float32" | "f32" => Ok(ComputeType::Float32),
+        "fp16" | "float16" | "f16" => Ok(ComputeType::Float16),
+        "bf16" | "bfloat16" => Ok(ComputeType::BFloat16),
+        "int8" | "int8_float32" | "int8_fp32" => Ok(ComputeType::Int8Float32),
+        "int8_float16" | "int8_fp16" => Ok(ComputeType::Int8Float16),
+        "int8_bfloat16" | "int8_bf16" => Ok(ComputeType::Int8BFloat16),
+        other => anyhow::bail!(
+            "Unsupported compute_type '{other}'; expected auto|float32|float16|bfloat16|int8_float32|int8_float16|int8_bfloat16"
+        ),
+    }
+}
+
+/// Implicit hardware conversion matrix matching CTranslate2 quantization rules.
+pub fn resolve_compute_type(
+    requested: ComputeType,
+    bundle_is_int8: bool,
+    device: &Device,
+) -> ComputeType {
+    if device.is_metal() {
+        return match requested {
+            ComputeType::Float32 => ComputeType::Float32,
+            ComputeType::BFloat16 | ComputeType::Int8BFloat16 => ComputeType::BFloat16,
+            // Apple Silicon Metal expands stored INT8 -> F16 once on load (faster & exact vs Metal INT8).
+            ComputeType::Auto
+            | ComputeType::Float16
+            | ComputeType::Int8Float32
+            | ComputeType::Int8Float16 => ComputeType::Float16,
+        };
+    }
+    if device.is_cuda() {
+        let has_cuda_int8 = cfg!(feature = "cuda");
+        return match requested {
+            ComputeType::Auto => {
+                if bundle_is_int8 {
+                    if has_cuda_int8 {
+                        ComputeType::Int8Float16
+                    } else {
+                        ComputeType::Float16
+                    }
+                } else {
+                    ComputeType::BFloat16
+                }
+            }
+            ComputeType::Int8Float16 | ComputeType::Int8Float32 => {
+                if has_cuda_int8 {
+                    ComputeType::Int8Float16
+                } else {
+                    ComputeType::Float16
+                }
+            }
+            ComputeType::Int8BFloat16 => {
+                if has_cuda_int8 {
+                    ComputeType::Int8BFloat16
+                } else {
+                    ComputeType::BFloat16
+                }
+            }
+            other => other,
+        };
+    }
+    // CPU (x86-64 / ARM64)
+    match requested {
+        ComputeType::Auto => {
+            if bundle_is_int8 {
+                ComputeType::Int8Float32
+            } else {
+                ComputeType::Float32
+            }
+        }
+        ComputeType::Int8Float32 | ComputeType::Int8Float16 | ComputeType::Int8BFloat16 => {
+            ComputeType::Int8Float32
+        }
+        ComputeType::Float16 | ComputeType::BFloat16 => ComputeType::Float32,
+        ComputeType::Float32 => ComputeType::Float32,
+    }
 }
 
 fn default_max_tokens_per_batch() -> usize {
@@ -154,7 +284,7 @@ pub fn select_device(spec: &str) -> anyhow::Result<Device> {
             if let Ok(d) = Device::new_cuda(0) {
                 return Ok(d);
             }
-            #[cfg(feature = "metal")]
+            #[cfg(any(feature = "metal", target_os = "macos"))]
             if let Ok(d) = Device::new_metal(0) {
                 return Ok(d);
             }

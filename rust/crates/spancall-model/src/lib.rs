@@ -1,11 +1,24 @@
 pub mod config;
+#[cfg(feature = "cuda")]
+pub mod cuda_int8;
 pub mod engine;
 pub mod heads;
+pub mod hooks;
+pub mod kv_cache;
 pub mod modernbert;
+pub mod quant;
 pub mod ultrabert;
 
-pub use config::{BackboneKind, ResolveConfig};
-pub use engine::{SpanCallEncoder, SpanCallEngine, Step1Output, Step1Row, Step2Output, Step2Row};
+pub use config::{parse_compute_type, resolve_compute_type, BackboneKind, ComputeType, ResolveConfig};
+pub use engine::{
+    BackboneEncoder, SpanCallEncoder, SpanCallEngine, Step1Output, Step1Row, Step2Output, Step2Row,
+};
 pub use heads::{LeanPointerHead, ToolHead};
+pub use hooks::{
+    ChromeTraceCollector, LayerSummary, ModelHook, NoopHook, OpEvent, OpKind, OpSummary,
+    ParityLayerDiff, ParityTapCollector, ProfileReport, SummaryCollector, TensorTapStats,
+};
+pub use kv_cache::{LayerKv, PrefixKvCache, PrefixKvPool};
 pub use modernbert::ModernBertEncoder;
+pub use quant::{EmbeddingLayer, Int8CpuLinear, Int8Embedding, Int8Weight, LinearLayer, QuantBundleContext};
 pub use ultrabert::{UltraBertConfig, UltraBertEncoder};

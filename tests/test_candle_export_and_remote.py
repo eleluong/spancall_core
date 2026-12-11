@@ -305,3 +305,38 @@ def test_remote_clients_and_router_integration() -> None:
     assert opts["list_decode_rel_threshold"] == 0.2
     assert opts["list_decode_step_ratio"] == 0.3
     assert opts["joint_search_max_nodes"] == 1234
+
+
+def test_export_candle_bundle_int8_with_fp16_layers(tmp_path: Path) -> None:
+    resolver, rc = _build_synthetic_resolver(max_cands=1024, hidden_size=32, head_dim=16)
+    bundle_dir = tmp_path / "bundle_int8"
+    summary = export_candle_bundle(
+        resolver.model,
+        resolver.tokenizer,
+        bundle_dir,
+        resolve_config=rc,
+        backbone_dtype="int8",
+        fp16_layers=[0],
+    )
+    assert summary["quantized_tensor_count"] > 0
+    assert summary["fp16_layers"] == [0]
+
+    tensors = load_file(str(bundle_dir / "model.safetensors"))
+    i8_keys = [k for k, t in tensors.items() if t.dtype == torch.int8]
+    assert i8_keys, "Expected quantized int8 tensors in model.safetensors"
+    for k in i8_keys:
+        assert not k.startswith("backbone.layers.0."), f"layer 0 should stay fp16, got {k}"
+        scale_key = f"{k}_scale"
+        assert scale_key in tensors
+        assert tensors[scale_key].dtype == torch.float32
+        assert tensors[scale_key].shape[0] == tensors[k].shape[0]
+
+    for k, t in tensors.items():
+        if k.startswith(("tool_head.", "pointer_head.")):
+            assert t.dtype == torch.float32, f"{k} must stay fp32"
+        if k.startswith("backbone.layers.0.") and t.is_floating_point():
+            assert t.dtype == torch.float16, f"layer 0 tensor {k} expected fp16"
+
+    out_rc = json.loads((bundle_dir / "resolve_config.json").read_text(encoding="utf-8"))
+    assert out_rc["quantization"] == "int8"
+    assert out_rc["fp16_layers"] == [0]

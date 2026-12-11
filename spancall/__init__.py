@@ -18,6 +18,14 @@ _PUBLIC = {
     "ToolCallOutcome": "spancall.combine",
     "coerce_tools": "spancall.combine",
     "load_resolver": "spancall.hub",
+    "SpanCallEngine": "spancall.runtime",
+    "PolicyConfig": "spancall.policy",
+    "ToolRule": "spancall.policy",
+    "SpanCallEvent": "spancall.telemetry",
+    "SpanCallRouter": "spancall.sdk.router",
+    "SpanCallMeta": "spancall.sdk.router",
+    "wrap_openai": "spancall.sdk.openai_wrapper",
+    "PrefetchMiddleware": "spancall.sdk.prefetch",
 }
 __all__ = ["__version__", *_PUBLIC]
 

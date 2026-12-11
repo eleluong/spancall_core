@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
-_BACKBONE_DTYPE_NAMES = {"fp32", "float32", "fp16", "float16", "bf16", "bfloat16"}
+_BACKBONE_DTYPE_NAMES = {"fp32", "float32", "fp16", "float16", "bf16", "bfloat16", "int8"}
+_LAYER_RE = re.compile(r"^backbone\.layers\.(\d+)\.")
 
 
 def expected_head_param_count(hidden_dim: int, head_dim: int, max_span_width: int) -> int:
@@ -24,16 +26,30 @@ def expected_head_param_count(hidden_dim: int, head_dim: int, max_span_width: in
     return tool_head_params + pointer_head_params
 
 
+def _quantize_per_row_int8(tensor: Any) -> Tuple[Any, Any]:
+    """Symmetric per-row INT8 quantization (Wu et al. 2016): ``scale = 127 / max(|W[i,:]|)``."""
+    import torch
+
+    t_f32 = tensor.to(dtype=torch.float32)
+    max_abs = t_f32.abs().amax(dim=1).clamp_min(1e-8)
+    scale = (127.0 / max_abs).to(dtype=torch.float32).contiguous()
+    q = torch.round(t_f32 * scale.unsqueeze(1)).clamp(-127.0, 127.0).to(dtype=torch.int8).contiguous()
+    return q, scale
+
+
 def normalize_candle_state_dict(
     state_dict: Mapping[str, Any],
     *,
     backbone_dtype: str = "fp32",
+    fp16_layers: Optional[Sequence[int]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Normalize ``LeanSpanCallModel`` state dict keys and dtypes for Candle.
 
     Rules (docs/deployment_candle.md §3):
     1. Strip wrapper nesting so ``backbone.backbone.*`` becomes ``backbone.*``.
-    2. Cast ``backbone.*`` tensors to ``backbone_dtype`` (``fp32``/``fp16``/``bf16``).
+    2. Cast ``backbone.*`` tensors to ``backbone_dtype`` (``fp32``/``fp16``/``bf16``/``int8``).
+       When ``backbone_dtype == "int8"``, 2D Linear & Embedding weights (not in ``fp16_layers``)
+       are stored as ``torch.int8`` + ``<key>_scale`` in ``torch.float32``.
     3. Always keep ``tool_head.*`` and ``pointer_head.*`` in ``torch.float32``
        and contiguous on CPU to preserve the ``min_joint_margin = 0.02`` gate.
     """
@@ -44,6 +60,8 @@ def normalize_candle_state_dict(
         raise ValueError(
             f"Unsupported backbone_dtype {backbone_dtype!r}; expected one of {sorted(_BACKBONE_DTYPE_NAMES)}"
         )
+    fp16_set = {int(i) for i in (fp16_layers or ())}
+    is_int8 = dtype_key == "int8"
     target_bb_dtype = {
         "fp32": torch.float32,
         "float32": torch.float32,
@@ -51,11 +69,13 @@ def normalize_candle_state_dict(
         "float16": torch.float16,
         "bf16": torch.bfloat16,
         "bfloat16": torch.bfloat16,
+        "int8": torch.float32,
     }[dtype_key]
 
     normalized: Dict[str, torch.Tensor] = {}
     head_param_count = 0
     backbone_param_count = 0
+    quantized_tensor_count = 0
     for raw_key, tensor in state_dict.items():
         if raw_key.startswith("backbone.backbone."):
             key = "backbone." + raw_key[len("backbone.backbone.") :]
@@ -67,10 +87,37 @@ def normalize_candle_state_dict(
             t = t.to(dtype=torch.float32).contiguous()
             head_param_count += int(t.numel())
         elif key.startswith("backbone."):
-            if t.is_floating_point():
-                t = t.to(dtype=target_bb_dtype)
-            t = t.contiguous()
             backbone_param_count += int(t.numel())
+            m_layer = _LAYER_RE.match(key)
+            layer_idx = int(m_layer.group(1)) if m_layer else None
+            is_quantizable_weight = (
+                is_int8
+                and t.is_floating_point()
+                and t.ndim == 2
+                and key.endswith(".weight")
+                and (layer_idx is None or layer_idx not in fp16_set)
+                and (
+                    ".attn." in key
+                    or ".self_attn." in key
+                    or ".mlp." in key
+                    or "tok_embeddings" in key
+                    or "embed_tokens" in key
+                )
+            )
+            if is_quantizable_weight:
+                q, scale = _quantize_per_row_int8(t)
+                if key in normalized or f"{key}_scale" in normalized:
+                    raise ValueError(f"Duplicate normalized tensor key: {key!r} (from {raw_key!r})")
+                normalized[key] = q
+                normalized[f"{key}_scale"] = scale
+                quantized_tensor_count += 1
+                continue
+            if is_int8 and layer_idx is not None and layer_idx in fp16_set and t.is_floating_point():
+                t = t.to(dtype=torch.float16).contiguous()
+            else:
+                if t.is_floating_point():
+                    t = t.to(dtype=target_bb_dtype)
+                t = t.contiguous()
         else:
             t = t.contiguous()
 
@@ -83,6 +130,8 @@ def normalize_candle_state_dict(
         "backbone_param_count": backbone_param_count,
         "head_param_count": head_param_count,
         "tensor_count": len(normalized),
+        "quantized_tensor_count": quantized_tensor_count,
+        "fp16_layers": sorted(fp16_set),
     }
     return normalized, stats
 
@@ -123,6 +172,7 @@ def export_candle_bundle(
     resolve_config: Optional[Mapping[str, Any]] = None,
     backbone_dtype: str = "fp32",
     backbone_type: Optional[str] = None,
+    fp16_layers: Optional[Sequence[int]] = None,
 ) -> Dict[str, Any]:
     """Export a ``LeanSpanCallModel`` + tokenizer into a self-contained Candle bundle.
 
@@ -171,7 +221,9 @@ def export_candle_bundle(
     _save_tokenizer_files(tokenizer, out_dir)
 
     state_dict = model.state_dict()
-    normalized_sd, sd_stats = normalize_candle_state_dict(state_dict, backbone_dtype=backbone_dtype)
+    normalized_sd, sd_stats = normalize_candle_state_dict(
+        state_dict, backbone_dtype=backbone_dtype, fp16_layers=fp16_layers
+    )
 
     hidden_dim = int(getattr(model, "hidden_dim", cfg_dict.get("hidden_size", 0)))
     head_dim = int(getattr(model, "head_dim", 256))
@@ -219,6 +271,8 @@ def export_candle_bundle(
         "prevent_param_collapse": bool(rc.get("prevent_param_collapse", True)),
         "backbone_dtype": sd_stats["backbone_dtype"],
         "head_dtype": "fp32",
+        "quantization": "int8" if sd_stats["backbone_dtype"] == "int8" else None,
+        "fp16_layers": sd_stats["fp16_layers"],
         "head_param_count": sd_stats["head_param_count"],
         "backbone_param_count": sd_stats["backbone_param_count"],
         "pad_token_id": int(pad_token_id),
@@ -275,12 +329,14 @@ class CandleBundleExporter(BaseExporter):
         resolve_config: Optional[Mapping[str, Any]] = None,
         backbone_dtype: str = "fp32",
         backbone_type: Optional[str] = None,
+        fp16_layers: Optional[Sequence[int]] = None,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
         self.resolve_config = dict(resolve_config or {})
         self.backbone_dtype = backbone_dtype
         self.backbone_type = backbone_type
+        self.fp16_layers = list(fp16_layers or ())
 
     def export_bundle(self, output_dir: str | Path) -> Dict[str, Any]:
         """Export the bound model/tokenizer to ``output_dir``."""
@@ -293,6 +349,7 @@ class CandleBundleExporter(BaseExporter):
             resolve_config=self.resolve_config,
             backbone_dtype=self.backbone_dtype,
             backbone_type=self.backbone_type,
+            fp16_layers=self.fp16_layers,
         )
 
     @classmethod
@@ -302,6 +359,7 @@ class CandleBundleExporter(BaseExporter):
         output_dir: str | Path,
         *,
         backbone_dtype: str = "fp32",
+        fp16_layers: Optional[Sequence[int]] = None,
         token: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Load a SpanCall checkpoint via ``spancall.hub.load_resolver`` and export a Candle bundle."""
@@ -316,6 +374,7 @@ class CandleBundleExporter(BaseExporter):
             output_dir,
             resolve_config=rc,
             backbone_dtype=backbone_dtype,
+            fp16_layers=fp16_layers,
         )
 
     def export_onnx(
@@ -331,11 +390,21 @@ def _cli() -> None:
     parser = argparse.ArgumentParser(description="Export a SpanCall checkpoint to a Candle Safetensors bundle.")
     parser.add_argument("--source", required=True, help="Local checkpoint directory or HuggingFace repo id")
     parser.add_argument("--out", required=True, help="Destination bundle directory")
-    parser.add_argument("--backbone-dtype", default="fp32", choices=["fp32", "fp16", "bf16"])
+    parser.add_argument("--backbone-dtype", default="fp32", choices=["fp32", "fp16", "bf16", "int8"])
+    parser.add_argument(
+        "--fp16-layers",
+        default="",
+        help="Comma-separated 0-based layer indices kept in FP16 when --backbone-dtype int8",
+    )
     parser.add_argument("--token", default=None, help="Optional HF Hub token")
     args = parser.parse_args()
+    fp16_layers = [int(x.strip()) for x in args.fp16_layers.split(",") if x.strip()]
     summary = CandleBundleExporter.from_hub_or_dir(
-        args.source, args.out, backbone_dtype=args.backbone_dtype, token=args.token
+        args.source,
+        args.out,
+        backbone_dtype=args.backbone_dtype,
+        fp16_layers=fp16_layers,
+        token=args.token,
     )
     print(json.dumps({k: v for k, v in summary.items() if k != "tensor_keys"}, indent=2))
 

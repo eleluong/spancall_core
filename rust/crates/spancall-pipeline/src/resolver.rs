@@ -4,11 +4,12 @@ use std::path::Path;
 use std::time::Instant;
 use thiserror::Error;
 
-use spancall_model::{SpanCallEngine, Step1Row, Step2Row};
+use spancall_model::{ModelHook, NoopHook, SpanCallEngine, Step1Row, Step2Row};
 
 use crate::cast::{unflatten_args, SchemaValidator, StrictTypeCaster};
 use crate::context::{residual_context_budget, select_recent_context};
 use crate::decode::{is_bracket_lit, softmax, LeanJointDecoder};
+use crate::hooks::{NoopPipelineHook, PipelineCounters, PipelineHook, PipelineStage, StageEvent};
 use crate::masks::{Candidate, CandidateMaskBuilder};
 use crate::schema::{
     LeanCallResult, LeanParameterResolution, LeanResolveResult, ParameterSchema, ResolveOptions,
@@ -67,6 +68,26 @@ enum PrepOutcome {
     Done(LeanResolveResult),
 }
 
+#[inline(always)]
+fn trace_stage<PH: PipelineHook, R, F: FnOnce() -> R>(
+    hook: &mut PH,
+    stage: PipelineStage,
+    detail_count: usize,
+    f: F,
+) -> R {
+    if !hook.is_enabled() {
+        return f();
+    }
+    let t0 = Instant::now();
+    let out = f();
+    hook.on_stage(StageEvent {
+        stage,
+        duration_us: t0.elapsed().as_micros() as u64,
+        detail_count,
+    });
+    out
+}
+
 impl RustResolver {
     pub fn from_engine(model_dir: impl AsRef<Path>, engine: SpanCallEngine) -> anyhow::Result<Self> {
         let tokenizer = SpanTokenizer::from_file(model_dir.as_ref().join("tokenizer.json"))?;
@@ -78,49 +99,82 @@ impl RustResolver {
         })
     }
 
+    fn effective_resolve_mode(&self, opts: &ResolveOptions) -> (&'static str, bool) {
+        let mode = opts
+            .resolve_mode
+            .as_deref()
+            .unwrap_or(&self.engine.resolve_config.resolve_mode);
+        if mode.trim().eq_ignore_ascii_case("single_pass") {
+            ("single_pass", true)
+        } else {
+            ("two_step", false)
+        }
+    }
+
     pub fn resolve(&self, req: &ResolveRequest) -> LeanResolveResult {
+        let mut ph = NoopPipelineHook;
+        let mut mh = NoopHook;
+        self.resolve_with_hooks(req, &mut ph, &mut mh)
+    }
+
+    pub fn resolve_with_hooks<PH: PipelineHook, MH: ModelHook>(
+        &self,
+        req: &ResolveRequest,
+        phook: &mut PH,
+        mhook: &mut MH,
+    ) -> LeanResolveResult {
         let rc = &self.engine.resolve_config;
         let opts = &req.options;
+        let (mode_str, use_single_pass) = self.effective_resolve_mode(opts);
 
         if req.tools.is_empty() {
             let mut r = LeanResolveResult::abstain("no_candidates", 0.0);
             r.features.insert("n_candidates".into(), json!(0));
             r.features.insert("empty_candidates".into(), json!(true));
-            r.features.insert("resolve_mode".into(), json!("two_step"));
+            r.features.insert("resolve_mode".into(), json!(mode_str));
             return r;
         }
 
         // T=1 matches try_resolve_candidates(): skip Step 1 completely.
         if req.tools.len() == 1 {
-            let mut res = self.resolve_focused(
+            let mut res = self.resolve_focused_with_hooks(
                 &req.tools[0],
                 &req.utterance,
                 &req.recent_context,
                 req.now.as_deref(),
                 opts,
+                phook,
+                mhook,
             );
-            res.features.insert("resolve_mode".into(), json!("two_step"));
+            res.features.insert("resolve_mode".into(), json!(mode_str));
             return res;
         }
 
         // Step 1: score all candidate <|tool|> anchors (never <|none|>).
         let t0 = Instant::now();
         let max_seq_len = rc.max_seq_len;
-        let eff_budget = residual_context_budget(
-            &req.tools,
-            &req.utterance,
-            req.now.as_deref(),
-            max_seq_len,
-            rc.context_budget_tokens,
-            Some(&self.tokenizer),
-        );
-        let (sel_recent, mut ctx_feats) = select_recent_context(
-            &req.recent_context,
-            &req.tools,
-            rc.k_recent,
-            eff_budget,
-            Some(&self.tokenizer),
-            12,
+        let (sel_recent, mut ctx_feats) = trace_stage(
+            phook,
+            PipelineStage::ContextSelect,
+            req.recent_context.len(),
+            || {
+                let eff_budget = residual_context_budget(
+                    &req.tools,
+                    &req.utterance,
+                    req.now.as_deref(),
+                    max_seq_len,
+                    rc.context_budget_tokens,
+                    Some(&self.tokenizer),
+                );
+                select_recent_context(
+                    &req.recent_context,
+                    &req.tools,
+                    rc.k_recent,
+                    eff_budget,
+                    Some(&self.tokenizer),
+                    12,
+                )
+            },
         );
 
         let (now_date, now_fallback) = parse_date(req.now.as_deref());
@@ -131,7 +185,12 @@ impl RustResolver {
                 "failed to parse `now`; relative dates resolved against the fallback epoch"
             );
         }
-        let output1 = match build_input_multi(&req.tools, &req.utterance, &sel_recent, now_date) {
+        let output1 = match trace_stage(
+            phook,
+            PipelineStage::TemplateRender,
+            req.tools.len(),
+            || build_input_multi(&req.tools, &req.utterance, &sel_recent, now_date),
+        ) {
             Ok(o) => o,
             Err(e) => {
                 let mut r = LeanResolveResult::abstain(format!("sanitize: {e}"), elapsed_ms(t0));
@@ -140,22 +199,33 @@ impl RustResolver {
             }
         };
 
-        let (ids1, per_tok1, _off1) =
-            match self.tokenizer.tokenize_legend(&output1, Some(max_seq_len)) {
-                Ok(t) => t,
-                Err(e) => {
-                    let is_ov = e.reason.starts_with("overflow");
-                    let reason = if is_ov {
-                        format!("context_overflow: {e}")
-                    } else {
-                        format!("sanitize: {e}")
-                    };
-                    let mut r = LeanResolveResult::abstain(reason, elapsed_ms(t0));
-                    ctx_feats.insert("context_overflow_seq".into(), json!(is_ov));
-                    r.features.extend(ctx_feats);
-                    return r;
-                }
-            };
+        let (ids1, per_tok1, off1) = match trace_stage(
+            phook,
+            PipelineStage::Tokenize,
+            output1.text.len(),
+            || self.tokenizer.tokenize_legend(&output1, Some(max_seq_len)),
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                let is_ov = e.reason.starts_with("overflow");
+                let reason = if is_ov {
+                    format!("context_overflow: {e}")
+                } else {
+                    format!("sanitize: {e}")
+                };
+                let mut r = LeanResolveResult::abstain(reason, elapsed_ms(t0));
+                ctx_feats.insert("context_overflow_seq".into(), json!(is_ov));
+                r.features.extend(ctx_feats);
+                return r;
+            }
+        };
+        if phook.is_enabled() {
+            phook.on_counters(&PipelineCounters {
+                n_context_rows: sel_recent.len(),
+                seq_len_step1: ids1.len(),
+                ..Default::default()
+            });
+        }
 
         let tool_positions: Vec<i64> = per_tok1
             .iter()
@@ -181,10 +251,34 @@ impl RustResolver {
 
         let pre_ms = elapsed_ms(t0);
         let attn1 = vec![1u32; ids1.len()];
-        let step1 = match self
-            .engine
-            .forward_step1(&[ids1.clone()], &[attn1], &[tool_positions], Some(&[0]))
-        {
+        let (step1, hidden_opt) = match trace_stage(
+            phook,
+            PipelineStage::Step1Infer,
+            ids1.len(),
+            || {
+                if use_single_pass {
+                    self.engine
+                        .forward_step1_with_hidden_and_hook(
+                            &[ids1.clone()],
+                            &[attn1],
+                            &[tool_positions],
+                            Some(&[0]),
+                            mhook,
+                        )
+                        .map(|(s, h)| (s, Some(h)))
+                } else {
+                    self.engine
+                        .forward_step1_with_hook(
+                            &[ids1.clone()],
+                            &[attn1],
+                            &[tool_positions],
+                            Some(&[0]),
+                            mhook,
+                        )
+                        .map(|s| (s, None))
+                }
+            },
+        ) {
             Ok(s) => s,
             Err(e) => {
                 return LeanResolveResult::error(format!("step1_error: {e}"), elapsed_ms(t0));
@@ -236,7 +330,7 @@ impl RustResolver {
             if let Some(call) = res.calls.first_mut() {
                 call.tool_prob = winner_p;
             }
-            res.features.insert("resolve_mode".into(), json!("two_step"));
+            res.features.insert("resolve_mode".into(), json!(mode_str));
             res.features.insert("tool_scores".into(), Value::Object(tool_scores_map));
             res.features.insert("enc_ms".into(), json!(step1.enc_ms));
             res.features.insert("heads_ms".into(), json!(step1.heads_ms));
@@ -275,7 +369,7 @@ impl RustResolver {
                 features: HashMap::new(),
             };
             res.features.extend(ctx_feats);
-            res.features.insert("resolve_mode".into(), json!("two_step"));
+            res.features.insert("resolve_mode".into(), json!(mode_str));
             res.features.insert("tool_scores".into(), Value::Object(tool_scores_map));
             res.features.insert("pre_ms".into(), json!(pre_ms));
             res.features.insert("enc_ms".into(), json!(step1.enc_ms));
@@ -310,13 +404,61 @@ impl RustResolver {
             })
             .collect();
         let schemas_ref: Vec<&ToolDefinition> = pairs.iter().map(|(s, _)| *s).collect();
-        let parts = self.resolve_many_focused(
-            &schemas_ref,
-            &req.utterance,
-            &sel_recent,
-            req.now.as_deref(),
-            opts,
-        );
+        let parts: Vec<LeanResolveResult> = if let Some(ref h) = hidden_opt {
+            schemas_ref
+                .iter()
+                .map(|&schema_i| {
+                    match self.prepare_focused_from_rendered_with_hook(
+                        schema_i,
+                        &output1,
+                        ids1.clone(),
+                        &per_tok1,
+                        &off1,
+                        sel_recent.len(),
+                        HashMap::new(),
+                        0.0,
+                        t0,
+                        opts,
+                        phook,
+                    ) {
+                        PrepOutcome::Done(r) => r,
+                        PrepOutcome::Ready(prep) => {
+                            match self.engine.forward_pointer_from_hidden_with_hook(
+                                h,
+                                &[prep.param_pos.clone()],
+                                &[prep.starts_mat.clone()],
+                                &[prep.ends_mat.clone()],
+                                mhook,
+                            ) {
+                                Ok((mut logits_rows, heads_ms)) => {
+                                    let row_logits = logits_rows.pop().unwrap_or_default();
+                                    self.finish_focused_with_hook(
+                                        schema_i,
+                                        &prep,
+                                        &row_logits,
+                                        0.0,
+                                        heads_ms,
+                                        opts,
+                                        phook,
+                                    )
+                                }
+                                Err(e) => prep.done_result(format!("step2_error: {e}")),
+                            }
+                        }
+                    }
+                })
+                .collect()
+        } else {
+            self.resolve_many_focused_with_hooks(
+                &schemas_ref,
+                &req.utterance,
+                &sel_recent,
+                req.now.as_deref(),
+                opts,
+                phook,
+                mhook,
+            )
+        };
 
         let mut calls: Vec<LeanCallResult> = Vec::new();
         let mut first_res: Option<LeanResolveResult> = None;
@@ -357,7 +499,7 @@ impl RustResolver {
             .unwrap_or(0.0);
         res.latency_ms += pre_ms + step1.enc_ms + step1.heads_ms;
         res.features.extend(ctx_feats);
-        res.features.insert("resolve_mode".into(), json!("two_step"));
+        res.features.insert("resolve_mode".into(), json!(mode_str));
         res.features.insert("step1_pre_ms".into(), json!(pre_ms));
         res.features.insert("step1_enc_ms".into(), json!(step1.enc_ms));
         res.features.insert("step1_heads_ms".into(), json!(step1.heads_ms));
@@ -386,11 +528,22 @@ impl RustResolver {
     ///   buckets, and runs one `forward_step2_ragged` per bucket.
     /// - Phase 3: decodes and merges per-request results in input order.
     pub fn resolve_batch(&self, requests: &[ResolveRequest]) -> Vec<LeanResolveResult> {
+        let mut ph = NoopPipelineHook;
+        let mut mh = NoopHook;
+        self.resolve_batch_with_hooks(requests, &mut ph, &mut mh)
+    }
+
+    pub fn resolve_batch_with_hooks<PH: PipelineHook, MH: ModelHook>(
+        &self,
+        requests: &[ResolveRequest],
+        phook: &mut PH,
+        mhook: &mut MH,
+    ) -> Vec<LeanResolveResult> {
         if requests.is_empty() {
             return Vec::new();
         }
         if requests.len() == 1 {
-            return vec![self.resolve(&requests[0])];
+            return vec![self.resolve_with_hooks(&requests[0], phook, mhook)];
         }
 
         let rc = &self.engine.resolve_config;
@@ -403,14 +556,17 @@ impl RustResolver {
         let mut multi_indices: Vec<usize> = Vec::new();
 
         for (idx, req) in requests.iter().enumerate() {
+            let (mode_str, use_single_pass) = self.effective_resolve_mode(&req.options);
             if req.tools.is_empty() {
                 let mut r = LeanResolveResult::abstain("no_candidates", 0.0);
                 r.features.insert("n_candidates".into(), json!(0));
                 r.features.insert("empty_candidates".into(), json!(true));
-                r.features.insert("resolve_mode".into(), json!("two_step"));
+                r.features.insert("resolve_mode".into(), json!(mode_str));
                 results[idx] = Some(r);
             } else if req.tools.len() == 1 {
                 single_indices.push(idx);
+            } else if use_single_pass {
+                results[idx] = Some(self.resolve_with_hooks(req, phook, mhook));
             } else {
                 multi_indices.push(idx);
             }
@@ -558,7 +714,12 @@ impl RustResolver {
                 })
                 .collect();
 
-            match self.engine.forward_step1_ragged(&rows, pad_id) {
+            match trace_stage(
+                phook,
+                PipelineStage::Step1Infer,
+                rows.len(),
+                || self.engine.forward_step1_ragged_with_hook(&rows, pad_id, mhook),
+            ) {
                 Ok((logits_rows, enc_ms, heads_ms)) => {
                     for (offset, row_logits) in logits_rows.into_iter().enumerate() {
                         let prep = &s1_preps[start + offset];
@@ -721,12 +882,13 @@ impl RustResolver {
                 .get(&req_idx)
                 .map(|m| m.sel_recent.as_slice())
                 .unwrap_or(req.recent_context.as_slice());
-            match self.prepare_focused(
+            match self.prepare_focused_with_hook(
                 schema,
                 &req.utterance,
                 recent_slice,
                 req.now.as_deref(),
                 &req.options,
+                phook,
             ) {
                 PrepOutcome::Ready(prep) => s2_preps.push(PreparedStep2Job {
                     req_idx,
@@ -766,18 +928,24 @@ impl RustResolver {
                 })
                 .collect();
 
-            match self.engine.forward_step2_ragged(&rows, pad_id) {
+            match trace_stage(
+                phook,
+                PipelineStage::Step2Infer,
+                rows.len(),
+                || self.engine.forward_step2_ragged_with_hook(&rows, pad_id, mhook),
+            ) {
                 Ok((logits_rows, enc_ms, heads_ms)) => {
                     for (offset, row_logits) in logits_rows.into_iter().enumerate() {
                         let job = &s2_preps[start + offset];
                         let req = &requests[job.req_idx];
-                        let res = self.finish_focused(
+                        let res = self.finish_focused_with_hook(
                             &req.tools[job.tool_idx],
                             &job.prep,
                             &row_logits,
                             enc_ms,
                             heads_ms,
                             &req.options,
+                            phook,
                         );
                         s2_results.insert((job.req_idx, job.call_idx), res);
                     }
@@ -798,7 +966,8 @@ impl RustResolver {
         // ---------------- Phase 3: Merge per-request results ----------------
         for &idx in &single_indices {
             if let Some(mut res) = s2_results.remove(&(idx, 0)) {
-                res.features.insert("resolve_mode".into(), json!("two_step"));
+                let (mode_str, _) = self.effective_resolve_mode(&requests[idx].options);
+                res.features.insert("resolve_mode".into(), json!(mode_str));
                 results[idx] = Some(res);
             }
         }
@@ -882,39 +1051,70 @@ impl RustResolver {
         now: Option<&str>,
         opts: &ResolveOptions,
     ) -> LeanResolveResult {
-        let prep = match self.prepare_focused(schema, utterance, recent_context, now, opts) {
+        let mut ph = NoopPipelineHook;
+        let mut mh = NoopHook;
+        self.resolve_focused_with_hooks(
+            schema,
+            utterance,
+            recent_context,
+            now,
+            opts,
+            &mut ph,
+            &mut mh,
+        )
+    }
+
+    pub fn resolve_focused_with_hooks<PH: PipelineHook, MH: ModelHook>(
+        &self,
+        schema: &ToolDefinition,
+        utterance: &str,
+        recent_context: &[crate::schema::RecentRow],
+        now: Option<&str>,
+        opts: &ResolveOptions,
+        phook: &mut PH,
+        mhook: &mut MH,
+    ) -> LeanResolveResult {
+        let prep = match self.prepare_focused_with_hook(
+            schema,
+            utterance,
+            recent_context,
+            now,
+            opts,
+            phook,
+        ) {
             PrepOutcome::Ready(p) => p,
             PrepOutcome::Done(r) => return r,
         };
         let attn = vec![1u32; prep.ids.len()];
-        let step2 = match self.engine.forward_step2(
-            std::slice::from_ref(&prep.ids),
-            std::slice::from_ref(&attn),
-            std::slice::from_ref(&prep.param_pos),
-            std::slice::from_ref(&prep.starts_mat),
-            std::slice::from_ref(&prep.ends_mat),
+        let step2 = match trace_stage(
+            phook,
+            PipelineStage::Step2Infer,
+            prep.ids.len(),
+            || {
+                self.engine.forward_step2_with_hook(
+                    std::slice::from_ref(&prep.ids),
+                    std::slice::from_ref(&attn),
+                    std::slice::from_ref(&prep.param_pos),
+                    std::slice::from_ref(&prep.starts_mat),
+                    std::slice::from_ref(&prep.ends_mat),
+                    mhook,
+                )
+            },
         ) {
             Ok(s) => s,
             Err(e) => return prep.done_result(format!("step2_error: {e}")),
         };
-        self.finish_focused(
+        self.finish_focused_with_hook(
             schema,
             &prep,
             &step2.span_logits[0],
             step2.enc_ms,
             step2.heads_ms,
             opts,
+            phook,
         )
     }
 
-    /// Batched Step-2 across several focused calls.
-    ///
-    /// Every call is rendered/masked first (`prepare_focused`); the resulting
-    /// encodings are then length-sorted and packed into padded forwards capped
-    /// at `max_tokens_per_batch` (one bucket = one backbone pass), before each
-    /// call is decoded independently. This mirrors Python's
-    /// `_prep_step2_item` + `_run_encoded_batches` split. Results are returned
-    /// in the same order as `schemas`.
     pub fn resolve_many_focused(
         &self,
         schemas: &[&ToolDefinition],
@@ -922,6 +1122,29 @@ impl RustResolver {
         recent_context: &[crate::schema::RecentRow],
         now: Option<&str>,
         opts: &ResolveOptions,
+    ) -> Vec<LeanResolveResult> {
+        let mut ph = NoopPipelineHook;
+        let mut mh = NoopHook;
+        self.resolve_many_focused_with_hooks(
+            schemas,
+            utterance,
+            recent_context,
+            now,
+            opts,
+            &mut ph,
+            &mut mh,
+        )
+    }
+
+    pub fn resolve_many_focused_with_hooks<PH: PipelineHook, MH: ModelHook>(
+        &self,
+        schemas: &[&ToolDefinition],
+        utterance: &str,
+        recent_context: &[crate::schema::RecentRow],
+        now: Option<&str>,
+        opts: &ResolveOptions,
+        phook: &mut PH,
+        mhook: &mut MH,
     ) -> Vec<LeanResolveResult> {
         if schemas.is_empty() {
             return Vec::new();
@@ -932,7 +1155,8 @@ impl RustResolver {
         // Phase 1 — CPU prep for every call (render, tokenize, masks).
         let mut preps: Vec<(usize, PreparedFocused)> = Vec::new();
         for (i, schema) in schemas.iter().enumerate() {
-            match self.prepare_focused(schema, utterance, recent_context, now, opts) {
+            match self.prepare_focused_with_hook(schema, utterance, recent_context, now, opts, phook)
+            {
                 PrepOutcome::Ready(p) => preps.push((i, p)),
                 PrepOutcome::Done(r) => out[i] = Some(r),
             }
@@ -951,8 +1175,6 @@ impl RustResolver {
 
         let mut start = 0usize;
         while start < preps.len() {
-            // Grow the bucket while `padded_len * rows` still fits the budget;
-            // always admit at least one row so a single oversized call is run.
             let mut end = start;
             let mut bucket_len = 0usize;
             while end < preps.len() {
@@ -975,24 +1197,28 @@ impl RustResolver {
                 })
                 .collect();
 
-            match self.engine.forward_step2_ragged(&rows, pad_id) {
+            match trace_stage(
+                phook,
+                PipelineStage::Step2Infer,
+                rows.len(),
+                || self.engine.forward_step2_ragged_with_hook(&rows, pad_id, mhook),
+            ) {
                 Ok((logits_rows, enc_ms, heads_ms)) => {
                     for (offset, row_logits) in logits_rows.into_iter().enumerate() {
                         let (orig, prep) = &preps[start + offset];
-                        let res = self.finish_focused(
+                        let res = self.finish_focused_with_hook(
                             schemas[*orig],
                             prep,
                             &row_logits,
                             enc_ms,
                             heads_ms,
                             opts,
+                            phook,
                         );
                         out[*orig] = Some(res);
                     }
                 }
                 Err(e) => {
-                    // One backbone failure fails the whole bucket, but each
-                    // call still gets its own error result.
                     let reason = format!("step2_error: {e}");
                     for (orig, prep) in preps[start..end].iter() {
                         out[*orig] = Some(prep.done_result(reason.clone()));
@@ -1011,32 +1237,40 @@ impl RustResolver {
     /// tensors for one focused call. Any early-exit condition (sanitize error,
     /// no anchors, no candidates) is returned as `PrepOutcome::Done` so callers
     /// can keep a single control flow.
-    fn prepare_focused(
+    fn prepare_focused_with_hook<PH: PipelineHook>(
         &self,
         schema: &ToolDefinition,
         utterance: &str,
         recent_context: &[crate::schema::RecentRow],
         now: Option<&str>,
         opts: &ResolveOptions,
+        phook: &mut PH,
     ) -> PrepOutcome {
         let rc = &self.engine.resolve_config;
         let t0 = Instant::now();
         let max_seq_len = rc.max_seq_len;
-        let eff_budget = residual_context_budget(
-            std::slice::from_ref(schema),
-            utterance,
-            now,
-            max_seq_len,
-            rc.context_budget_tokens,
-            Some(&self.tokenizer),
-        );
-        let (sel_recent, mut ctx_feats) = select_recent_context(
-            recent_context,
-            std::slice::from_ref(schema),
-            rc.k_recent,
-            eff_budget,
-            Some(&self.tokenizer),
-            12,
+        let (sel_recent, mut ctx_feats) = trace_stage(
+            phook,
+            PipelineStage::ContextSelect,
+            recent_context.len(),
+            || {
+                let eff_budget = residual_context_budget(
+                    std::slice::from_ref(schema),
+                    utterance,
+                    now,
+                    max_seq_len,
+                    rc.context_budget_tokens,
+                    Some(&self.tokenizer),
+                );
+                select_recent_context(
+                    recent_context,
+                    std::slice::from_ref(schema),
+                    rc.k_recent,
+                    eff_budget,
+                    Some(&self.tokenizer),
+                    12,
+                )
+            },
         );
 
         let (now_date, now_fallback) = parse_date(now);
@@ -1047,11 +1281,11 @@ impl RustResolver {
                 "failed to parse `now`; relative dates resolved against the fallback epoch"
             );
         }
-        let output = match build_input_multi(
-            std::slice::from_ref(schema),
-            utterance,
-            &sel_recent,
-            now_date,
+        let output = match trace_stage(
+            phook,
+            PipelineStage::TemplateRender,
+            1,
+            || build_input_multi(std::slice::from_ref(schema), utterance, &sel_recent, now_date),
         ) {
             Ok(o) => o,
             Err(e) => {
@@ -1062,8 +1296,12 @@ impl RustResolver {
             }
         };
 
-        let (ids, per_tok, offsets) = match self.tokenizer.tokenize_legend(&output, Some(max_seq_len))
-        {
+        let (ids, per_tok, offsets) = match trace_stage(
+            phook,
+            PipelineStage::Tokenize,
+            output.text.len(),
+            || self.tokenizer.tokenize_legend(&output, Some(max_seq_len)),
+        ) {
             Ok(t) => t,
             Err(e) => {
                 let mut r = LeanResolveResult::abstain(format!("sanitize: {e}"), elapsed_ms(t0));
@@ -1073,27 +1311,70 @@ impl RustResolver {
             }
         };
         let pre_ms = elapsed_ms(t0);
+        self.prepare_focused_from_rendered_with_hook(
+            schema,
+            &output,
+            ids,
+            &per_tok,
+            &offsets,
+            sel_recent.len(),
+            ctx_feats,
+            pre_ms,
+            t0,
+            opts,
+            phook,
+        )
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_focused_from_rendered_with_hook<PH: PipelineHook>(
+        &self,
+        schema: &ToolDefinition,
+        output: &crate::template::SpanTemplateOutput,
+        ids: Vec<u32>,
+        per_tok: &[Option<&crate::template::Entry>],
+        offsets: &[(usize, usize)],
+        n_context_rows: usize,
+        ctx_feats: HashMap<String, Value>,
+        pre_ms: f64,
+        t0: Instant,
+        opts: &ResolveOptions,
+        phook: &mut PH,
+    ) -> PrepOutcome {
+        let rc = &self.engine.resolve_config;
+        let max_seq_len = rc.max_seq_len;
         let t_mask = Instant::now();
-        let builder = CandidateMaskBuilder::new(
-            Some(max_seq_len),
-            rc.max_span_width,
-            &opts.candidate_pack_fill,
-        );
         let params = schema.parsed_params();
         let mut cand_masks: HashMap<String, Vec<Candidate>> = HashMap::new();
-        for p in &params {
-            let cands = builder.build_param_masks(
-                p,
-                &output.entries,
-                &offsets,
-                &output.text,
-                &output.char_index,
-                rc.max_cands,
+        trace_stage(phook, PipelineStage::MaskBuild, params.len(), || {
+            let builder = CandidateMaskBuilder::new(
+                Some(max_seq_len),
+                rc.max_span_width,
+                &opts.candidate_pack_fill,
             );
-            cand_masks.insert(p.name.clone(), cands);
-        }
+            for p in &params {
+                let cands = builder.build_param_masks(
+                    p,
+                    &output.entries,
+                    offsets,
+                    &output.text,
+                    &output.char_index,
+                    rc.max_cands,
+                );
+                cand_masks.insert(p.name.clone(), cands);
+            }
+        });
         let mask_ms = elapsed_ms(t_mask);
+
+        if phook.is_enabled() {
+            let total_cands: usize = cand_masks.values().map(|v| v.len()).sum();
+            phook.on_counters(&PipelineCounters {
+                n_cands: total_cands,
+                n_context_rows,
+                seq_len_step2: ids.len(),
+                ..Default::default()
+            });
+        }
 
         // Zero-param tool shortcut: shares empty-candidate gating so `min_joint_margin` matches Python.
         if params.is_empty() {
@@ -1151,7 +1432,7 @@ impl RustResolver {
         }
 
         PrepOutcome::Ready(PreparedFocused {
-            output,
+            output: output.clone(),
             params,
             anchors,
             cand_masks,
@@ -1168,7 +1449,7 @@ impl RustResolver {
     }
 
     /// Decodes Step-2 span logits for one prepared call into a final result.
-    fn finish_focused(
+    fn finish_focused_with_hook<PH: PipelineHook>(
         &self,
         schema: &ToolDefinition,
         prep: &PreparedFocused,
@@ -1176,6 +1457,7 @@ impl RustResolver {
         enc_ms: f64,
         heads_ms: f64,
         opts: &ResolveOptions,
+        phook: &mut PH,
     ) -> LeanResolveResult {
         let output = &prep.output;
         let params = &prep.params;
@@ -1216,11 +1498,23 @@ impl RustResolver {
             .iter()
             .filter_map(|p| p.entity_class.as_ref().map(|ec| (p.name.clone(), ec.clone())))
             .collect();
-        let (_assign, delta, chosen, n_valid) =
-            decoder.decode_detailed(&param_order, &per_param_scores, &entity_classes);
+        let (_assign, delta, chosen, n_valid) = trace_stage(
+            phook,
+            PipelineStage::DfsDecode,
+            param_order.len(),
+            || decoder.decode_detailed(&param_order, &per_param_scores, &entity_classes),
+        );
         let decode_ms = elapsed_ms(t_dec);
+        if phook.is_enabled() {
+            phook.on_counters(&PipelineCounters {
+                dfs_nodes_visited: decoder.last_nodes_visited,
+                dfs_budget_hit: decoder.last_budget_exhausted,
+                ..Default::default()
+            });
+        }
 
         let t_post = Instant::now();
+        let t_cast_hook = if phook.is_enabled() { Some(Instant::now()) } else { None };
         let mut margins: HashMap<String, f64> = HashMap::new();
         for name in &param_order {
             let m = per_param_scores
@@ -1503,6 +1797,13 @@ impl RustResolver {
         };
 
         let post_ms = elapsed_ms(t_post);
+        if let Some(t_ch) = t_cast_hook {
+            phook.on_stage(StageEvent {
+                stage: PipelineStage::CastValidate,
+                duration_us: t_ch.elapsed().as_micros() as u64,
+                detail_count: params.len(),
+            });
+        }
         let latency_ms = pre_ms + mask_ms + enc_ms + heads_ms + decode_ms + post_ms;
 
         ctx_feats.insert("pre_ms".into(), json!(pre_ms));

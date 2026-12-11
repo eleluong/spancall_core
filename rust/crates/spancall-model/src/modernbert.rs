@@ -1,15 +1,31 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use candle_core::{DType, Device, Module, Result, Tensor, D};
 use candle_nn::{
     embedding, linear_no_bias,
     ops::{sdpa, softmax_last_dim},
-    Embedding, LayerNorm, Linear, VarBuilder,
+    LayerNorm, VarBuilder,
 };
 use serde::Deserialize;
 
 use crate::engine::SpanCallEncoder;
+use crate::hooks::{trace_tensor_op, ModelHook, NoopHook, OpKind};
+use crate::kv_cache::{
+    build_block_causal_global_mask, build_block_causal_local_mask, build_rectangular_local_mask,
+    LayerKv, PrefixKvCache,
+};
+use crate::quant::{EmbeddingLayer, LinearLayer, QuantBundleContext};
+
+#[inline]
+fn ensure_contiguous(t: &Tensor) -> Result<(Tensor, bool)> {
+    if t.is_contiguous() {
+        Ok((t.clone(), true))
+    } else {
+        Ok((t.contiguous()?, false))
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 struct RopeSubConfig {
@@ -149,8 +165,13 @@ impl RotaryEmbedding {
 
     /// Slice `(cos, sin)` once per forward pass instead of per layer.
     fn slice(&self, seq_len: usize) -> Result<(Tensor, Tensor)> {
-        let cos = self.cos.narrow(0, 0, seq_len)?.contiguous()?;
-        let sin = self.sin.narrow(0, 0, seq_len)?.contiguous()?;
+        self.slice_range(0, seq_len)
+    }
+
+    /// Slice `(cos, sin)` over `[start, start + len)` for KV-cached suffix positions.
+    fn slice_range(&self, start: usize, len: usize) -> Result<(Tensor, Tensor)> {
+        let cos = self.cos.narrow(0, start, len)?.contiguous()?;
+        let sin = self.sin.narrow(0, start, len)?.contiguous()?;
         Ok((cos, sin))
     }
 
@@ -171,18 +192,51 @@ impl RotaryEmbedding {
 }
 
 struct ModernBertAttention {
-    qkv: Linear,
-    proj: Linear,
+    qkv: LinearLayer,
+    proj: LinearLayer,
     num_attention_heads: usize,
     attention_head_size: usize,
 }
 
 impl ModernBertAttention {
-    fn load(vb: VarBuilder, config: &ModernBertConfig) -> Result<Self> {
+    fn load(
+        vb: VarBuilder,
+        config: &ModernBertConfig,
+        qctx: Option<&QuantBundleContext>,
+        layer_idx: usize,
+    ) -> anyhow::Result<Self> {
         let num_attention_heads = config.num_attention_heads;
         let attention_head_size = config.hidden_size / config.num_attention_heads;
-        let qkv = linear_no_bias(config.hidden_size, config.hidden_size * 3, vb.pp("Wqkv"))?;
-        let proj = linear_no_bias(config.hidden_size, config.hidden_size, vb.pp("Wo"))?;
+        let qkv = match qctx {
+            Some(ctx) => ctx.load_linear(
+                config.hidden_size,
+                config.hidden_size * 3,
+                false,
+                vb.pp("Wqkv"),
+                &format!("backbone.layers.{layer_idx}.attn.Wqkv"),
+                Some(layer_idx),
+            )?,
+            None => LinearLayer::Dense(linear_no_bias(
+                config.hidden_size,
+                config.hidden_size * 3,
+                vb.pp("Wqkv"),
+            )?),
+        };
+        let proj = match qctx {
+            Some(ctx) => ctx.load_linear(
+                config.hidden_size,
+                config.hidden_size,
+                false,
+                vb.pp("Wo"),
+                &format!("backbone.layers.{layer_idx}.attn.Wo"),
+                Some(layer_idx),
+            )?,
+            None => LinearLayer::Dense(linear_no_bias(
+                config.hidden_size,
+                config.hidden_size,
+                vb.pp("Wo"),
+            )?),
+        };
         Ok(Self {
             qkv,
             proj,
@@ -191,59 +245,386 @@ impl ModernBertAttention {
         })
     }
 
-    fn forward(
+    fn forward_with_hook<H: ModelHook>(
         &self,
         hidden_states: &Tensor,
         cos: &Tensor,
         sin: &Tensor,
         attention_mask: Option<&Tensor>,
         use_metal_sdpa: bool,
+        layer_idx: usize,
+        is_local: bool,
+        pass: &'static str,
+        origin: Instant,
+        hook: &mut H,
     ) -> Result<Tensor> {
+        let dev = hidden_states.device();
         let orig_dtype = hidden_states.dtype();
         let (b, seq_len, d) = hidden_states.dims3()?;
-        let qkv = hidden_states
-            .contiguous()?
-            .apply(&self.qkv)?
-            .reshape((
-                b,
-                seq_len,
-                3,
-                self.num_attention_heads,
-                self.attention_head_size,
-            ))?
-            .permute((2, 0, 3, 1, 4))?;
+        let (hs_c, hs_was_contig) = ensure_contiguous(hidden_states)?;
+        let qkv = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::QkvProj,
+            hs_was_contig,
+            origin,
+            || {
+                hs_c.apply(&self.qkv)?
+                    .reshape((
+                        b,
+                        seq_len,
+                        3,
+                        self.num_attention_heads,
+                        self.attention_head_size,
+                    ))?
+                    .permute((2, 0, 3, 1, 4))
+            },
+        )?;
 
         let q = qkv.get(0)?;
         let k = qkv.get(1)?;
-        let v = qkv.get(2)?.contiguous()?;
+        let (v, _) = ensure_contiguous(&qkv.get(2)?)?;
 
-        let (q_f32, k_f32) = RotaryEmbedding::apply_rotary_emb_qkv_f32(&q, &k, cos, sin)?;
+        let mut k_embed_opt: Option<Tensor> = None;
+        let q_embed = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::RopeApply,
+            false,
+            origin,
+            || {
+                let (qe, ke) = RotaryEmbedding::apply_rotary_emb_qkv_f32(&q, &k, cos, sin)?;
+                k_embed_opt = Some(ke);
+                Ok(qe)
+            },
+        )?;
+        let k_embed = k_embed_opt.expect("k_embed set by RopeApply");
 
         let scale = (self.attention_head_size as f64).powf(-0.5);
-        let xs = if use_metal_sdpa {
-            let q_dt = q_f32.to_dtype(orig_dtype)?;
-            let k_dt = k_f32.to_dtype(orig_dtype)?;
-            let sdpa_mask = match attention_mask {
-                Some(mask) => Some(mask.broadcast_as((
-                    b,
-                    self.num_attention_heads,
-                    seq_len,
-                    seq_len,
-                ))?),
-                None => None,
-            };
-            sdpa(&q_dt, &k_dt, &v, sdpa_mask.as_ref(), false, scale as f32, 1.0)?
+        let attn_was_contig = v.is_contiguous();
+        let xs = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::AttnCore,
+            attn_was_contig,
+            origin,
+            || {
+                let raw = if use_metal_sdpa {
+                    let q_dt = q_embed.to_dtype(orig_dtype)?;
+                    let k_dt = k_embed.to_dtype(orig_dtype)?;
+                    let sdpa_mask = match attention_mask {
+                        Some(mask) => Some(mask.broadcast_as((
+                            b,
+                            self.num_attention_heads,
+                            seq_len,
+                            seq_len,
+                        ))?),
+                        None => None,
+                    };
+                    sdpa(&q_dt, &k_dt, &v, sdpa_mask.as_ref(), false, scale as f32, 1.0)?
+                } else if matches!(orig_dtype, DType::F16 | DType::BF16) && !dev.is_cpu() {
+                    // Phase 1: execute heavy QK^T and PV matmuls in native F16/BF16 Tensor Cores,
+                    // keeping softmax + mask addition in F32 for numerical stability.
+                    let q_dt = q_embed.to_dtype(orig_dtype)?;
+                    let k_dt = k_embed.to_dtype(orig_dtype)?.transpose(D::Minus2, D::Minus1)?.contiguous()?;
+                    let mut att = (q_dt.matmul(&k_dt)?.to_dtype(DType::F32)? * scale)?;
+                    if let Some(mask) = attention_mask {
+                        att = att.broadcast_add(mask)?;
+                    }
+                    let att = softmax_last_dim(&att)?.to_dtype(orig_dtype)?;
+                    att.matmul(&v)?
+                } else {
+                    let q_scaled = (q_embed * scale)?;
+                    let mut att = q_scaled.matmul(
+                        &k_embed.transpose(D::Minus2, D::Minus1)?.contiguous()?,
+                    )?;
+                    if let Some(mask) = attention_mask {
+                        att = att.broadcast_add(mask)?;
+                    }
+                    let att = softmax_last_dim(&att)?.to_dtype(orig_dtype)?;
+                    att.matmul(&v)?
+                };
+                raw.transpose(1, 2)?.contiguous()?.reshape((b, seq_len, d))
+            },
+        )?;
+        let (xs_c, proj_was_contig) = ensure_contiguous(&xs)?;
+        trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::AttnProj,
+            proj_was_contig,
+            origin,
+            || xs_c.apply(&self.proj),
+        )
+    }
+
+    /// v4.1 Prefix-Causal prefill: runs attention over `0..P` and captures post-RoPE `(K, V)`.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_prefix_with_hook<H: ModelHook>(
+        &self,
+        hidden_states: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        attention_mask: Option<&Tensor>,
+        use_metal_sdpa: bool,
+        layer_idx: usize,
+        is_local: bool,
+        pass: &'static str,
+        origin: Instant,
+        hook: &mut H,
+    ) -> Result<(Tensor, LayerKv)> {
+        let dev = hidden_states.device();
+        let orig_dtype = hidden_states.dtype();
+        let (b, seq_len, d) = hidden_states.dims3()?;
+        let (hs_c, hs_was_contig) = ensure_contiguous(hidden_states)?;
+        let qkv = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::QkvProj,
+            hs_was_contig,
+            origin,
+            || {
+                hs_c.apply(&self.qkv)?
+                    .reshape((b, seq_len, 3, self.num_attention_heads, self.attention_head_size))?
+                    .permute((2, 0, 3, 1, 4))
+            },
+        )?;
+
+        let q = qkv.get(0)?;
+        let k = qkv.get(1)?;
+        let (v, _) = ensure_contiguous(&qkv.get(2)?)?;
+
+        let mut k_embed_opt: Option<Tensor> = None;
+        let q_embed = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::RopeApply,
+            false,
+            origin,
+            || {
+                let (qe, ke) = RotaryEmbedding::apply_rotary_emb_qkv_f32(&q, &k, cos, sin)?;
+                k_embed_opt = Some(ke);
+                Ok(qe)
+            },
+        )?;
+        let k_embed = k_embed_opt.expect("k_embed set by RopeApply");
+        let k_cache = if orig_dtype != DType::F32 && !dev.is_cpu() {
+            k_embed.to_dtype(orig_dtype)?.contiguous()?
         } else {
-            let q_f32 = (q_f32 * scale)?;
-            let mut att = q_f32.matmul(&k_f32.transpose(D::Minus2, D::Minus1)?.contiguous()?)?;
-            if let Some(mask) = attention_mask {
-                att = att.broadcast_add(mask)?;
-            }
-            let att = softmax_last_dim(&att.contiguous()?)?.to_dtype(orig_dtype)?;
-            att.matmul(&v)?
+            k_embed.contiguous()?
         };
-        let xs = xs.transpose(1, 2)?.contiguous()?.reshape((b, seq_len, d))?;
-        xs.apply(&self.proj)
+        let layer_kv = LayerKv {
+            k: k_cache.clone(),
+            v: v.clone(),
+        };
+
+        let scale = (self.attention_head_size as f64).powf(-0.5);
+        let xs = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::AttnCore,
+            v.is_contiguous(),
+            origin,
+            || {
+                let raw = if use_metal_sdpa {
+                    let q_dt = q_embed.to_dtype(orig_dtype)?;
+                    let sdpa_mask = match attention_mask {
+                        Some(mask) => Some(mask.broadcast_as((b, self.num_attention_heads, seq_len, seq_len))?),
+                        None => None,
+                    };
+                    sdpa(&q_dt, &k_cache, &v, sdpa_mask.as_ref(), false, scale as f32, 1.0)?
+                } else if matches!(orig_dtype, DType::F16 | DType::BF16) && !dev.is_cpu() {
+                    let q_dt = q_embed.to_dtype(orig_dtype)?;
+                    let k_dt = k_cache.transpose(D::Minus2, D::Minus1)?.contiguous()?;
+                    let mut att = (q_dt.matmul(&k_dt)?.to_dtype(DType::F32)? * scale)?;
+                    if let Some(mask) = attention_mask {
+                        att = att.broadcast_add(mask)?;
+                    }
+                    let att = softmax_last_dim(&att)?.to_dtype(orig_dtype)?;
+                    att.matmul(&v)?
+                } else {
+                    let q_scaled = (q_embed * scale)?;
+                    let mut att = q_scaled.matmul(&k_cache.transpose(D::Minus2, D::Minus1)?.contiguous()?)?;
+                    if let Some(mask) = attention_mask {
+                        att = att.broadcast_add(mask)?;
+                    }
+                    let att = softmax_last_dim(&att)?.to_dtype(orig_dtype)?;
+                    att.matmul(&v)?
+                };
+                raw.transpose(1, 2)?.contiguous()?.reshape((b, seq_len, d))
+            },
+        )?;
+        let (xs_c, proj_was_contig) = ensure_contiguous(&xs)?;
+        let out = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::AttnProj,
+            proj_was_contig,
+            origin,
+            || xs_c.apply(&self.proj),
+        )?;
+        Ok((out, layer_kv))
+    }
+
+    /// v4.1 Prefix-Causal cached decode: encodes suffix `P..P+S` and attends to `cat(kv, new)`.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_suffix_with_kv_hook<H: ModelHook>(
+        &self,
+        hidden_states: &Tensor,
+        kv: &LayerKv,
+        cos: &Tensor,
+        sin: &Tensor,
+        attention_mask: Option<&Tensor>,
+        use_metal_sdpa: bool,
+        layer_idx: usize,
+        is_local: bool,
+        pass: &'static str,
+        origin: Instant,
+        hook: &mut H,
+    ) -> Result<Tensor> {
+        let dev = hidden_states.device();
+        let orig_dtype = hidden_states.dtype();
+        let (b, s_len, d) = hidden_states.dims3()?;
+        let (hs_c, hs_was_contig) = ensure_contiguous(hidden_states)?;
+        let qkv = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::QkvProj,
+            hs_was_contig,
+            origin,
+            || {
+                hs_c.apply(&self.qkv)?
+                    .reshape((b, s_len, 3, self.num_attention_heads, self.attention_head_size))?
+                    .permute((2, 0, 3, 1, 4))
+            },
+        )?;
+
+        let q = qkv.get(0)?;
+        let k = qkv.get(1)?;
+        let (v_new, _) = ensure_contiguous(&qkv.get(2)?)?;
+
+        let mut k_embed_opt: Option<Tensor> = None;
+        let q_embed = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::RopeApply,
+            false,
+            origin,
+            || {
+                let (qe, ke) = RotaryEmbedding::apply_rotary_emb_qkv_f32(&q, &k, cos, sin)?;
+                k_embed_opt = Some(ke);
+                Ok(qe)
+            },
+        )?;
+        let k_embed = k_embed_opt.expect("k_embed set by RopeApply");
+        let k_new = if kv.k.dtype() != k_embed.dtype() {
+            k_embed.to_dtype(kv.k.dtype())?.contiguous()?
+        } else {
+            k_embed.contiguous()?
+        };
+
+        let k_total = Tensor::cat(&[&kv.k, &k_new], 2)?.contiguous()?;
+        let v_total = Tensor::cat(&[&kv.v, &v_new], 2)?.contiguous()?;
+        let total_len = k_total.dim(2)?;
+        let scale = (self.attention_head_size as f64).powf(-0.5);
+
+        let xs = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::AttnCore,
+            v_total.is_contiguous(),
+            origin,
+            || {
+                let raw = if use_metal_sdpa {
+                    let q_dt = q_embed.to_dtype(orig_dtype)?;
+                    let k_dt = if k_total.dtype() != orig_dtype {
+                        k_total.to_dtype(orig_dtype)?
+                    } else {
+                        k_total
+                    };
+                    let v_dt = if v_total.dtype() != orig_dtype {
+                        v_total.to_dtype(orig_dtype)?
+                    } else {
+                        v_total
+                    };
+                    let sdpa_mask = match attention_mask {
+                        Some(mask) => Some(mask.broadcast_as((
+                            b,
+                            self.num_attention_heads,
+                            s_len,
+                            total_len,
+                        ))?),
+                        None => None,
+                    };
+                    sdpa(&q_dt, &k_dt, &v_dt, sdpa_mask.as_ref(), false, scale as f32, 1.0)?
+                } else if matches!(orig_dtype, DType::F16 | DType::BF16) && !dev.is_cpu() {
+                    let q_dt = q_embed.to_dtype(orig_dtype)?;
+                    let k_dt = k_total.to_dtype(orig_dtype)?.transpose(D::Minus2, D::Minus1)?.contiguous()?;
+                    let mut att = (q_dt.matmul(&k_dt)?.to_dtype(DType::F32)? * scale)?;
+                    if let Some(mask) = attention_mask {
+                        att = att.broadcast_add(mask)?;
+                    }
+                    let att = softmax_last_dim(&att)?.to_dtype(orig_dtype)?;
+                    att.matmul(&v_total.to_dtype(orig_dtype)?)?
+                } else {
+                    let q_scaled = (q_embed * scale)?;
+                    let mut att = q_scaled.matmul(
+                        &k_total.to_dtype(DType::F32)?.transpose(D::Minus2, D::Minus1)?.contiguous()?,
+                    )?;
+                    if let Some(mask) = attention_mask {
+                        att = att.broadcast_add(mask)?;
+                    }
+                    let att = softmax_last_dim(&att)?.to_dtype(orig_dtype)?;
+                    att.matmul(&v_total)?
+                };
+                raw.transpose(1, 2)?.contiguous()?.reshape((b, s_len, d))
+            },
+        )?;
+        let (xs_c, proj_was_contig) = ensure_contiguous(&xs)?;
+        trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::AttnProj,
+            proj_was_contig,
+            origin,
+            || xs_c.apply(&self.proj),
+        )
     }
 }
 
@@ -267,30 +648,110 @@ impl Module for FusedNoBiasLayerNorm {
 }
 
 struct ModernBertMLP {
-    wi: Linear,
-    wo: Linear,
+    wi: LinearLayer,
+    wo: LinearLayer,
 }
 
 impl ModernBertMLP {
-    fn load(vb: VarBuilder, config: &ModernBertConfig) -> Result<Self> {
-        let wi = linear_no_bias(
-            config.hidden_size,
-            config.intermediate_size * 2,
-            vb.pp("Wi"),
-        )?;
-        let wo = linear_no_bias(config.intermediate_size, config.hidden_size, vb.pp("Wo"))?;
+    fn load(
+        vb: VarBuilder,
+        config: &ModernBertConfig,
+        qctx: Option<&QuantBundleContext>,
+        layer_idx: usize,
+    ) -> anyhow::Result<Self> {
+        let wi = match qctx {
+            Some(ctx) => ctx.load_linear(
+                config.hidden_size,
+                config.intermediate_size * 2,
+                false,
+                vb.pp("Wi"),
+                &format!("backbone.layers.{layer_idx}.mlp.Wi"),
+                Some(layer_idx),
+            )?,
+            None => LinearLayer::Dense(linear_no_bias(
+                config.hidden_size,
+                config.intermediate_size * 2,
+                vb.pp("Wi"),
+            )?),
+        };
+        let wo = match qctx {
+            Some(ctx) => ctx.load_linear(
+                config.intermediate_size,
+                config.hidden_size,
+                false,
+                vb.pp("Wo"),
+                &format!("backbone.layers.{layer_idx}.mlp.Wo"),
+                Some(layer_idx),
+            )?,
+            None => LinearLayer::Dense(linear_no_bias(
+                config.intermediate_size,
+                config.hidden_size,
+                vb.pp("Wo"),
+            )?),
+        };
         Ok(Self { wi, wo })
     }
 }
 
-impl Module for ModernBertMLP {
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let xs = xs.contiguous()?.apply(&self.wi)?;
-        let xs = xs.chunk(2, D::Minus1)?;
-        let dt = xs[0].dtype();
-        let gelu = xs[0].to_dtype(DType::F32)?.gelu_erf()?.to_dtype(dt)?;
-        let act = (gelu * &xs[1])?.contiguous()?;
-        act.apply(&self.wo)
+impl ModernBertMLP {
+    fn forward_with_hook<H: ModelHook>(
+        &self,
+        xs: &Tensor,
+        layer_idx: usize,
+        is_local: bool,
+        pass: &'static str,
+        origin: Instant,
+        hook: &mut H,
+    ) -> Result<Tensor> {
+        let dev = xs.device();
+        let (xs_c, was_c) = ensure_contiguous(xs)?;
+        let proj = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::MlpWi,
+            was_c,
+            origin,
+            || xs_c.apply(&self.wi),
+        )?;
+        let act = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::MlpAct,
+            proj.is_contiguous(),
+            origin,
+            || {
+                let chunks = proj.chunk(2, D::Minus1)?;
+                let dt = chunks[0].dtype();
+                // Phase 1: run gelu_erf natively in F16 on GPU/Metal (avoiding F32 round-trip);
+                // keep F32 round-trip for BF16/CPU where native gelu_erf precision/support differs.
+                let gelu = if dt == DType::F16 && !dev.is_cpu() {
+                    chunks[0].gelu_erf()?
+                } else if dt == DType::F32 {
+                    chunks[0].gelu_erf()?
+                } else {
+                    chunks[0].to_dtype(DType::F32)?.gelu_erf()?.to_dtype(dt)?
+                };
+                gelu * &chunks[1]
+            },
+        )?;
+        let (act_c, act_was_c) = ensure_contiguous(&act)?;
+        trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::MlpWo,
+            act_was_c,
+            origin,
+            || act_c.apply(&self.wo),
+        )
     }
 }
 
@@ -307,9 +768,11 @@ impl ModernBertLayer {
         vb: VarBuilder,
         config: &ModernBertConfig,
         uses_local_attention: bool,
-    ) -> Result<Self> {
-        let attn = ModernBertAttention::load(vb.pp("attn"), config)?;
-        let mlp = ModernBertMLP::load(vb.pp("mlp"), config)?;
+        qctx: Option<&QuantBundleContext>,
+        layer_idx: usize,
+    ) -> anyhow::Result<Self> {
+        let attn = ModernBertAttention::load(vb.pp("attn"), config, qctx, layer_idx)?;
+        let mlp = ModernBertMLP::load(vb.pp("mlp"), config, qctx, layer_idx)?;
         let attn_norm = if vb.contains_tensor("attn_norm.weight") {
             Some(FusedNoBiasLayerNorm::load(
                 config.hidden_size,
@@ -333,7 +796,7 @@ impl ModernBertLayer {
         })
     }
 
-    fn forward(
+    fn forward_with_hook<H: ModelHook>(
         &self,
         xs: &Tensor,
         global_rope: (&Tensor, &Tensor),
@@ -341,23 +804,227 @@ impl ModernBertLayer {
         global_attention_mask: Option<&Tensor>,
         local_attention_mask: Option<&Tensor>,
         use_metal_sdpa: bool,
+        layer_idx: usize,
+        pass: &'static str,
+        origin: Instant,
+        hook: &mut H,
     ) -> Result<Tensor> {
+        let dev = xs.device();
+        let is_local = self.uses_local_attention;
         let residual = xs.clone();
-        let xs = match &self.attn_norm {
-            Some(norm) => xs.apply(norm)?,
+        let normed = match &self.attn_norm {
+            Some(norm) => trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::AttnNorm,
+                xs.is_contiguous(),
+                origin,
+                || xs.apply(norm),
+            )?,
             None => xs.clone(),
         };
-        let (attention_mask, (cos, sin)) = if self.uses_local_attention {
+        let (attention_mask, (cos, sin)) = if is_local {
             (local_attention_mask, local_rope)
         } else {
             (global_attention_mask, global_rope)
         };
-        let xs = (self
-            .attn
-            .forward(&xs, cos, sin, attention_mask, use_metal_sdpa)?
-            + residual)?;
-        let mlp_out = xs.apply(&self.mlp_norm)?.apply(&self.mlp)?;
-        xs + mlp_out
+        let attn_out = self.attn.forward_with_hook(
+            &normed,
+            cos,
+            sin,
+            attention_mask,
+            use_metal_sdpa,
+            layer_idx,
+            is_local,
+            pass,
+            origin,
+            hook,
+        )?;
+        let post_attn = self.finish_mlp_with_hook(
+            attn_out,
+            &residual,
+            layer_idx,
+            is_local,
+            pass,
+            origin,
+            hook,
+        )?;
+        Ok(post_attn)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_prefix_with_hook<H: ModelHook>(
+        &self,
+        xs: &Tensor,
+        global_rope: (&Tensor, &Tensor),
+        local_rope: (&Tensor, &Tensor),
+        global_attention_mask: Option<&Tensor>,
+        local_attention_mask: Option<&Tensor>,
+        use_metal_sdpa: bool,
+        layer_idx: usize,
+        pass: &'static str,
+        origin: Instant,
+        hook: &mut H,
+    ) -> Result<(Tensor, LayerKv)> {
+        let dev = xs.device();
+        let is_local = self.uses_local_attention;
+        let residual = xs.clone();
+        let normed = match &self.attn_norm {
+            Some(norm) => trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::AttnNorm,
+                xs.is_contiguous(),
+                origin,
+                || xs.apply(norm),
+            )?,
+            None => xs.clone(),
+        };
+        let (attention_mask, (cos, sin)) = if is_local {
+            (local_attention_mask, local_rope)
+        } else {
+            (global_attention_mask, global_rope)
+        };
+        let (attn_out, lkv) = self.attn.forward_prefix_with_hook(
+            &normed,
+            cos,
+            sin,
+            attention_mask,
+            use_metal_sdpa,
+            layer_idx,
+            is_local,
+            pass,
+            origin,
+            hook,
+        )?;
+        let out = self.finish_mlp_with_hook(
+            attn_out,
+            &residual,
+            layer_idx,
+            is_local,
+            pass,
+            origin,
+            hook,
+        )?;
+        Ok((out, lkv))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_suffix_with_kv_hook<H: ModelHook>(
+        &self,
+        xs: &Tensor,
+        kv: &LayerKv,
+        global_rope: (&Tensor, &Tensor),
+        local_rope: (&Tensor, &Tensor),
+        global_attention_mask: Option<&Tensor>,
+        local_attention_mask: Option<&Tensor>,
+        use_metal_sdpa: bool,
+        layer_idx: usize,
+        pass: &'static str,
+        origin: Instant,
+        hook: &mut H,
+    ) -> Result<Tensor> {
+        let dev = xs.device();
+        let is_local = self.uses_local_attention;
+        let residual = xs.clone();
+        let normed = match &self.attn_norm {
+            Some(norm) => trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::AttnNorm,
+                xs.is_contiguous(),
+                origin,
+                || xs.apply(norm),
+            )?,
+            None => xs.clone(),
+        };
+        let (attention_mask, (cos, sin)) = if is_local {
+            (local_attention_mask, local_rope)
+        } else {
+            (global_attention_mask, global_rope)
+        };
+        let attn_out = self.attn.forward_suffix_with_kv_hook(
+            &normed,
+            kv,
+            cos,
+            sin,
+            attention_mask,
+            use_metal_sdpa,
+            layer_idx,
+            is_local,
+            pass,
+            origin,
+            hook,
+        )?;
+        self.finish_mlp_with_hook(
+            attn_out,
+            &residual,
+            layer_idx,
+            is_local,
+            pass,
+            origin,
+            hook,
+        )
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn finish_mlp_with_hook<H: ModelHook>(
+        &self,
+        attn_out: Tensor,
+        residual: &Tensor,
+        layer_idx: usize,
+        is_local: bool,
+        pass: &'static str,
+        origin: Instant,
+        hook: &mut H,
+    ) -> Result<Tensor> {
+        let dev = residual.device();
+        let post_attn = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::AttnResidual,
+            attn_out.is_contiguous(),
+            origin,
+            || attn_out + residual,
+        )?;
+        let mlp_in = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::MlpNorm,
+            post_attn.is_contiguous(),
+            origin,
+            || post_attn.apply(&self.mlp_norm),
+        )?;
+        let mlp_out = self
+            .mlp
+            .forward_with_hook(&mlp_in, layer_idx, is_local, pass, origin, hook)?;
+        trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::MlpResidual,
+            mlp_out.is_contiguous(),
+            origin,
+            || &post_attn + mlp_out,
+        )
     }
 }
 
@@ -387,7 +1054,7 @@ fn get_local_attention_mask(
 const MAX_LOCAL_MASK_CACHE_ENTRIES: usize = 16;
 
 pub struct ModernBertEncoder {
-    word_embeddings: Embedding,
+    word_embeddings: EmbeddingLayer,
     norm: FusedNoBiasLayerNorm,
     layers: Vec<ModernBertLayer>,
     final_norm: FusedNoBiasLayerNorm,
@@ -398,25 +1065,37 @@ pub struct ModernBertEncoder {
     attention_head_size: usize,
     max_position_embeddings: usize,
     device: Device,
-    /// Bounded FIFO-evicted `[1, 1, L, L]` sliding-window bias cache keyed by sequence length.
-    ///
-    /// Building this is `O(L^2)` on the host; at long context that dominates
-    /// forward latency and allocates hundreds of MB per call, so we memoise up
-    /// to `MAX_LOCAL_MASK_CACHE_ENTRIES` distinct lengths.
-    local_mask_cache: Mutex<(HashMap<usize, Tensor>, VecDeque<usize>)>,
+    /// Bounded FIFO-evicted `[1, 1, L, L]` sliding-window bias cache keyed by `(seq_len, dtype)`.
+    local_mask_cache: Mutex<(HashMap<(usize, DType), Tensor>, VecDeque<(usize, DType)>)>,
 }
 
 impl ModernBertEncoder {
     /// Load ModernBERT trunk from `vb.pp("backbone")` (matching `export_candle_bundle`).
     pub fn load(vb: VarBuilder, config_json: &str) -> anyhow::Result<Self> {
+        Self::load_with_quant(vb, config_json, None)
+    }
+
+    pub fn load_with_quant(
+        vb: VarBuilder,
+        config_json: &str,
+        qctx: Option<&QuantBundleContext>,
+    ) -> anyhow::Result<Self> {
         let config = ModernBertConfig::from_json_str(config_json)?;
         let root = vb.pp("backbone");
 
-        let word_embeddings = embedding(
-            config.vocab_size,
-            config.hidden_size,
-            root.pp("embeddings.tok_embeddings"),
-        )?;
+        let word_embeddings = match qctx {
+            Some(ctx) => ctx.load_embedding(
+                config.vocab_size,
+                config.hidden_size,
+                root.pp("embeddings.tok_embeddings"),
+                "backbone.embeddings.tok_embeddings",
+            )?,
+            None => EmbeddingLayer::Dense(embedding(
+                config.vocab_size,
+                config.hidden_size,
+                root.pp("embeddings.tok_embeddings"),
+            )?),
+        };
         let norm = FusedNoBiasLayerNorm::load(
             config.hidden_size,
             config.layer_norm_eps,
@@ -441,6 +1120,8 @@ impl ModernBertEncoder {
                 root.pp(format!("layers.{layer_id}")),
                 &config,
                 layer_uses_local_attention,
+                qctx,
+                layer_id,
             )?);
         }
 
@@ -468,20 +1149,26 @@ impl ModernBertEncoder {
         })
     }
 
-    fn local_attention_mask(&self, seq_len: usize) -> Result<Tensor> {
+    fn local_attention_mask(&self, seq_len: usize, dtype: DType) -> Result<Tensor> {
+        let key = (seq_len, dtype);
         if let Ok(cache) = self.local_mask_cache.lock() {
-            if let Some(t) = cache.0.get(&seq_len) {
+            if let Some(t) = cache.0.get(&key) {
                 return Ok(t.clone());
             }
         }
-        let mask = get_local_attention_mask(
+        let mask_f32 = get_local_attention_mask(
             seq_len,
             self.local_attention_size / 2,
             &self.device,
         )?;
+        let mask = if dtype != DType::F32 {
+            mask_f32.to_dtype(dtype)?
+        } else {
+            mask_f32
+        };
         if let Ok(mut cache) = self.local_mask_cache.lock() {
             let (map, order) = &mut *cache;
-            if !map.contains_key(&seq_len) {
+            if !map.contains_key(&key) {
                 while map.len() >= MAX_LOCAL_MASK_CACHE_ENTRIES {
                     if let Some(oldest) = order.pop_front() {
                         map.remove(&oldest);
@@ -489,8 +1176,8 @@ impl ModernBertEncoder {
                         break;
                     }
                 }
-                map.insert(seq_len, mask.clone());
-                order.push_back(seq_len);
+                map.insert(key, mask.clone());
+                order.push_back(key);
             }
         }
         Ok(mask)
@@ -498,16 +1185,48 @@ impl ModernBertEncoder {
 }
 
 impl ModernBertEncoder {
-    fn forward_impl(
+    pub fn hidden_size(&self) -> usize {
+        self.hidden_size
+    }
+
+    pub fn max_position_embeddings(&self) -> usize {
+        self.max_position_embeddings
+    }
+
+    pub fn forward_with_hook<H: ModelHook>(
         &self,
         input_ids: &Tensor,
         attention_mask: &Tensor,
         has_padding: bool,
+        pass: &'static str,
+        hook: &mut H,
     ) -> Result<Tensor> {
+        let origin = Instant::now();
+        let dev = input_ids.device();
         let seq_len = input_ids.dim(1)?;
-        let mut xs = input_ids
-            .apply(&self.word_embeddings)?
-            .apply(&self.norm)?;
+
+        let emb = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            None,
+            None,
+            OpKind::Embed,
+            input_ids.is_contiguous(),
+            origin,
+            || input_ids.apply(&self.word_embeddings),
+        )?;
+        let mut xs = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            None,
+            None,
+            OpKind::EmbedNorm,
+            emb.is_contiguous(),
+            origin,
+            || emb.apply(&self.norm),
+        )?;
 
         let use_metal_sdpa = xs.device().is_metal()
             && seq_len > 8
@@ -519,43 +1238,360 @@ impl ModernBertEncoder {
             DType::F32
         };
 
-        let global_mask_f32 = if has_padding {
-            Some(prepare_key_padding_mask(attention_mask)?)
+        let mut global_mask_opt: Option<Tensor> = None;
+        let mut local_mask_opt: Option<Tensor> = None;
+        let needs_sliding = seq_len > self.local_attention_size / 2 + 1;
+        if has_padding || needs_sliding {
+            // Prepare both global and local masks under MaskPrep timing when hooks are enabled.
+            let prep_dummy = trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                None,
+                None,
+                OpKind::MaskPrep,
+                true,
+                origin,
+                || {
+                    let global_mask_f32 = if has_padding {
+                        Some(prepare_key_padding_mask(attention_mask)?)
+                    } else {
+                        None
+                    };
+                    let global_mask = match &global_mask_f32 {
+                        Some(m) if mask_dtype != DType::F32 => Some(m.to_dtype(mask_dtype)?),
+                        Some(m) => Some(m.clone()),
+                        None => None,
+                    };
+                    let local_mask = match (&global_mask, needs_sliding) {
+                        (Some(gm), true) => {
+                            Some(gm.broadcast_add(&self.local_attention_mask(seq_len, mask_dtype)?)?)
+                        }
+                        (Some(gm), false) => Some(gm.clone()),
+                        (None, true) => Some(self.local_attention_mask(seq_len, mask_dtype)?),
+                        (None, false) => None,
+                    };
+                    global_mask_opt = global_mask;
+                    local_mask_opt = local_mask;
+                    Ok(xs.narrow(1, 0, 1)?)
+                },
+            );
+            let _ = prep_dummy?;
+        }
+
+        let (mut g_cos_opt, mut g_sin_opt, mut l_cos_opt, mut l_sin_opt) = (None, None, None, None);
+        let _ = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            None,
+            None,
+            OpKind::RopeSlice,
+            true,
+            origin,
+            || {
+                let (gc, gs) = self.global_rotary_emb.slice(seq_len)?;
+                let (lc, ls) = self.local_rotary_emb.slice(seq_len)?;
+                g_cos_opt = Some(gc);
+                g_sin_opt = Some(gs);
+                l_cos_opt = Some(lc);
+                l_sin_opt = Some(ls);
+                Ok(xs.narrow(1, 0, 1)?)
+            },
+        )?;
+        let g_cos = g_cos_opt.expect("g_cos");
+        let g_sin = g_sin_opt.expect("g_sin");
+        let l_cos = l_cos_opt.expect("l_cos");
+        let l_sin = l_sin_opt.expect("l_sin");
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            xs = layer.forward_with_hook(
+                &xs,
+                (&g_cos, &g_sin),
+                (&l_cos, &l_sin),
+                global_mask_opt.as_ref(),
+                local_mask_opt.as_ref(),
+                use_metal_sdpa,
+                layer_idx,
+                pass,
+                origin,
+                hook,
+            )?;
+        }
+        trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            None,
+            None,
+            OpKind::FinalNorm,
+            xs.is_contiguous(),
+            origin,
+            || xs.apply(&self.final_norm),
+        )
+    }
+
+    fn forward_impl(
+        &self,
+        input_ids: &Tensor,
+        attention_mask: &Tensor,
+        has_padding: bool,
+    ) -> Result<Tensor> {
+        let mut hook = NoopHook;
+        self.forward_with_hook(input_ids, attention_mask, has_padding, "forward", &mut hook)
+    }
+
+    /// v4.1 Prefix-Causal prefill: encodes `prefix_ids` `(1, P)` and captures per-layer KV cache.
+    pub fn forward_prefix_with_hook<H: ModelHook>(
+        &self,
+        prefix_ids: &Tensor,
+        pass: &'static str,
+        hook: &mut H,
+    ) -> Result<(Tensor, PrefixKvCache)> {
+        let origin = Instant::now();
+        let dev = prefix_ids.device();
+        let prefix_len = prefix_ids.dim(1)?;
+
+        let emb = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            None,
+            None,
+            OpKind::Embed,
+            prefix_ids.is_contiguous(),
+            origin,
+            || prefix_ids.apply(&self.word_embeddings),
+        )?;
+        let mut xs = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            None,
+            None,
+            OpKind::EmbedNorm,
+            emb.is_contiguous(),
+            origin,
+            || emb.apply(&self.norm),
+        )?;
+        let cache_dtype = xs.dtype();
+
+        let use_metal_sdpa = xs.device().is_metal()
+            && prefix_len > 8
+            && matches!(self.attention_head_size, 32 | 64 | 72 | 80 | 96 | 128 | 256)
+            && matches!(xs.dtype(), DType::BF16 | DType::F16 | DType::F32);
+        let mask_dtype = if use_metal_sdpa { xs.dtype() } else { DType::F32 };
+        let needs_sliding = prefix_len > self.local_attention_size / 2 + 1;
+        let local_mask_opt = if needs_sliding {
+            Some(self.local_attention_mask(prefix_len, mask_dtype)?)
         } else {
             None
         };
 
-        let needs_sliding = seq_len > self.local_attention_size / 2 + 1;
-        let local_mask_f32 = match (&global_mask_f32, needs_sliding) {
-            (Some(gm), true) => Some(gm.broadcast_add(&self.local_attention_mask(seq_len)?)?),
-            (Some(gm), false) => Some(gm.clone()),
-            (None, true) => Some(self.local_attention_mask(seq_len)?),
-            (None, false) => None,
-        };
+        let (g_cos, g_sin) = self.global_rotary_emb.slice_range(0, prefix_len)?;
+        let (l_cos, l_sin) = self.local_rotary_emb.slice_range(0, prefix_len)?;
 
-        let global_mask = match global_mask_f32 {
-            Some(m) if mask_dtype != DType::F32 => Some(m.to_dtype(mask_dtype)?),
-            other => other,
-        };
-        let local_mask = match local_mask_f32 {
-            Some(m) if mask_dtype != DType::F32 => Some(m.to_dtype(mask_dtype)?),
-            other => other,
-        };
-
-        let (g_cos, g_sin) = self.global_rotary_emb.slice(seq_len)?;
-        let (l_cos, l_sin) = self.local_rotary_emb.slice(seq_len)?;
-
-        for layer in &self.layers {
-            xs = layer.forward(
+        let mut layer_kvs = Vec::with_capacity(self.layers.len());
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let (next_xs, lkv) = layer.forward_prefix_with_hook(
                 &xs,
                 (&g_cos, &g_sin),
                 (&l_cos, &l_sin),
-                global_mask.as_ref(),
-                local_mask.as_ref(),
+                None,
+                local_mask_opt.as_ref(),
                 use_metal_sdpa,
+                layer_idx,
+                pass,
+                origin,
+                hook,
+            )?;
+            xs = next_xs;
+            layer_kvs.push(lkv);
+        }
+        let out = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            None,
+            None,
+            OpKind::FinalNorm,
+            xs.is_contiguous(),
+            origin,
+            || xs.apply(&self.final_norm),
+        )?;
+        let kv_cache = PrefixKvCache::from_layers(prefix_len, cache_dtype, layer_kvs)
+            .with_h_prefix(out.clone());
+        Ok((out, kv_cache))
+    }
+
+    /// v4.1 Prefix-Causal cached decode: encodes `suffix_ids` `(1, S)` using `kv` (`0..P`).
+    pub fn forward_suffix_with_kv_hook<H: ModelHook>(
+        &self,
+        suffix_ids: &Tensor,
+        kv: &PrefixKvCache,
+        pass: &'static str,
+        hook: &mut H,
+    ) -> Result<Tensor> {
+        let origin = Instant::now();
+        let dev = suffix_ids.device();
+        let s_len = suffix_ids.dim(1)?;
+        let p_len = kv.prefix_len;
+        if kv.layers.len() != self.layers.len() {
+            candle_core::bail!(
+                "PrefixKvCache layer count mismatch: cache={} encoder={}",
+                kv.layers.len(),
+                self.layers.len()
+            );
+        }
+
+        let emb = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            None,
+            None,
+            OpKind::Embed,
+            suffix_ids.is_contiguous(),
+            origin,
+            || suffix_ids.apply(&self.word_embeddings),
+        )?;
+        let mut xs = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            None,
+            None,
+            OpKind::EmbedNorm,
+            emb.is_contiguous(),
+            origin,
+            || emb.apply(&self.norm),
+        )?;
+
+        // Rectangular (S, P+S) attention uses explicit F16/BF16 matmul + F32 softmax on GPU/CPU
+        // for guaranteed rectangular mask compatibility without Metal SDPA shape limits.
+        let use_metal_sdpa = false;
+        let radius = self.local_attention_size / 2;
+        let needs_sliding = (p_len + s_len) > radius + 1;
+        let local_mask_opt = if needs_sliding {
+            Some(build_rectangular_local_mask(
+                p_len,
+                s_len,
+                radius,
+                DType::F32,
+                dev,
+            )?)
+        } else {
+            None
+        };
+
+        let (g_cos, g_sin) = self.global_rotary_emb.slice_range(p_len, s_len)?;
+        let (l_cos, l_sin) = self.local_rotary_emb.slice_range(p_len, s_len)?;
+
+        for (layer_idx, (layer, lkv)) in self.layers.iter().zip(kv.layers.iter()).enumerate() {
+            xs = layer.forward_suffix_with_kv_hook(
+                &xs,
+                lkv,
+                (&g_cos, &g_sin),
+                (&l_cos, &l_sin),
+                None,
+                local_mask_opt.as_ref(),
+                use_metal_sdpa,
+                layer_idx,
+                pass,
+                origin,
+                hook,
             )?;
         }
-        xs.apply(&self.final_norm)
+        trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            None,
+            None,
+            OpKind::FinalNorm,
+            xs.is_contiguous(),
+            origin,
+            || xs.apply(&self.final_norm),
+        )
+    }
+
+    /// v4.1 Uncached block-causal reference over full `prefix + suffix` `(1, P+S)` sequence.
+    pub fn forward_block_causal_with_hook<H: ModelHook>(
+        &self,
+        full_ids: &Tensor,
+        prefix_len: usize,
+        pass: &'static str,
+        hook: &mut H,
+    ) -> Result<Tensor> {
+        let origin = Instant::now();
+        let dev = full_ids.device();
+        let total_len = full_ids.dim(1)?;
+        let suffix_len = total_len.saturating_sub(prefix_len);
+
+        let emb = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            None,
+            None,
+            OpKind::Embed,
+            full_ids.is_contiguous(),
+            origin,
+            || full_ids.apply(&self.word_embeddings),
+        )?;
+        let mut xs = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            None,
+            None,
+            OpKind::EmbedNorm,
+            emb.is_contiguous(),
+            origin,
+            || emb.apply(&self.norm),
+        )?;
+
+        let use_metal_sdpa = xs.device().is_metal()
+            && total_len > 8
+            && matches!(self.attention_head_size, 32 | 64 | 72 | 80 | 96 | 128 | 256)
+            && matches!(xs.dtype(), DType::BF16 | DType::F16 | DType::F32);
+        let mask_dtype = if use_metal_sdpa { xs.dtype() } else { DType::F32 };
+        let global_mask = build_block_causal_global_mask(prefix_len, suffix_len, mask_dtype, dev)?;
+        let radius = self.local_attention_size / 2;
+        let local_mask = if total_len > radius + 1 {
+            build_block_causal_local_mask(prefix_len, suffix_len, radius, mask_dtype, dev)?
+        } else {
+            global_mask.clone()
+        };
+
+        let (g_cos, g_sin) = self.global_rotary_emb.slice_range(0, total_len)?;
+        let (l_cos, l_sin) = self.local_rotary_emb.slice_range(0, total_len)?;
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            xs = layer.forward_with_hook(
+                &xs,
+                (&g_cos, &g_sin),
+                (&l_cos, &l_sin),
+                Some(&global_mask),
+                Some(&local_mask),
+                use_metal_sdpa,
+                layer_idx,
+                pass,
+                origin,
+                hook,
+            )?;
+        }
+        trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            None,
+            None,
+            OpKind::FinalNorm,
+            xs.is_contiguous(),
+            origin,
+            || xs.apply(&self.final_norm),
+        )
     }
 }
 
@@ -669,6 +1705,63 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_modernbert_prefix_kv_matches_block_causal_full() -> anyhow::Result<()> {
+        let dev = Device::Cpu;
+        // Exercise both global layers (0, 2) and sliding-window layers (1, 3 with radius=8)
+        // across P=24 + S=10 = 34 > radius+1 so rectangular local masking is tested too.
+        let cfg_json = r#"{
+            "vocab_size": 128,
+            "hidden_size": 32,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "intermediate_size": 64,
+            "max_position_embeddings": 128,
+            "local_attention": 16,
+            "global_attn_every_n_layers": 2
+        }"#;
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &dev);
+        let enc = ModernBertEncoder::load(vb, cfg_json)?;
+
+        let p_len = 24usize;
+        let s_len = 10usize;
+        let prefix_vec: Vec<u32> = (1..=p_len as u32).collect();
+        let suffix_vec: Vec<u32> = (40..(40 + s_len as u32)).collect();
+        let mut full_vec = prefix_vec.clone();
+        full_vec.extend_from_slice(&suffix_vec);
+
+        let prefix_ids = Tensor::from_vec(prefix_vec, (1, p_len), &dev)?;
+        let suffix_ids = Tensor::from_vec(suffix_vec, (1, s_len), &dev)?;
+        let full_ids = Tensor::from_vec(full_vec, (1, p_len + s_len), &dev)?;
+
+        let mut hook = NoopHook;
+        let full_h = enc
+            .forward_block_causal_with_hook(&full_ids, p_len, "full", &mut hook)?
+            .to_vec3::<f32>()?;
+        let (_prefix_h, kv) = enc.forward_prefix_with_hook(&prefix_ids, "prefill", &mut hook)?;
+        let suffix_h = enc
+            .forward_suffix_with_kv_hook(&suffix_ids, &kv, "suffix", &mut hook)?
+            .to_vec3::<f32>()?;
+
+        assert_eq!(kv.prefix_len, p_len);
+        assert_eq!(kv.layers.len(), 4);
+        let mut max_abs = 0.0_f32;
+        for ti in 0..s_len {
+            for di in 0..32 {
+                let d = (suffix_h[0][ti][di] - full_h[0][p_len + ti][di]).abs();
+                if d > max_abs {
+                    max_abs = d;
+                }
+            }
+        }
+        assert!(
+            max_abs < 1e-4,
+            "KV-cached suffix drifted from uncached block-causal reference: max_abs={max_abs}"
+        );
         Ok(())
     }
 }

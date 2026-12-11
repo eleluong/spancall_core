@@ -1,24 +1,33 @@
 use axum::{
     extract::State,
-    http::StatusCode,
-    response::IntoResponse,
+    http::{HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::sync::Arc;
 
 use spancall_model::{BackboneKind, ResolveConfig};
 use spancall_pipeline::{
-    validate_candidate_matrices, validate_shapes, LeanResolveResult, ResolveRequest, ShapeError,
+    validate_candidate_matrices, validate_shapes, LeanResolveResult, ResolveRequest, SchemaCache,
+    ShapeError,
 };
 
-use crate::batcher::WorkerHandle;
+use crate::batcher::{ProfileLevel, WorkerError, WorkerHandle};
+use crate::metrics::GatewayMetrics;
+use crate::openai::{chat_completions, UpstreamConfig};
+use crate::policy::PolicyConfig;
 
 #[derive(Clone)]
 pub struct AppState {
     pub worker: WorkerHandle,
     pub resolve_config: Arc<ResolveConfig>,
+    pub metrics: Arc<GatewayMetrics>,
+    pub schema_cache: Arc<SchemaCache>,
+    pub policy: PolicyConfig,
+    pub upstream: UpstreamConfig,
 }
 
 #[derive(Serialize)]
@@ -87,12 +96,25 @@ pub struct ResolveBatchResponse {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/metrics", get(prometheus_metrics))
         .route("/v1/info", get(info))
         .route("/v1/forward/step1", post(forward_step1))
         .route("/v1/forward/step2", post(forward_step2))
         .route("/v1/resolve", post(resolve_one))
         .route("/v1/resolve/batch", post(resolve_batch))
+        .route("/v1/chat/completions", post(chat_completions))
         .with_state(state)
+}
+
+async fn prometheus_metrics(State(state): State<AppState>) -> Response {
+    let body = state.metrics.render_prometheus(Some(&state.schema_cache));
+    let mut resp = Response::new(axum::body::Body::from(body));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    resp
 }
 
 /// Maps a pipeline result onto an HTTP status. Model abstains stay 200; only
@@ -251,17 +273,57 @@ async fn forward_step2(
     }))
 }
 
+fn worker_err(e: WorkerError) -> (StatusCode, String) {
+    match e {
+        WorkerError::QueueShed => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+        WorkerError::ChannelClosed | WorkerError::Execution(_) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
+    }
+}
+
 async fn resolve_one(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<ResolveRequest>,
-) -> Result<(StatusCode, Json<LeanResolveResult>), (StatusCode, String)> {
+) -> Result<(StatusCode, Json<Value>), (StatusCode, String)> {
+    state
+        .metrics
+        .requests_total
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let profile_level = headers
+        .get("x-spancall-profile")
+        .and_then(|v| v.to_str().ok())
+        .and_then(ProfileLevel::parse);
+
+    if let Some(level) = profile_level {
+        let (out, profile) = state
+            .worker
+            .resolve_profiled(req, level)
+            .await
+            .map_err(worker_err)?;
+        let code = result_status(&out);
+        let mut val = serde_json::to_value(&out)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "profile".to_string(),
+                serde_json::to_value(&profile)
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+            );
+        }
+        return Ok((code, Json(val)));
+    }
+
     let out = state
         .worker
         .resolve(req)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(worker_err)?;
     let code = result_status(&out);
-    Ok((code, Json(out)))
+    let val = serde_json::to_value(&out)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok((code, Json(val)))
 }
 
 async fn resolve_batch(
@@ -274,11 +336,15 @@ async fn resolve_batch(
             "requests must contain at least one entry".to_string(),
         ));
     }
+    state
+        .metrics
+        .requests_total
+        .fetch_add(req.requests.len() as u64, std::sync::atomic::Ordering::Relaxed);
     let results = state
         .worker
         .resolve_batch(req.requests)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(worker_err)?;
     let any_error = results
         .iter()
         .any(|r| result_status(r) == StatusCode::SERVICE_UNAVAILABLE);
