@@ -1,6 +1,6 @@
 # SpanCall Rust vs Python Parity & Comparison Walkthrough
 
-*Scope: Comparing Python `LeanResolver` (PyTorch) against Rust `spancall-server` (Candle) across Stage 0 unit tests, Stage 1 neural logits, Stage 2 end-to-end resolution, and Tier 1 Fair Eval.*
+*Scope: Comparing Python `LeanResolver` (PyTorch) against Rust `spancall-server` (Candle) and `spancall-bench` across Stage 0 unit tests, Stage 1 neural logits, Stage 2 end-to-end resolution, v4 Fair Eval, and v4.1 KV-cache benchmarks.*
 
 ---
 
@@ -83,10 +83,10 @@ What this does automatically:
 By default, `compare_rust_python.py` evaluates **all rows** (`--limit 0`), runs **1 input at a time side-by-side** (`--eval-batch-size 1`), checks raw `H1`/`H3` logits on 50 evenly-spaced rows (`--logits-limit 50`), and auto-selects GPU (`--py-device auto --py-dtype auto --rust-device auto --rust-dtype auto`):
 
 ```bash
-# Tier 1 Fair Eval (3,470 rows)
+# Tier 1 v4 Fair Eval (3,470 rows)
 .venv/bin/python scripts/compare_rust_python.py \
   --checkpoint convoicon/spancall-lean-v4-modernbert-8k \
-  --data data/eval_v3_3/fair_eval_combined.jsonl \
+  --data data/eval_v4/fair_eval_combined.jsonl \
   --out results/fair_eval_rust_vs_py \
   --strict
 
@@ -107,7 +107,7 @@ This persists the exported bundle under `<out>/bundle`, predictions in `<out>/py
 To benchmark an existing server (e.g., running on Metal or CUDA, or over a Unix domain socket), start the server once and point `compare_rust_python.py` at it:
 
 ```bash
-# Terminal 1 — export once (if not already exported) and launch spancall-server
+# Terminal 1 — export once (fp16 or int8) and launch spancall-server
 .venv/bin/python -m spancall.infer.export \
   --source convoicon/spancall-lean-v4-modernbert-8k \
   --out results/candle_bundle \
@@ -116,7 +116,8 @@ To benchmark an existing server (e.g., running on Metal or CUDA, or over a Unix 
 ./rust/target/release/spancall-server \
   --model-dir results/candle_bundle \
   --device metal \
-  --dtype fp16 \
+  --compute-type float16 \
+  --resolve-mode two_step \
   --unix-socket /tmp/spancall.sock
 
 # Terminal 2 — run full-eval 1-by-1 comparison against the running server
@@ -124,16 +125,37 @@ To benchmark an existing server (e.g., running on Metal or CUDA, or over a Unix 
   --checkpoint convoicon/spancall-lean-v4-modernbert-8k \
   --py-device mps --py-dtype fp16 \
   --unix-socket /tmp/spancall.sock \
-  --data data/eval_v3_3/fair_eval_combined.jsonl \
+  --data data/eval_v4/fair_eval_combined.jsonl \
   --report results/cmp_metal_fp16.json \
   --strict
 ```
 
 For TCP instead of a Unix socket, pass `--server-url http://127.0.0.1:8080`.
 
-### 4.3 Interactive Notebook (Full Eval Set by Default)
+### 4.3 Rust Engine Microbenchmarking, Profiling & KV-Cache Checks (`spancall-bench`)
 
-Open [`notebooks/spancall_rust_python_parity.ipynb`](../notebooks/spancall_rust_python_parity.ipynb). By default (`MODE = "checkpoint"`, `EVAL_SET = "fair_v3_3"`, `LIMIT = 0`, `EVAL_BATCH_SIZE = 1`), it auto-detects CUDA/Metal GPUs, builds `spancall-server`, prepares `data/eval_v3_3/fair_eval_combined.jsonl` from Hugging Face if missing, runs Stage 1 golden fixture tests, runs the full eval set side-by-side, and displays the `ToolCallEvaluator` + 7-bucket error taxonomy tables and latency charts.
+Use `spancall-bench` to verify hookless vs. hooked parity, compare FP32 vs. target compute types (`fp16` / `int8_float16` / `int8_float32`), emit Perfetto/Chrome traces, and benchmark ModernBERT `PrefixKvPool` speedups:
+
+```bash
+cargo build --release --manifest-path rust/Cargo.toml -p spancall-bench --features metal
+
+./rust/target/release/spancall-bench \
+  --model-dir results/candle_bundle \
+  --device metal --compute-type fp16 \
+  --batch-sizes 1,4 --seq-lens 128,512 \
+  --profile-ops --parity-check \
+  --chrome-trace /tmp/spancall_trace.json
+
+# Compare uncached vs PrefixKvPool across prefix lengths (v4 vs v4.1)
+.venv/bin/python scripts/compare_v4_vs_v4_1_rust.py \
+  --prefix-lens 256,512,1024,2048 \
+  --suffix-len 128 \
+  --compare-v4-server
+```
+
+### 4.4 Interactive Notebook (Full Eval Set by Default)
+
+Open [`notebooks/spancall_rust_python_parity.ipynb`](../notebooks/spancall_rust_python_parity.ipynb). By default (`MODE = "checkpoint"`, `EVAL_SET = "fair_v3_3"`, `LIMIT = 0`, `EVAL_BATCH_SIZE = 1`), it auto-detects CUDA/Metal GPUs, builds `spancall-server`, prepares the fair-eval JSONL from Hugging Face if missing, runs Stage 1 golden fixture tests, runs the full eval set side-by-side, and displays the `ToolCallEvaluator` + 7-bucket error taxonomy tables and latency charts.
 
 ---
 

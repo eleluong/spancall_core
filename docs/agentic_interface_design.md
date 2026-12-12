@@ -1,7 +1,16 @@
 # SpanCall Agentic & AI Workflow Interface Design
 
-**Status:** Design Proposal  
-**Target:** Production developer interfaces for integrating SpanCall (`ModernBERT-large` / `UltraBERT` multi-span extractive tool caller) into real-world AI workflows and agentic systems.
+**Status:** Implemented (v4 Agentic SDK & Rust OpenAI Gateway)  
+**Target:** Production developer interfaces for integrating SpanCall (`UltraBERT-380M` / `ModernBERT-large` multi-span extractive tool caller) into real-world AI workflows and agentic systems.
+
+> [!NOTE]
+> **Implementation Status (2026-12-11):** Layers 0–3 and the Rust OpenAI HTTP Gateway described in this document are now **implemented and tested**:
+> - **Layer 0:** [`spancall/runtime.py`](../spancall/runtime.py) (`SpanCallEngine` over `pytorch`, `ct2`, and `remote`)
+> - **Layer 1:** [`spancall/policy.py`](../spancall/policy.py) (`PolicyConfig`, `ToolRule`, `classify_tools`) & [`spancall/telemetry.py`](../spancall/telemetry.py) (`SpanCallEvent`, `CallbackSink`, `JsonlEventSink`, `ShadowAggregator`)
+> - **Layer 2:** [`spancall/sdk/router.py`](../spancall/sdk/router.py) (`SpanCallRouter`, `SpanCallMeta`) & [`spancall/sdk/prefetch.py`](../spancall/sdk/prefetch.py) (`PrefetchMiddleware`, `PrefetchResult`)
+> - **Layer 3 (Python):** [`spancall/sdk/openai_wrapper.py`](../spancall/sdk/openai_wrapper.py) (`wrap_openai`), [`spancall/integrations/mcp.py`](../spancall/integrations/mcp.py) (`MCPToolAdapter`, `SpanCallMCPProxy`), [`spancall/integrations/langgraph.py`](../spancall/integrations/langgraph.py) (`make_prefetch_node`, `SpanCallChatModel`), [`spancall/integrations/openai_agents.py`](../spancall/integrations/openai_agents.py) (`create_spancall_openai_client`)
+> - **Layer 3 (Rust HTTP Gateway):** [`rust/crates/spancall-server/src/openai.rs`](../rust/crates/spancall-server/src/openai.rs) & [`policy.rs`](../rust/crates/spancall-server/src/policy.rs) (`POST /v1/chat/completions`, SSE streaming, `GET /metrics`)
+> - **Tests:** [`tests/test_sdk_runtime_and_policy.py`](../tests/test_sdk_runtime_and_policy.py), [`tests/test_openai_wrapper.py`](../tests/test_openai_wrapper.py), [`tests/test_prefetch_and_integrations.py`](../tests/test_prefetch_and_integrations.py), [`rust/crates/spancall-server/tests/gateway_tests.rs`](../rust/crates/spancall-server/tests/gateway_tests.rs)
 
 ---
 
@@ -48,7 +57,7 @@ The repository already contains strong primitives, but they are split across res
 | [`spancall/agent/router.py`](../spancall/agent/router.py) (`ToolCallRouter`) | Full routing logic: `PREFETCH_ROUTER`, `SHADOW`, `skip_risk_tiers`, `virtual_routing_tools`, duplicate guard, `s_inject` synthesis | Coupled to internal `BaseLLMBackend` & `ToolDefinition`; no OpenAI `ChatCompletion` response shaping; no async API. |
 | [`spancall/agent/loop.py`](../spancall/agent/loop.py) (`ReActAgentLoop`) | Multi-turn loop with context trimming, `rows_from_messages`, speculative prefetch + event-driven chaining, exec-error circuit breaker | Coupled to benchmark `BaseToolEnvironment` (`reset()`, `evaluate_task_success()`); users cannot drop it into LangGraph/Agents SDK/custom apps. |
 | [`spancall/infer/ct2_encoder.py`](../spancall/infer/ct2_encoder.py), [`spancall/infer/remote.py`](../spancall/infer/remote.py), `spancall/hub.py` | Three working runtimes (PyTorch, CTranslate2, Rust/Candle HTTP/UDS) | Three different constructors and config paths; no unified `SpanCallEngine.load(backend="auto\|ct2\|pytorch\|remote")` or async batching. |
-| [`rust/crates/spancall-server`](../rust/crates/spancall-server/src/api.rs) | Fast `/v1/resolve` & `/v1/resolve/batch` server | Does not expose OpenAI `/v1/chat/completions` proxy endpoint; no LLM fallback/hybrid-fill orchestration at the gateway level. |
+| [`rust/crates/spancall-server`](../rust/crates/spancall-server/src/api.rs) | Fast `/v1/resolve` & `/v1/resolve/batch` server | Now extended in [`openai.rs`](../rust/crates/spancall-server/src/openai.rs) and [`policy.rs`](../rust/crates/spancall-server/src/policy.rs) with `POST /v1/chat/completions` proxy + SSE + LLM fallback/hybrid-fill orchestration *(originally missing)* |
 
 ---
 

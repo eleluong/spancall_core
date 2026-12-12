@@ -3,7 +3,9 @@
 
 Isolated v4.1 continual-finetuning notebook for ``ModernBERT-large`` 8K with
 **Prefix-Causal KV Caching** (uses ``spancall/v4_1/`` on branch
-``exp/v4_1_modernbert_kv_cache``, keeping v4 completely untouched).
+``exp/v4_1_kv_cache_aware_training``, keeping v4 completely untouched).
+Optimized for NVIDIA T4 (15 GB VRAM, FP16 + GradScaler + gradient checkpointing)
+with post-training Rust installation and Rust-vs-Python KV benchmarking.
 
 Usage::
 
@@ -42,17 +44,17 @@ def _code(text: str) -> Dict[str, Any]:
 
 CELLS: List[Dict[str, Any]] = [
     _md(
-        """# SpanCall **v4.1** — ModernBERT-large 8K Prefix-Causal KV-Cache Continual Finetuning
+        """# SpanCall **v4.1** — ModernBERT-large 8K Prefix-Causal KV-Cache Continual Finetuning (T4-Optimized)
 
-Isolated v4.1 experiment (`exp/v4_1_modernbert_kv_cache` / `spancall.v4_1`):
+Isolated v4.1 experiment (`exp/v4_1_kv_cache_aware_training` / `spancall.v4_1`):
 1. **Starts from v4 weights (`convoicon/spancall-lean-v4-modernbert-8k`)** — zero new special tokens, zero embedding resizing.
-2. **Prefix-Causal Layout (`spancall/v4_1/template_prefix_causal.py`):**
+2. **T4-Optimized 20% Data Pilot:** Auto-detects T4 (15 GB VRAM, SM 7.5) and enables FP16 + `GradScaler`, gradient checkpointing, `MAX_SEQ_LEN=2048`, and `BATCH_SIZE=1 x GRAD_ACCUM=16` (effective batch 16) while scaling up automatically on L4/A100.
+3. **Prefix-Causal Layout (`spancall/v4_1/template_prefix_causal.py`):**
    - **Prefix (`0..P`, cached KV across requests/turns):** static tool/param schemas, `<|ctx_meta|>`, and `<|ctx_enum|>`.
    - **Suffix (`P..P+S`, uncached per-turn):** `<|ctx_time|>`, user `utterance`, `<|ctx_recent|>`, and suffix-side `<|tool|>`, `<|param|>`, `<|none|>` readout anchors.
-3. **Exact Train/Serve Parity (`spancall/v4_1/mask.py` <-> `kv_cache.rs`):** 4D `{"full_attention", "sliding_attention"}` masks matching Candle's `forward_prefix_with_hook` + `forward_suffix_with_kv_hook` (`2.8x–5.1x` speedup on Metal FP16).
-4. **Held-out Evaluation & Candle Export:** Evaluates prefix-causal exact-match accuracy on `eval_v4` (`hermes` + `xlam`) and exports a Candle bundle stamped with `template_mode="prefix_causal"` & `resolve_mode="single_pass"`."""
+4. **3-Way Python Accuracy Check, Candle FP16 Export & Rust-vs-Python Benchmark:** Compares `v4_bidir` vs `v4_zeroshot_kv` vs `v4_1_trained_kv`, exports a Candle FP16 bundle (`template_mode="prefix_causal"`), installs Rust (`rustup`), runs `cargo test -p spancall-model`, and benchmarks Rust Candle KV vs Python PyTorch right in Colab."""
     ),
-    _md("## 0. Pull `exp/v4_1_modernbert_kv_cache`, Install Dependencies & Check GPU"),
+    _md("## 0. Pull `spancall_core` (`main`), Install Dependencies & Check GPU"),
     _code(
         """import os
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -61,20 +63,22 @@ import subprocess
 import sys
 from pathlib import Path
 
-GIT_REPO_URL = "https://github.com/eleluong/spancall.git"
-GIT_BRANCH   = "exp/v4_1_modernbert_kv_cache"
+GIT_REPO_URL = "https://github.com/eleluong/spancall_core.git"
+GIT_BRANCH   = "main"
 
 cwd = Path.cwd().resolve()
 if (cwd / "spancall" / "v4_1" / "__init__.py").is_file():
     PROJECT_ROOT = cwd
 elif (cwd.parent / "spancall" / "v4_1" / "__init__.py").is_file():
     PROJECT_ROOT = cwd.parent
+elif (cwd / "spancall_core" / "spancall" / "v4_1" / "__init__.py").is_file():
+    PROJECT_ROOT = cwd / "spancall_core"
 elif (cwd / "spancall" / "spancall" / "v4_1" / "__init__.py").is_file():
     PROJECT_ROOT = cwd / "spancall"
 else:
     print(f"Cloning {GIT_REPO_URL} (branch={GIT_BRANCH})...")
-    subprocess.check_call(["git", "clone", "--branch", GIT_BRANCH, GIT_REPO_URL])
-    PROJECT_ROOT = cwd / "spancall"
+    subprocess.check_call(["git", "clone", "--depth", "1", "--branch", GIT_BRANCH, GIT_REPO_URL])
+    PROJECT_ROOT = cwd / "spancall_core"
 
 os.chdir(PROJECT_ROOT)
 if str(PROJECT_ROOT) not in sys.path:
@@ -100,7 +104,7 @@ if torch.cuda.is_available():
 print("torch:", torch.__version__, "| transformers:", transformers.__version__)
 """
     ),
-    _md("## 1. Configure v4.1 Continual-Finetuning Run"),
+    _md("## 1. Configure v4.1 Continual-Finetuning Run (T4 Auto-Tuned, `DATA_FRACTION=0.20`)"),
     _code(
         """from getpass import getpass
 
@@ -115,24 +119,63 @@ HF_REPO_ID       = "convoicon/spancall-lean-v4-1-modernbert-kv"
 PUSH_TO_HUB      = False
 
 SEED             = 42
-MAX_SEQ_LEN      = 8192
+DATA_FRACTION    = 0.20     # 20% data pilot to validate KV-cache-aware training theory
+MAX_DEV_ROWS     = 500
 MAX_SPAN_WIDTH   = 16
 MAX_CANDS        = 1024
 PACK_TOOLS       = 4
-CONTEXT_BUDGET   = 4096
-DATA_FRACTION    = 0.20     # 20% data pilot run
-MAX_DEV_ROWS     = 500
 
 EPOCHS           = 2
-BATCH_SIZE       = 4
-GRAD_ACCUM       = 4
 BACKBONE_LR      = 2e-5
 HEAD_LR          = 1e-4
 EVAL_EVERY_STEPS = 100
-USE_BF16         = True
+LOG_EVERY_STEPS  = 25
+
+# Auto-tune precision, sequence budget, micro-batch, and gradient checkpointing for GPU tier
+_has_cuda = torch.cuda.is_available()
+_vram_gb = (torch.cuda.get_device_properties(0).total_memory / 1024**3) if _has_cuda else 0.0
+_bf16_ok = _has_cuda and getattr(torch.cuda, "is_bf16_supported", lambda: False)()
+
+if _has_cuda and _vram_gb <= 18.0:
+    # NVIDIA T4 (15 GB usable, Turing SM 7.5): FP16 + GradScaler + gradient checkpointing
+    # bs=1 x grad_accum=16 keeps effective batch=16 while avoiding OOM spikes on 15 GB VRAM.
+    GPU_PROFILE            = "T4_15GB"
+    AMP_DTYPE              = "bf16" if _bf16_ok else "fp16"
+    GRADIENT_CHECKPOINTING = True
+    MAX_SEQ_LEN            = 2048
+    CONTEXT_BUDGET         = 1024
+    BATCH_SIZE             = 1
+    GRAD_ACCUM             = 16                 # effective batch size = 16
+    EVAL_BATCH_SIZE        = 2
+elif _has_cuda and _vram_gb <= 28.0:
+    # NVIDIA L4 (24 GB)
+    GPU_PROFILE            = "L4_24GB"
+    AMP_DTYPE              = "bf16" if _bf16_ok else "fp16"
+    GRADIENT_CHECKPOINTING = False
+    MAX_SEQ_LEN            = 4096
+    CONTEXT_BUDGET         = 2048
+    BATCH_SIZE             = 4
+    GRAD_ACCUM             = 4
+    EVAL_BATCH_SIZE        = 4
+else:
+    # A100 / H100 (40–80 GB) or CPU fallback
+    GPU_PROFILE            = "A100_PLUS" if _has_cuda else "CPU"
+    AMP_DTYPE              = ("bf16" if _bf16_ok else "fp16") if _has_cuda else "none"
+    GRADIENT_CHECKPOINTING = False
+    MAX_SEQ_LEN            = 8192
+    CONTEXT_BUDGET         = 4096
+    BATCH_SIZE             = 4
+    GRAD_ACCUM             = 4
+    EVAL_BATCH_SIZE        = 4
 
 if PUSH_TO_HUB and not os.environ.get("HF_TOKEN"):
     os.environ["HF_TOKEN"] = getpass("HF_TOKEN: ")
+print(
+    f"Profile={GPU_PROFILE} (VRAM={_vram_gb:.1f} GB, bf16={_bf16_ok}) | "
+    f"amp={AMP_DTYPE} | grad_ckpt={GRADIENT_CHECKPOINTING} | "
+    f"max_seq={MAX_SEQ_LEN} | bs={BATCH_SIZE}x{GRAD_ACCUM} (eval_bs={EVAL_BATCH_SIZE}) | "
+    f"DATA_FRACTION={DATA_FRACTION}"
+)
 print(f"Init checkpoint: {INIT_CHECKPOINT} -> {OUTPUT_DIR}")
 """
     ),
@@ -246,7 +289,8 @@ print(
     ),
     _md("## 4. Continual Finetuning (`train_v4_1_prefix_causal`)"),
     _code(
-        """from spancall.v4_1 import train_v4_1_prefix_causal
+        """import gc
+from spancall.v4_1 import train_v4_1_prefix_causal
 
 summary = train_v4_1_prefix_causal(
     checkpoint_source=INIT_CHECKPOINT,
@@ -259,10 +303,16 @@ summary = train_v4_1_prefix_causal(
     backbone_lr=BACKBONE_LR,
     head_lr=HEAD_LR,
     eval_every_steps=EVAL_EVERY_STEPS,
-    use_bf16=USE_BF16,
+    eval_batch_size=EVAL_BATCH_SIZE,
+    log_every_steps=LOG_EVERY_STEPS,
+    amp_dtype=AMP_DTYPE,
+    gradient_checkpointing=GRADIENT_CHECKPOINTING,
     seed=SEED,
 )
 print("Training finished:", {k: v for k, v in summary.items() if k != "history"})
+gc.collect()
+if torch.cuda.is_available():
+    torch.cuda.empty_cache()
 """
     ),
     _md("## 5. Post-Training Comparison: `v4` Bidirectional vs `v4` Zero-Shot KV vs `v4.1` Trained KV"),
@@ -334,11 +384,16 @@ for src in DATA_SOURCES:
     print(f"Aligned {src}_eval rows: {len(r_v4)}")
 
 
-def _eval_model(model, rows, *, kv_enc=None, pad_token_id=0, device=dev, batch_size=8):
+def _eval_model(model, rows, *, kv_enc=None, pad_token_id=0, device=dev, batch_size=EVAL_BATCH_SIZE):
     collator = None if kv_enc is not None else LeanBatchCollate()
+    _torch_amp = (
+        torch.bfloat16
+        if AMP_DTYPE == "bf16"
+        else (torch.float16 if AMP_DTYPE == "fp16" else None)
+    )
     amp_ctx = (
-        torch.amp.autocast("cuda", dtype=torch.bfloat16)
-        if (USE_BF16 and str(device).startswith("cuda"))
+        torch.amp.autocast("cuda", dtype=_torch_amp)
+        if (_torch_amp is not None and str(device).startswith("cuda"))
         else contextlib.nullcontext()
     )
     tool_ok = tool_tot = ptr_ok = ptr_tot = 0
@@ -512,43 +567,180 @@ if PUSH_TO_HUB:
     print(f"Uploaded {OUTPUT_DIR} -> https://huggingface.co/{HF_REPO_ID}")
 """
     ),
-    _md("## 7. Optional: Run Rust Candle KV Benchmark in Colab"),
+    _md("## 7. Install Rust, Test `spancall-model`, & Compare Rust Candle KV vs Python PyTorch"),
     _code(
-        """RUN_RUST_BENCH_IN_COLAB = False  # Set True if cargo is installed in this runtime
+        """import gc
+import shutil
+import statistics
+import subprocess
+import time
+from scripts.compare_v4_vs_v4_1_rust import parse_bench_output
 
-if RUN_RUST_BENCH_IN_COLAB:
-    import shutil
-    import subprocess
-    if shutil.which("cargo"):
-        subprocess.run(
-            ["cargo", "build", "--manifest-path", "rust/Cargo.toml", "--release", "-p", "spancall-bench"],
-            check=True,
-        )
-        subprocess.run(
-            [
-                sys.executable,
-                "scripts/compare_v4_vs_v4_1_rust.py",
-                "--v4-1-dir",
-                CANDLE_OUT_DIR,
-                "--device",
-                "cpu",
-                "--compute-type",
-                "float32",
-                "--prefix-lens",
-                "256,512",
-            ],
-            check=True,
-        )
+RUN_RUST_VERIFY = True
+RUST_PREFIX_LENS = [256, 512, 1024, 2048]
+RUST_SUFFIX_LEN = 128
+RUST_WARMUP = 2
+RUST_ITERS = 5
+
+if RUN_RUST_VERIFY:
+    # 7a. Install Rust toolchain via rustup if missing
+    cargo_bin_dir = Path.home() / ".cargo" / "bin"
+    if cargo_bin_dir.is_dir() and str(cargo_bin_dir) not in os.environ.get("PATH", ""):
+        os.environ["PATH"] = f"{cargo_bin_dir}:{os.environ.get('PATH', '')}"
+
+    if shutil.which("cargo") is None:
+        print("Installing Rust toolchain via rustup (minimal profile)...")
+        subprocess.check_call([
+            "sh", "-c",
+            "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal",
+        ])
+        os.environ["PATH"] = f"{cargo_bin_dir}:{os.environ.get('PATH', '')}"
+
+    CARGO = shutil.which("cargo")
+    assert CARGO is not None, "cargo still not found on PATH after rustup install"
+    print("rustc:", subprocess.check_output(["rustc", "--version"], text=True).strip())
+    print("cargo:", subprocess.check_output([CARGO, "--version"], text=True).strip())
+
+    # 7b. Select Rust backend & build spancall-bench + run spancall-model unit tests
+    _has_cuda = torch.cuda.is_available()
+    _has_mps = getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available()
+    if _has_cuda:
+        rust_device = "cuda"
+        rust_compute_type = "bf16" if AMP_DTYPE == "bf16" else "fp16"
+        cargo_features = "cuda"
+    elif _has_mps:
+        rust_device = "metal"
+        rust_compute_type = "fp16"
+        cargo_features = "metal"
     else:
-        print("cargo not found in Colab runtime; run locally on Apple Silicon Metal instead.")
-else:
-    print("Skipped Colab Rust bench (RUN_RUST_BENCH_IN_COLAB=False).")
-    print("Download", Path(CANDLE_OUT_DIR).with_suffix(".tar.gz"), "and run locally on Mac Metal:")
-    print(
-        f"  tar -xzf {Path(CANDLE_OUT_DIR).with_suffix('.tar.gz').name} -C results && "
-        f".venv/bin/python scripts/compare_v4_vs_v4_1_rust.py "
-        f"--v4-1-dir {CANDLE_OUT_DIR} --v4-1-checkpoint {OUTPUT_DIR} --compare-v4-server"
+        rust_device = "cpu"
+        rust_compute_type = "fp32"
+        cargo_features = ""
+
+    print(f"\\nRunning Rust unit tests (spancall-model, features={cargo_features or 'none'})...")
+    subprocess.check_call([
+        CARGO, "test", "--manifest-path", "rust/Cargo.toml", "-p", "spancall-model",
+    ])
+
+    build_cmd = [CARGO, "build", "--manifest-path", "rust/Cargo.toml", "--release", "-p", "spancall-bench"]
+    if cargo_features:
+        build_cmd.extend(["--features", cargo_features])
+    print("\\nBuilding spancall-bench:", " ".join(build_cmd))
+    t_build = time.perf_counter()
+    subprocess.check_call(build_cmd)
+    print(f"Built spancall-bench in {time.perf_counter() - t_build:.1f}s")
+    bench_bin = Path("rust/target/release/spancall-bench")
+
+    # 7c. Benchmark Python PyTorch v4.1 (uncached full forward) on identical (P, S) inputs
+    py_dev = "cuda" if _has_cuda else ("mps" if _has_mps else "cpu")
+    py_amp = (
+        torch.bfloat16
+        if AMP_DTYPE == "bf16"
+        else (torch.float16 if AMP_DTYPE == "fp16" else None)
     )
+    py_amp_ctx = (
+        torch.amp.autocast(py_dev, dtype=py_amp)
+        if (py_amp is not None and py_dev == "cuda")
+        else contextlib.nullcontext()
+    )
+
+    if "trained_kv_enc" not in globals() or trained_kv_enc is None:
+        trained_model, trained_kv_enc, _, _ = load_v4_for_prefix_causal_finetune(OUTPUT_DIR, device=py_dev)
+        trained_model.eval()
+        trained_kv_enc.eval()
+
+    py_bench_ms = {}
+    with torch.no_grad():
+        for p_len in RUST_PREFIX_LENS:
+            s_len = RUST_SUFFIX_LEN
+            prefix_ids = [1 + (i % 400) for i in range(p_len)]
+            suffix_ids = [10 + (i % 400) for i in range(s_len)]
+            full_ids = torch.tensor([prefix_ids + suffix_ids], dtype=torch.long, device=py_dev)
+            attn_mask = torch.ones_like(full_ids)
+            p_tensor = torch.tensor([p_len], dtype=torch.long, device=py_dev)
+
+            for _ in range(RUST_WARMUP):
+                with py_amp_ctx:
+                    _ = trained_kv_enc(full_ids, attn_mask, p_tensor)
+                if py_dev == "cuda":
+                    torch.cuda.synchronize()
+
+            times = []
+            for _ in range(RUST_ITERS):
+                t0 = time.perf_counter()
+                with py_amp_ctx:
+                    _ = trained_kv_enc(full_ids, attn_mask, p_tensor)
+                if py_dev == "cuda":
+                    torch.cuda.synchronize()
+                times.append((time.perf_counter() - t0) * 1000.0)
+            py_bench_ms[p_len] = statistics.mean(times)
+
+    # Free PyTorch VRAM so Rust Candle gets the full 15 GB T4 GPU
+    if "trained_model" in globals():
+        del trained_model
+    if "trained_kv_enc" in globals():
+        del trained_kv_enc
+    gc.collect()
+    if _has_cuda:
+        torch.cuda.empty_cache()
+
+    # 7d. Benchmark Rust Candle v4.1 (uncached full, prefill, cached suffix + parity diff)
+    rust_rows = []
+    for p_len in RUST_PREFIX_LENS:
+        cmd = [
+            str(bench_bin),
+            "--model-dir", CANDLE_OUT_DIR,
+            "--device", rust_device,
+            "--compute-type", rust_compute_type,
+            "--kv-prefix-len", str(p_len),
+            "--kv-suffix-len", str(RUST_SUFFIX_LEN),
+            "--warmup", str(RUST_WARMUP),
+            "--iters", str(RUST_ITERS),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"spancall-bench failed (P={p_len}):\\nSTDOUT:\\n{proc.stdout}\\nSTDERR:\\n{proc.stderr}"
+            )
+        row = parse_bench_output(proc.stdout + "\\n" + proc.stderr)
+        row["python_full_ms"] = py_bench_ms[p_len]
+        row["rust_kv_vs_python_speedup"] = py_bench_ms[p_len] / max(row["cached_suffix_ms"], 1e-6)
+        rust_rows.append(row)
+
+    # 7e. Print side-by-side Rust vs Python table and save JSON artifact
+    print(f"\\n### Rust Candle ({rust_device}/{rust_compute_type}) vs Python PyTorch ({py_dev}/{AMP_DTYPE}) — v4.1 Trained Bundle\\n")
+    print(
+        "| P (prefix) | S (suffix) | KV MB | Python Full (ms) | Rust Uncached (ms) | "
+        "Rust Prefill (ms) | Rust KV Cached (ms) | Rust KV vs Rust | Rust KV vs Python | Rust KV Max Abs Diff |"
+    )
+    print("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for r in rust_rows:
+        print(
+            f"| {r['prefix_len']} | {r['suffix_len']} | {r['kv_mb']:.1f} | "
+            f"{r['python_full_ms']:.2f} | {r['uncached_full_ms']:.2f} | "
+            f"{r['prefill_ms']:.2f} | {r['cached_suffix_ms']:.2f} | "
+            f"{r['speedup']:.2f}x | {r['rust_kv_vs_python_speedup']:.2f}x | {r['max_abs_diff']:.6f} |"
+        )
+
+    rust_comp_path = Path(OUTPUT_DIR) / "rust_vs_python_comparison.json"
+    rust_comp_path.write_text(
+        json.dumps(
+            {
+                "gpu_profile": GPU_PROFILE,
+                "python_device": py_dev,
+                "python_amp": AMP_DTYPE,
+                "rust_device": rust_device,
+                "rust_compute_type": rust_compute_type,
+                "candle_dir": CANDLE_OUT_DIR,
+                "rows": rust_rows,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    print("\\nSaved Rust-vs-Python comparison ->", rust_comp_path)
+else:
+    print("Skipped Rust verification (RUN_RUST_VERIFY=False).")
 """
     ),
 ]

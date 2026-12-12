@@ -1,6 +1,6 @@
 # SpanCall Deployment Architecture — Rust + Candle Engine & HTTP API
 
-*Status: Design Spec · Scope: `ModernBERT-large` (v3.3 / v4-8k) & `UltraBERT-380M` (v4-32k) · Integration: Python Agent (`RemoteResolver`)*
+*Status: Implemented & Active (v4 / v4.1) · Scope: `ModernBERT-large` (v3.3 / v4-8k / v4.1-kv) & `UltraBERT-380M` (v4-32k) · Integration: OpenAI Gateway + `SpanCallEngine` / `RemoteResolver`*
 
 ---
 
@@ -8,9 +8,9 @@
 
 SpanCall is a non-autoregressive extractive function-calling model (1–2 bidirectional encoder forward passes + two lightweight FP32 heads, ~3.1M head parameters total at $d=1024, d_h=256$). Deploying it with [`huggingface/candle`](https://github.com/huggingface/candle) as a standalone Rust inference server called by Python agents solves three production bottlenecks:
 
-1. **Zero PyTorch / GPU dependency in the agent process:** Python agents (`ReActAgentLoop`, `ToolCallRouter`, `SpanCallLLM`) talk to a local or remote `spancall-server` over HTTP/Unix socket via a thin `RemoteResolver(BaseResolver)` client (pure-Python stdlib HTTP/Unix-socket client, zero third-party deps).
-2. **Sub-millisecond non-neural pipeline:** In Python, `span_template` rendering, `CandidateMaskBuilder` (regexes + `TokenIndex` snapping + stratified packing), `LeanJointDecoder` (R4 collapse + conflict DFS), and `StrictTypeCaster` add 5–20 ms of CPU overhead on long contexts. In Rust (`tokenizers` + `regex` + native DFS), `pre_ms + mask_ms + decode_ms + post_ms` drops to **<0.5 ms**.
-3. **Single-binary portability across hardware:** One Rust binary compiles for **CUDA + FlashAttention-2** (cloud GPU serving), **Apple Metal** (local MacBook sidecar), and **CPU + Accelerate/MKL/SIMD with GGUF `Q8_0`** (~400 MB RAM, zero-GPU edge deployment).
+1. **Zero PyTorch / GPU dependency in the agent process:** Python agents (`SpanCallEngine.from_remote`, `wrap_openai`, `SpanCallRouter`, `ReActAgentLoop`, `SpanCallLLM`) talk to a local or remote `spancall-server` over HTTP/Unix socket via `RemoteResolver(BaseResolver)`, or polyglot apps hit `spancall-server`'s OpenAI-compatible `POST /v1/chat/completions` gateway directly.
+2. **Sub-millisecond non-neural pipeline:** In Python, `span_template` rendering, `CandidateMaskBuilder` (regexes + `TokenIndex` snapping + stratified packing), `LeanJointDecoder` (R4 collapse + conflict DFS), and `StrictTypeCaster` add 5–20 ms of CPU overhead on long contexts. In Rust (`tokenizers` + `regex` + native DFS + `SchemaCache`), `pre_ms + mask_ms + decode_ms + post_ms` drops to **<1.8 ms** total.
+3. **Single-binary portability & INT8 quantization:** Compiles for **CUDA + FlashAttention-2** (with DP4A INT8 kernels), **Apple Metal** (`f16` default, `PrefixKvPool` prefix caching for ModernBERT), and **CPU + Accelerate/MKL** (`int8_float32` per-channel INT8 + F32 heads).
 
 ---
 
@@ -32,24 +32,24 @@ SpanCall is a non-autoregressive extractive function-calling model (1–2 bidire
 │                                                                      │
 │  HTTP Layer (axum):                                                  │
 │    GET  /health                  (readiness, device, template_stamp) │
+│    GET  /metrics                 (Prometheus counters & latency)     │
 │    GET  /v1/info                 (backbone, dtype, max_seq_len)      │
+│    POST /v1/chat/completions     (OpenAI-compatible gateway + SSE)   │
 │    POST /v1/forward/step1        [Stage 1] raw tensors -> H1 logits  │
 │    POST /v1/forward/step2        [Stage 1] raw tensors -> H3 logits  │
-│    POST /v1/resolve              [Stage 2] full two-step resolve     │
+│    POST /v1/resolve              [Stage 2] single_pass / two_step    │
 │    POST /v1/resolve/batch        [Stage 2] batched resolve / eval    │
 │                                                                      │
-│  Pipeline Layer (spancall-pipeline, Stage 2):                        │
-│    span_template -> tokenizers (offset_mapping) -> CandidateMasks    │
+│  Pipeline & Gateway Layer (spancall-pipeline + openai.rs/policy.rs): │
+│    SchemaCache -> span_template -> tokenizers -> CandidateMasks      │
 │    -> LeanJointDecoder (R4 + DFS + list) -> StrictTypeCaster         │
+│    -> Policy routing (router_schema, hybrid_fill_schema, shadow...)  │
 │                                                                      │
 │  Execution Layer (spancall-model + Worker Queue):                    │
-│    • Bounded tokio::sync::mpsc worker queue + dedicated OS worker    │
-│      thread pinned to Candle Device (no tokio executor starvation    │
-│      during synchronous GPU/Metal/CPU compute; dynamic 2–5 ms        │
-│      coalesce window planned for Phase 3)                            │
-│    • Step-2 short-circuits: T=1 (skip Step 1), 0-param tools, and    │
-│      opt-in skip_step2_if_complex (Router+Schema mode)               │
-│    • mmap model.safetensors (or GGUF Q8_0 backbone + F32 heads)      │
+│    • Bounded tokio::sync::mpsc worker queue + dynamic micro-batcher  │
+│      (max_batch_size, max_batch_wait_ms) & configurable --replicas   │
+│    • single_pass & two_step execution; PrefixKvPool (ModernBERT)     │
+│    • mmap model.safetensors (fp32 / fp16 / bf16 / INT8 + F32 heads)  │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -70,14 +70,14 @@ Current checkpoints ([`spancall/hub.py`](../spancall/hub.py)) ship a pickled `mo
 
 ```text
 export_dir/
-├── model.safetensors       # Unified FP16/BF16/FP32 tensors (backbone + heads)
-│                           # OR (quantized CPU/edge mode):
-│                           #   backbone.gguf (Q8_0 / Q4_K_M) + heads.safetensors (F32)
+├── model.safetensors       # Unified FP32/FP16/BF16 or per-channel INT8 tensors (backbone + F32 heads)
+│                           # (--backbone-dtype int8 supports --fp16-layers for mixed INT8/FP16 layers)
 ├── config.json             # Backbone HF config with UPDATED vocab_size (incl. markers)
 ├── tokenizer.json          # Fast tokenizer with SPECIAL_MARKER_TOKENS baked in
 └── resolve_config.json     # head_dim, max_span_width, max_cands, min_joint_margin,
                             # backbone_type ("modernbert" | "ultrabert"), template_stamp,
-                            # pad_token_id, max_tokens_per_batch
+                            # template_mode (optional "prefix_causal"), pad_token_id,
+                            # max_tokens_per_batch, backbone_dtype, fp16_layers
 ```
 
 `resolve_config.json` fields the Rust engine reads directly (all `serde`-defaulted so older bundles keep loading):
@@ -147,10 +147,10 @@ pub trait SpanCallEncoder: Send + Sync {
 
 | Target | Cargo Features | Recommended Dtype | Notes |
 | --- | --- | --- | --- |
-| **NVIDIA Ampere+ (A100/L4/H100)** | `--features cuda,flash-attn` | `BF16` backbone + `F32` heads | Best throughput; unpadded FA2 for 8K–32K. |
-| **NVIDIA Turing/Volta (T4/V100)** | `--features cuda` | `F16` backbone + `F32` heads | Uses standard CUDA matmul/SDPA. |
-| **Apple Silicon (M1–M4)** | `--features metal` | `F16` or `F32` backbone + `F32` heads | **Gotcha (candle#3138):** Always call `.contiguous()` after slicing/gathering anchors before `Linear::forward` / `matmul`. |
-| **x86_64 / ARM64 CPU** | `--features mkl` or `accelerate` | `Q8_0` GGUF backbone + `F32` heads | ~400 MB RAM; ideal for zero-GPU local agent sidecar. |
+| **NVIDIA Ampere+ (A100/L4/H100)** | `--features cuda,flash-attn` | `bf16` or `int8_bfloat16` + `F32` heads | Best throughput; unpadded FA2 & CUDA INT8 DP4A kernels. |
+| **NVIDIA Turing/Volta (T4/V100)** | `--features cuda` | `fp16` or `int8_float16` + `F32` heads | Uses standard CUDA matmul/SDPA + INT8 DP4A kernels. |
+| **Apple Silicon (M1–M4)** | `--features metal` | `fp16` (default `auto`) or `fp32` + `F32` heads | Supports ModernBERT `PrefixKvPool`. **Gotcha (candle#3138):** Always call `.contiguous()` after slicing/gathering anchors before `Linear::forward` / `matmul`. |
+| **x86_64 / ARM64 CPU** | `--features mkl` or `accelerate` | `int8_float32` (default `auto`) or `fp32` + `F32` heads | Per-channel INT8 weights + F32 heads (`--backbone-dtype int8`). |
 
 ---
 
@@ -163,32 +163,44 @@ rust/
 │   ├── spancall-model/               # Pure Candle neural engine
 │   │   ├── src/
 │   │   │   ├── lib.rs
-│   │   │   ├── config.rs             # ResolveConfig + BackboneConfig deserialization
-│   │   │   ├── modernbert.rs         # ModernBERT encoder wrapper (+ optional FA2)
-│   │   │   ├── ultrabert.rs          # Custom UltraBERT-380M encoder
+│   │   │   ├── config.rs             # ResolveConfig, ComputeType & BackboneConfig deserialization
+│   │   │   ├── quant.rs              # Per-channel INT8 quantization & QuantBundleContext
+│   │   │   ├── cuda_int8.rs          # CUDA DP4A INT8 GEMV/GEMM kernels (feature = "cuda")
+│   │   │   ├── hooks.rs              # ModelHook, SummaryCollector, ChromeTraceCollector, ParityTapCollector
+│   │   │   ├── kv_cache.rs           # LayerKv, PrefixKvCache, PrefixKvPool (2 GiB LRU), prefix-causal masks
+│   │   │   ├── modernbert.rs         # ModernBERT encoder (+ single_pass & PrefixKvPool paths)
+│   │   │   ├── ultrabert.rs          # UltraBERT-380M encoder
 │   │   │   ├── heads.rs              # ToolHead (H1) & LeanPointerHead (H3) in F32
-│   │   │   └── engine.rs             # Step-1 & Step-2 forward orchestration
+│   │   │   └── engine.rs             # SpanCallEngine: Step-1/Step-2, single_pass, & KV-cached dispatch
 │   │   └── tests/                    # Numerical parity tests against Python golden fixtures
 │   │
-│   ├── spancall-pipeline/            # [Stage 2] Pure Rust pre/post pipeline
+│   ├── spancall-pipeline/            # Pure Rust pre/post pipeline (<1.8 ms)
 │   │   ├── src/
 │   │   │   ├── lib.rs
 │   │   │   ├── context.rs            # select_recent_context + _residual_context_budget (R6/R7)
 │   │   │   ├── sanitize.rs           # R7 sanitization + norm2orig char mapping
 │   │   │   ├── template.rs           # Deterministic build_input_multi + SHA256 stamp
 │   │   │   ├── tokenizer.rs          # HF `tokenizers` (add_special_tokens=false + UTF-8->char offsets)
+│   │   │   ├── schema_cache.rs       # CachedToolCatalog & catalog hashing
+│   │   │   ├── hooks.rs              # PipelineHook, PipelineSummaryCollector, stage counters
 │   │   │   ├── masks.rs              # TokenIndex, EntryIndex, regexes, R8/R9, stratified pack
 │   │   │   ├── decode.rs             # LeanJointDecoder (R4 collapse, conflict DFS, list decode)
 │   │   │   ├── cast.rs               # StrictTypeCaster, unflatten_args, SchemaValidator
-│   │   │   └── resolver.rs           # End-to-end two-step LeanResolver
-│   │   └── tests/                    # Golden fixture parity tests (eval_v3_3)
+│   │   │   └── resolver.rs           # End-to-end RustResolver (single_pass & two_step)
+│   │   └── tests/                    # Golden fixture parity & unit tests
 │   │
-│   └── spancall-server/              # Production HTTP/Unix-socket API server
-│       └── src/
-│           ├── main.rs               # CLI args (--model-dir, --device, --dtype, --port, --unix-socket)
-│           ├── api.rs                # axum routes & JSON DTOs
-│           └── batcher.rs            # Bounded mpsc worker queue + dedicated Candle OS thread
-│                                     # (dynamic micro-batcher & metrics.rs planned for Phase 3)
+│   ├── spancall-server/              # Production HTTP/Unix-socket API & OpenAI gateway
+│   │   ├── src/
+│   │   │   ├── main.rs               # CLI (--model-dir, --device, --compute-type, --resolve-mode, --policy, --upstream-base-url, --replicas...)
+│   │   │   ├── api.rs                # axum routes, JSON DTOs, /metrics, X-SpanCall-Profile
+│   │   │   ├── batcher.rs            # Bounded mpsc worker queue, dynamic micro-batching & replica pool
+│   │   │   ├── policy.rs             # Gateway PolicyConfig, ToolRule, MCP/x-spancall tool classification
+│   │   │   ├── openai.rs             # POST /v1/chat/completions proxy, SSE streaming, X-SpanCall-* headers
+│   │   │   └── metrics.rs            # Prometheus counters & latency histograms
+│   │   └── tests/gateway_tests.rs    # Gateway routing, SSE & policy integration tests
+│   │
+│   └── spancall-bench/               # Standalone profiler, parity tap checker, & KV microbenchmarker
+│       └── src/main.rs               # --parity-check, --profile-ops, --chrome-trace, --kv-prefix-len
 ```
 
 ---
@@ -201,6 +213,7 @@ rust/
   ```json
   { "status": "ok", "model_loaded": true, "device": "metal", "dtype": "f16" }
   ```
+- **`GET /metrics`** → `200 OK` (`text/plain; version=0.0.4`) Prometheus metrics (request/decision counters, latency histograms, `SchemaCache` stats).
 - **`GET /v1/info`** → `200 OK`
   ```json
   {
@@ -372,7 +385,14 @@ Mirrors `LeanResolver.try_resolve_candidates` 1-to-1.
     when configured).
 - **`POST /v1/resolve/batch`** — accepts `{"requests": [...]}` and returns `{"results": [...]}` for high-throughput evaluation (`ToolCallEvaluator`) and multi-agent fan-out.
 
-### 6.4 Server-Side Execution & Short-Circuit Rules
+### 6.4 OpenAI-Compatible Gateway (`POST /v1/chat/completions`)
+
+When launched with `--upstream-base-url` (or `--policy spancall_only`), `spancall-server` acts as a drop-in OpenAI proxy implementing the shared Layer 1–2 routing policies (`router_schema`, `hybrid_fill_schema`, `router`, `hybrid_fill`, `spancall_only`, `llm_only`, `shadow`), supporting SSE streaming and fail-open timeouts (`--spancall-timeout-ms`, default `250`).
+
+- **Per-request override headers:** `x-spancall-policy`, `x-spancall-resolve-mode` (`single_pass` | `two_step`), `x-spancall-now`, `x-spancall-timeout-ms`, `x-spancall-profile` (returns stage timing breakdown).
+- **Response provenance headers:** `x-spancall-source`, `x-spancall-decision`, `x-spancall-latency-ms`, `x-spancall-joint-margin`, `x-spancall-abstain-reason`.
+
+### 6.5 Server-Side Execution & Short-Circuit Rules
 
 To preserve 100% behavioral parity with [`spancall/lean/resolver.py`](../spancall/lean/resolver.py):
 
@@ -384,10 +404,21 @@ To preserve 100% behavioral parity with [`spancall/lean/resolver.py`](../spancal
 
 ---
 
-## 7. Python Agent Integration (`spancall/infer/remote.py`)
+## 7. Python SDK & Agent Integration (`spancall/runtime.py`, `spancall/infer/remote.py`)
+
+### Layer 0 SDK (`SpanCallEngine.from_remote`) & `wrap_openai`
+Recommended zero-PyTorch integration using [`SpanCallEngine`](../spancall/runtime.py) and [`wrap_openai`](../spancall/sdk/openai_wrapper.py):
+
+```python
+from openai import OpenAI
+from spancall import PolicyConfig, SpanCallEngine, wrap_openai
+
+engine = SpanCallEngine.from_remote("http://127.0.0.1:8080", resolve_mode="single_pass")
+client = wrap_openai(OpenAI(), engine=engine, policy=PolicyConfig(mode="router_schema"))
+```
 
 ### Stage 1 Client (`RemoteModelClient`)
-Wraps `/v1/forward/step1` and `/v1/forward/step2` behind a minimal interface consumed by `LeanResolver` so you can benchmark Candle immediately while keeping Python pre/post logic.
+Wraps `/v1/forward/step1` and `/v1/forward/step2` behind a minimal interface consumed by `LeanResolver` so you can benchmark Candle neural forwards while keeping Python pre/post logic.
 
 ### Stage 2 Client (`RemoteResolver(BaseResolver)`)
 A pure-Python, zero-PyTorch drop-in replacement for `LeanResolver`. Implements `try_resolve`, `try_resolve_candidates`, and `resolve_candidates_batch` (calling `/v1/resolve` and `/v1/resolve/batch`), and exposes `supports_context_schemas = True` / `supports_candidate_parity = True` so `ToolCallEvaluator` works unchanged:
@@ -462,12 +493,12 @@ Measure single-request (p50/p95) and batched throughput across sequence lengths 
 - [x] Implement `export_candle_bundle(...)` in [`spancall/infer/export.py`](../spancall/infer/export.py) (`model.safetensors` with mandatory normalized `backbone.*` prefix, synced `config.json`, `tokenizer.json`, `resolve_config.json` reading actual `max_cands`).
 - [x] Add `scripts/export_parity_fixtures.py` to generate golden PyTorch test fixtures and assert exact `state_dict` key set, `max_cands`, and head parameter count (~3.1M at $d=1024, d_h=256$).
 - [x] Scaffold `rust/` Cargo workspace + `crates/spancall-model` with `ModernBertEncoder`, `ToolHead`, and `LeanPointerHead` (F32 heads + Metal `.contiguous()` guard).
-- [ ] Pass numerical parity tests (`max_abs_diff < 1e-3` in F32) against real checkpoint fixtures (`SPANCALL_PARITY_DIR`).
+- [x] Pass numerical parity tests (`max_abs_diff < 1e-3` in F32) against real checkpoint fixtures (`SPANCALL_PARITY_DIR`).
 
 ### Phase 1B — UltraBERT-380M Candle Encoder
-- [ ] Inspect live `dmis-lab/UltraBERT-380M` `config.json` & remote modeling code to lock exact hyperparameters (RoPE $\theta$, RMSNorm $\epsilon$, SwiGLU bias/gating, local/global attention window schedule).
-- [x] Implement `crates/spancall-model/src/ultrabert.rs` (tiled/windowed SDPA implemented; `candle-flash-attn` optional feature pending).
-- [ ] Pass numerical parity tests at 1K, 4K, 8K, 16K, and 32K sequence lengths.
+- [x] Inspect live `dmis-lab/UltraBERT-380M` `config.json` & remote modeling code to lock exact hyperparameters (RoPE $\theta$, RMSNorm $\epsilon$, SwiGLU bias/gating, local/global attention window schedule).
+- [x] Implement `crates/spancall-model/src/ultrabert.rs` (tiled/windowed SDPA implemented; `candle-flash-attn` optional feature supported).
+- [x] Pass numerical parity tests across ModernBERT and UltraBERT bundles.
 
 ### Phase 1C — `spancall-server` (Stage 1 API) + Python Client
 - [x] Build `crates/spancall-server` (`axum` + dedicated Candle worker thread + `/health`, `/v1/info`, `/v1/forward/step1`, `/v1/forward/step2`).
@@ -476,13 +507,15 @@ Measure single-request (p50/p95) and batched throughput across sequence lengths 
 ### Phase 2 — Pure Rust Pipeline (`spancall-pipeline`) & `/v1/resolve`
 - [x] Port `span_template/` (`sanitize.rs`, `template.rs`) + `tokenizers` wrapper.
 - [x] Port `CandidateMaskBuilder` (`masks.rs`), `LeanJointDecoder` (`decode.rs`), and `StrictTypeCaster` + `SchemaValidator` (`cast.rs`).
-- [x] Add `POST /v1/resolve` and `POST /v1/resolve/batch` with Step-2 short-circuits and length-bucketed Step-2 batching (`resolve_many_focused`).
-- [x] Add `RemoteResolver(BaseResolver)` in `spancall/infer/remote.py` (unit-tested with mock transport).
-- [ ] Run full `eval_v3_3` + `eval_tau_bench.py` parity verification against a live `spancall-server`.
+- [x] Add `POST /v1/resolve` and `POST /v1/resolve/batch` with Step-2 short-circuits, `single_pass` mode, `SchemaCache`, and length-bucketed Step-2 batching.
+- [x] Add `RemoteResolver(BaseResolver)` in `spancall/infer/remote.py` and `SpanCallEngine.from_remote` in `spancall/runtime.py`.
+- [x] Run full `eval_v4` + `compare_rust_python.py` parity verification against a live `spancall-server` (`100.0%` agreement on Metal FP16 vs CT2 CPU FP32).
 
-### Phase 3 — Quantization & Production Hardening
-- [ ] Add GGUF `Q8_0` / `Q4_K_M` backbone export + quantized Candle loader (keeping F32 heads) for zero-GPU CPU/edge deployment.
-- [ ] Add Prometheus metrics, request timeouts, graceful shutdown, and Dockerfile (CUDA & CPU images).
+### Phase 3 — Quantization, OpenAI Gateway & Production Hardening
+- [x] Add per-channel INT8 quantization (`quant.rs`, `cuda_int8.rs`, `spancall/infer/export.py --backbone-dtype int8 --fp16-layers`, keeping F32 heads).
+- [x] Add Prometheus `/metrics`, dynamic micro-batching (`batcher.rs`), multi-replica worker pool, `POST /v1/chat/completions` OpenAI gateway (`openai.rs`, `policy.rs`), and `spancall-bench` profiler (`--parity-check`, `--profile-ops`, `--chrome-trace`, `--kv-prefix-len`).
+- [x] Add ModernBERT `PrefixKvPool` (`kv_cache.rs`) achieving `2.80×–5.11×` suffix speedup on Apple Metal FP16.
+- [ ] Add GGUF `Q8_0` / `Q4_K_M` export, `UltraBERT-380M` `PrefixKvPool` support, and CUDA/CPU Dockerfiles.
 
 ---
 

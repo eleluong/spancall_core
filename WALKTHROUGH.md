@@ -1,26 +1,28 @@
 # Developer Onboarding Walkthrough
 
-Welcome to **SpanCall** (`spancall`). This guide walks you through how the system works, where the code lives, how a single request flows end-to-end, and the main invariants to keep in mind when making changes.
+Welcome to **SpanCall** (`spancall`). This guide walks you through how the system works, where the Python, Rust, and CTranslate2 components live, how a single request flows end-to-end, and the main invariants to keep in mind when making changes.
 
 ---
 
 ## 1. Mental Model (30 Seconds)
 
-Standard function-calling LLMs generate JSON token by token, even when every argument is already sitting in the user's message, recent conversation, or tool schema.
+Standard function-calling LLMs generate JSON token by token, even when every argument already sits in the user's message, recent conversation, or tool schema.
 
-**SpanCall** treats those groundable tool calls as **span extraction** instead of generation:
-1. It packs the candidate tool schemas, the user utterance, and a small context pool (booleans, resolved dates, schema enums, recent tool outputs) into one encoder sequence (`ModernBERT-large`, 395M).
-2. A **tool head (`H1`)** picks the tool, and a **pointer head (`H3`)** points to the exact start/end span for each parameter in parallel.
-3. A **joint decoder** prevents duplicate/overlapping assignments, casts strings to strict JSON types, and validates against the tool's schema.
-4. If SpanCall abstains—or if the selected tool requires complex `array`/`object` arguments—a zero-training **collaboration policy** (`router_schema` or `hybrid_fill_schema`) hands off cleanly to an off-the-shelf LLM.
+**SpanCall** treats those groundable tool calls (**Stratum F**) as **parallel span extraction** instead of generation:
+1. It packs candidate tool schemas, the sanitized user utterance, and a canonical literal pool $\Omega$ (booleans, resolved dates, schema enums, recent tool outputs) into one encoder sequence (`UltraBERT-380M` up to 32K or `ModernBERT-large` up to 8K).
+2. A **tool head (`H1`)** picks the tool, and a **pointer head (`H3`)** scores the exact start/end span for every parameter in parallel.
+3. A **joint decoder** prevents duplicate/overlapping assignments (`min_joint_margin = 0.02`), casts strings to strict JSON types, unflattens dotted object paths, and validates against the tool's schema.
+4. Inference runs on any of three interchangeable backends—**PyTorch**, **CTranslate2 (`4.9.2`)**, or **Rust/Candle (`spancall-server`)**—either in `two_step` mode (eval default, $T=1$ re-encode for peak recall) or `single_pass` mode (low-latency serving fast-path).
+5. If SpanCall abstains—or if the selected tool requires complex `array`/`object` arguments—a zero-training **collaboration policy** (`router_schema`, `hybrid_fill_schema`, `prefetch_router`, or `shadow`) handles fallback or telemetry cleanly via the **Layer 0–3 Agentic SDK** or the **Rust OpenAI HTTP Gateway**.
 
 ```mermaid
 flowchart LR
-  U["User Utterance + Tool Schemas"] --> T["span_template<br/>Render + Sanitize"]
-  T --> E["ModernBERT-large Encoder"]
+  U["Messages / Utterance + Tools"] --> SDK["Layer 1–2 SDK / Gateway<br/>(SpanCallRouter · PrefetchMiddleware)"]
+  SDK --> T["span_template<br/>Render + R7 Sanitize"]
+  T --> E["UltraBERT-32K or ModernBERT-8K<br/>(PyTorch · CTranslate2 · Rust/Candle)"]
   E --> H1["H1: Tool Selector"]
   E --> H3["H3: Span Pointer"]
-  H1 -- "Two-step single-tool focus" --> H3
+  H1 -- "single_pass or two_step focus" --> H3
   H3 --> D["Joint Decoder + Type Cast<br/>+ Schema Validation"]
   D -- "Confident scalar hit" --> OUT["Return JSON Tool Call<br/>(0 LLM tokens)"]
   D -- "Abstain or complex schema" --> LLM["Fallback LLM<br/>(router_schema / hybrid_fill_schema)"]
@@ -30,7 +32,7 @@ flowchart LR
 
 ## 2. Local Setup & Verification
 
-Requires Python 3.10+.
+### Python Environment (3.10+)
 
 ```bash
 python -m venv .venv
@@ -38,84 +40,116 @@ source .venv/bin/activate
 pip install -e ".[model,data,agent,dev]" huggingface_hub openai
 ```
 
-Run the test suite to verify your setup:
+Run the Python test suite (or fast targeted subsets):
 
 ```bash
 pytest -q
+pytest -q tests/test_openai_wrapper.py tests/test_sdk_runtime_and_policy.py tests/test_prefetch_and_integrations.py tests/test_v4_1_prefix_causal.py
 ```
 
-For quick feedback while editing a specific area, run targeted tests:
+### Rust Workspace (Optional — Required for `spancall-server` & `spancall-bench`)
 
 ```bash
-pytest -q tests/test_combine_api.py tests/test_lean_flow.py
+# Run Rust unit tests (offline)
+cargo test --manifest-path rust/Cargo.toml --offline --workspace
+
+# Build release binaries (pick --features metal on macOS, or cuda,flash-attn on Ampere+ GPUs)
+cargo build --release --manifest-path rust/Cargo.toml -p spancall-server -p spancall-bench --features metal
 ```
 
 ---
 
-## 3. Quickstart in Python
+## 3. Quickstart Options
 
-### SpanCall + LLM (Recommended Entry Point)
+### Option A: Drop-In OpenAI SDK Wrapper (`wrap_openai` + `SpanCallEngine`)
 
-The public one-call API is `SpanCallLLM` in `spancall/combine.py`:
+Zero-rewrite integration for existing Python apps and agents (`Layer 0–3 SDK`):
 
 ```python
-from spancall import SpanCallLLM
+from openai import OpenAI
+from spancall import PolicyConfig, SpanCallEngine, wrap_openai
+
+engine = SpanCallEngine.from_pretrained(
+    "convoicon/spancall-lean-v4-modernbert-8k",  # or "convoicon/spancall-lean-v4-ultrabert"
+    backend="auto",                                # "auto" | "ct2" | "pytorch" | "remote"
+)
+client = wrap_openai(
+    OpenAI(),
+    engine=engine,
+    policy=PolicyConfig(mode="router_schema"),
+)
+
+resp = client.chat.completions.create(
+    model="gpt-4o-mini",
+    messages=[{"role": "user", "content": "Flights from Hanoi to Da Nang tomorrow, direct only"}],
+    tools=[{
+        "type": "function",
+        "function": {
+            "name": "search_flights",
+            "description": "Search available flights",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "origin": {"type": "string"},
+                    "destination": {"type": "string"},
+                    "date": {"type": "string", "format": "date"},
+                    "nonstop": {"type": "boolean"},
+                },
+                "required": ["origin", "destination", "date"],
+            },
+        },
+    }],
+)
+print(resp.choices[0].message.tool_calls, resp.spancall)
+```
+
+Available policies (`PolicyConfig.mode`): `router_schema` *(default)*, `router`, `hybrid_fill_schema`, `hybrid_fill`, `prefetch_router`, `shadow`, `spancall_only`, `llm_only`.
+
+### Option B: One-Call API (`SpanCallLLM`) & Standalone Resolver (`load_resolver`)
+
+```python
+from spancall import SpanCallLLM, load_resolver
 
 caller = SpanCallLLM.from_pretrained(
-    "convoicon/spancall-lean-v3-3",      # Hugging Face repo or local checkpoint dir
-    policy="router_schema",               # default policy
-    base_url="https://api.openai.com/v1", # any OpenAI-compatible endpoint
-    api_key="sk-...",                     # or set BASE_URL / API_KEY env vars
+    "convoicon/spancall-lean-v4-modernbert-8k",
+    policy="router_schema",
+    base_url="https://api.openai.com/v1",
+    api_key="sk-...",
     model="gpt-4o-mini",
 )
-
-tools = [{
-    "type": "function",
-    "function": {
-        "name": "search_flights",
-        "description": "Search available flights",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "origin": {"type": "string"},
-                "destination": {"type": "string"},
-                "date": {"type": "string", "format": "date"},
-                "nonstop": {"type": "boolean"},
-            },
-            "required": ["origin", "destination", "date"],
-        },
-    },
-}]
-
 out = caller("Flights from Hanoi to Da Nang tomorrow, direct only", tools, now="2026-10-23")
-print(out.hit, out.tool_name, out.arguments)
-print(out.source, out.llm_called, out.latency_ms)
+print(out.hit, out.tool_name, out.arguments, out.source)
+
+# Standalone (no LLM):
+resolver = load_resolver("convoicon/spancall-lean-v4-modernbert-8k")
+res = resolver.try_resolve_candidates(candidate_schemas=[...], utterance=..., now="2026-10-23")
 ```
 
-Available policies (pass to `from_pretrained(..., policy=...)` or override per call):
+### Option C: Rust OpenAI Gateway (`spancall-server`) + Zero-PyTorch `RemoteResolver`
 
-| Policy | Behavior |
-| :--- | :--- |
-| `llm_only` | Always calls the LLM (baseline; skips loading SpanCall). |
-| `spancall_only` | Runs SpanCall only; returns `hit=False` on abstention. |
-| `router` | Runs SpanCall first; calls the LLM with all tools only if SpanCall abstains. |
-| `router_schema` *(default)* | Like `router`, but also delegates to the LLM if the selected tool declares `array`/`object` parameters. |
-| `hybrid_fill` | On abstention, keeps SpanCall's selected tool and grounded scalar args, then asks the LLM for the missing args via plain JSON (`tools=[]`). |
-| `hybrid_fill_schema` | Same as `hybrid_fill`, also triggered for complex `array`/`object` tools. |
+```bash
+# 1. Export checkpoint to Candle Safetensors (fp16, bf16, fp32, or int8)
+python -m spancall.infer.export \
+  --source convoicon/spancall-lean-v4-modernbert-8k \
+  --out results/candle_v4_modernbert_8k_fp16 \
+  --backbone-dtype fp16
 
-### SpanCall Standalone (No LLM)
-
-```python
-from spancall import load_resolver
-
-resolver = load_resolver("convoicon/spancall-lean-v3-3")
-res = resolver.try_resolve_candidates(
-    candidate_schemas=[...],  # list of ToolDefinition objects
-    utterance="Flights from Hanoi to Da Nang tomorrow, direct only",
-    now="2026-10-23",
-)
-print(res.hit, res.tool_name, res.arguments)
+# 2. Launch OpenAI-compatible Rust gateway
+./rust/target/release/spancall-server \
+  --model-dir results/candle_v4_modernbert_8k_fp16 \
+  --device auto --compute-type float16 \
+  --policy router_schema \
+  --upstream-base-url https://api.openai.com/v1 \
+  --port 8080
 ```
+
+From Python (zero `torch` needed), connect via `SpanCallEngine.from_remote("http://127.0.0.1:8080")` or `RemoteResolver("http://127.0.0.1:8080")`, or point any OpenAI client directly at `http://127.0.0.1:8080/v1`.
+
+### Option D: Speculative Prefetch & Framework Integrations
+
+- **Speculative Read-Only Prefetch:** `PrefetchMiddleware` (`spancall/sdk/prefetch.py`) resolves grounded read-only calls before the main LLM turn and injects `tool` messages.
+- **MCP:** `MCPToolAdapter` and `SpanCallMCPProxy` (`spancall/integrations/mcp.py`) map MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`) to `ToolRule` safety policies automatically.
+- **LangGraph / OpenAI Agents SDK:** `make_prefetch_node`, `SpanCallChatModel` (`spancall/integrations/langgraph.py`), and `create_spancall_openai_client` (`spancall/integrations/openai_agents.py`).
 
 ---
 
@@ -123,89 +157,105 @@ print(res.hit, res.tool_name, res.arguments)
 
 | Path | Responsibility | Key Files to Start With |
 | :--- | :--- | :--- |
-| `span_template/` | Single source of truth for prompt/sequence formatting, marker parsing, input sanitization, and template hashing | `template.py`, `parser.py`, `sanitize.py`, `stamp.py` |
-| `spancall/combine.py` | Public `SpanCallLLM` wrapper and 6 routing/fill policies | `combine.py` |
-| `spancall/hub.py` | Safe checkpoint loader (`load_resolver`, `weights_only=True`, attention/dtype selection) | `hub.py` |
-| `spancall/data/` | Unified data schema, dataset loaders (Hermes, xLAM, etc.), reverse span alignment, object flattening, augmentation, splitting | `schema.py`, `align.py`, `flatten.py`, `sources/` |
+| `span_template/` | Single source of truth for prompt/sequence formatting, marker parsing, R7 sanitization, template hashing | `template.py`, `parser.py`, `sanitize.py`, `stamp.py` |
+| `spancall/runtime.py`, `policy.py`, `telemetry.py` | Layer 0–1 runtime (`SpanCallEngine`), safety/routing policy (`PolicyConfig`, `ToolRule`), telemetry sinks | `runtime.py`, `policy.py`, `telemetry.py` |
+| `spancall/sdk/`, `spancall/integrations/` | Layer 2–3 SDK: `wrap_openai`, `SpanCallRouter`, `PrefetchMiddleware`, MCP/LangGraph/Agents adapters | `openai_wrapper.py`, `router.py`, `prefetch.py`, `mcp.py` |
+| `spancall/combine.py`, `spancall/hub.py` | Public one-call API (`SpanCallLLM`) and safe PyTorch checkpoint loader (`load_resolver`, `weights_only=True`) | `combine.py`, `hub.py` |
+| `spancall/data/` | Unified schema (`UnifiedSample`), loaders (Hermes, xLAM, BFCL, $\tau$-bench), alignment, object flattening, splits | `schema.py`, `align.py`, `flatten.py`, `sources/` |
 | `spancall/model/` | Shared encoder wrapper, tool heads (`H1`), and type-filtered candidate span mask builder | `encoder.py`, `heads.py`, `masks.py` |
-| `spancall/lean/` | Active v3.3 model (`LeanSpanCallModel`), pointer head (`H3`), loss, tensorizer, trainer, joint decoder, two-step resolver | `model.py`, `resolver.py`, `decode.py`, `tensorize.py`, `trainer.py` |
-| `spancall/infer/` | Version-agnostic resolver/decoder ABCs, strict type casting, JSON schema validation, clock helpers | `base.py`, `cast.py`, `clock.py` |
-| `spancall/train/` | Shared training config dataclasses and `BaseTrainer` / LR schedule boilerplate | `config.py`, `base.py` |
-| `spancall/agent/` | Multi-turn agent router (`ToolCallRouter`), ReAct loop, LLM backend adapters, mock tool environments | `router.py`, `loop.py`, `backends/` |
-| `spancall/eval/` | Tool-call & agentic evaluators, LLM parity runners, hybrid-fill merge logic, cost/latency metrics | `hybrid_fill.py`, `llm_parity.py`, `toolcall/evaluator.py` |
-| `scripts/` | Thin CLI entry points (argument parsing + calling library code) | `train_lean.py`, `eval_toolcall.py`, `eval_llm_local.py`, `eval_hybrid_fill.py`, `probe.py` |
-| `configs/` | YAML configs for training and LLM evaluation | `default.yaml`, `llm_eval_v3_3.yaml` |
-| `tests/` | Unit and integration tests covering every layer | `test_combine_api.py`, `test_lean_flow.py`, `test_v3_3_pipeline.py` |
+| `spancall/lean/` | Active v4 model (`LeanSpanCallModel`), pointer head (`H3`), loss, tensorizer, trainers, joint decoder, resolver | `model.py`, `resolver.py`, `decode.py`, `tensorize.py`, `trainer.py` |
+| `spancall/infer/` | Version-agnostic ABCs, strict type casting, JSON schema validation, Candle & CT2 exporters, remote client | `base.py`, `cast.py`, `export.py`, `ct2_export.py`, `ct2_encoder.py`, `remote.py` |
+| `spancall/v4_1/` | Experimental `ModernBERT-large` prefix-causal KV-cache template, dual 4D masks, tensorizer, continual trainer | `template_prefix_causal.py`, `mask.py`, `train.py` |
+| `spancall/agent/`, `spancall/eval/` | ReAct agent loop, benchmark LLM backends, `ToolCallEvaluator`, `llm_parity.py`, `hybrid_fill.py`, bootstrap CIs | `agent/router.py`, `eval/hybrid_fill.py`, `eval/toolcall/evaluator.py` |
+| `rust/crates/spancall-model/` | Pure Candle neural engine: `ModernBertEncoder`, `UltraBertEncoder`, `ToolHead`, `LeanPointerHead`, INT8 quant, `PrefixKvPool`, profiling/parity hooks | `engine.rs`, `modernbert.rs`, `ultrabert.rs`, `kv_cache.rs`, `quant.rs`, `hooks.rs` |
+| `rust/crates/spancall-pipeline/` | Pure Rust pre/post pipeline (`<1.8 ms`): `RustResolver`, `SchemaCache`, `masks.rs`, `decode.rs`, `cast.rs` | `resolver.rs`, `schema_cache.rs`, `masks.rs`, `decode.rs` |
+| `rust/crates/spancall-server/` | Axum + Tokio HTTP/UDS server: `/v1/chat/completions`, `/v1/resolve`, `/v1/forward/step{1,2}`, `/metrics`, dynamic batcher | `main.rs`, `api.rs`, `openai.rs`, `batcher.rs`, `policy.rs` |
+| `rust/crates/spancall-bench/` | Rust profiler, parity tap checker (`--parity-check`), Chrome trace emitter, and KV-cache microbenchmarker | `main.rs` |
+| `patches/` | CTranslate2 `4.9.2` encoder patch (bidirectional sliding-window mask cache + layer-0 residual flag) | `ctranslate2_spancall.patch` |
+| `configs/` | YAML configs for v4 training and evaluation | `v4_ultrabert_32k.yaml`, `v4_modernbert_8k.yaml`, `default.yaml` |
+| `scripts/` & `tests/` | Thin CLIs, notebook builders, parity comparators, and comprehensive Python/Rust unit tests | `compare_rust_python.py`, `export_v4_results.py`, `compare_v4_vs_v4_1_rust.py` |
 
 ---
 
 ## 5. Tracing One Request End-to-End
 
-When you call `caller(utterance, tools, now="2026-10-23")`, here is the exact path through the codebase:
+When `client.chat.completions.create(messages=..., tools=...)` (or `spancall-server` `POST /v1/chat/completions`) receives a turn:
 
-1. **Coerce Tools (`spancall/combine.py`)**
-   - `coerce_tools()` normalizes OpenAI function dicts (or `ToolDefinition` instances) into internal `ToolDefinition` / `ParameterSchema` objects (`spancall/data/schema.py`).
-2. **Render & Sanitize (`span_template/template.py`)**
-   - `build_input_multi()` sanitizes the user utterance (preventing spoofed special markers via `sanitize.py`), builds the literal context pool (`<|ctx_meta|>`, `<|ctx_time|>`, `<|ctx_enum|>`, `<|ctx_recent|>`), and renders the Jinja template (`template_multi.jinja`).
-   - `parser.py` extracts the character offsets of every `<|tool|>`, `<|param|>`, and context anchor.
-3. **Encode & Two-Step Resolve (`spancall/lean/resolver.py`)**
-   - **Step 1:** `SpanCallTransformerEncoder` (`spancall/model/encoder.py`) encodes all candidate tools + utterance. The tool head (`ToolHead` in `spancall/model/heads.py`) selects the top tool.
-   - **Step 2 (`two_step` mode):** `LeanResolver` re-encodes a compact single-tool sequence for the winning tool so the full candidate span budget (up to 1024 spans) is dedicated to that tool's parameters.
-4. **Candidate Masking & Pointer Scoring (`spancall/model/masks.py`, `spancall/lean/model.py`)**
-   - `CandidateMaskBuilder` enumerates valid spans (up to width 16) and pre-filters them by parameter type (e.g., enums only match enum slots, dates match calendar slots).
-   - `LeanPointerHead` scores every `(param, candidate_span)` pair in parallel.
-5. **Joint Decoding & Gating (`spancall/lean/decode.py`, `spancall/infer/cast.py`)**
-   - `LeanJointDecoder` aggregates probability mass across repeated mentions of the same value, runs exclusivity-constrained search so two parameters do not collapse onto the same span, and checks the joint confidence margin (`min_joint_margin`).
-   - `StrictTypeCaster` and `SchemaValidator` cast the extracted text to the declared JSON types and validate required fields and schema constraints.
-6. **Policy Decision & Fallback (`spancall/combine.py`, `spancall/eval/hybrid_fill.py`)**
-   - If SpanCall commits a valid scalar call, it returns immediately (`source="spancall"`, 0 LLM tokens).
-   - Otherwise—or if the selected tool has `array`/`object` parameters under `*_schema`—`SpanCallLLM` delegates to the configured OpenAI-compatible LLM (`source="llm"` or `"spancall+llm_fill"`).
+1. **Context & Safety Preflight (`spancall/sdk/router.py`, `spancall/policy.py`):**
+   - `classify_tools()` parses OpenAI/MCP tool specs into `ToolDefinition` and flags complex (`array`/`object`) parameters and `risk_tier` rules.
+   - `latest_user_utterance()` and `rows_from_messages()` extract the active user request and structured recent context, while `extract_executed_calls()` and `has_prior_spancall_error()` enforce duplicate-call and execution-error circuit breakers.
+2. **Render & Sanitize (`span_template/template.py` or `rust/.../template.rs`):**
+   - `build_input_multi()` sanitizes the user utterance (rejecting spoofed markers via R7), builds $\Omega$ (`<|ctx_meta|>`, `<|ctx_time|>`, `<|ctx_enum|>`, `<|ctx_recent|>`), and renders `template_multi.jinja`.
+   - `parser.py` extracts character offsets for every `<|tool|>`, `<|param|>`, and context anchor.
+3. **Encode & Resolve (`spancall/lean/resolver.py` or `rust/.../resolver.rs`):**
+   - **`two_step` (eval default):** Runs $H_1$ (`ToolHead`) over all $T$ candidate tools to pick $\hat{t}$, then re-encodes a compact $T=1$ focus sequence so all $C \le 1024$ candidate slots serve $\hat{t}$.
+   - **`single_pass` (serving fast-path):** Runs one encoder pass for $H_1$ and $H_3$ together when the packed prompt fits comfortably, halving encoder compute.
+   - **KV-Cache (`ModernBertEncoder` `PrefixKvPool`):** Caches post-RoPE prefix K/V tensors across turns when `template_mode="prefix_causal"` (v4.1).
+4. **Candidate Masking & Pointer Scoring (`masks.py` / `masks.rs`, `model.py` / `heads.rs`):**
+   - Enumerates valid spans up to width 16, pre-filters by parameter type (enums → `<|ctx_enum|>`, dates → `<|ctx_time|>` + regexes, booleans → `<|ctx_meta|>`, numbers → regexes), and scores every `(param, span)` pair in parallel in **FP32**.
+5. **Joint Decoding & Gating (`decode.py` / `decode.rs`, `cast.py` / `cast.rs`):**
+   - Aggregates probability mass across identical canonical values, runs exclusivity-constrained joint DFS (`min_joint_margin = 0.02`), casts values to strict JSON types, unflattens dotted object paths, and validates against the JSON Schema.
+6. **Policy Decision & Fallback:**
+   - **Committed scalar hit:** Returns an OpenAI `ChatCompletion` immediately (`source="spancall"`, 0 LLM tokens).
+   - **Complex schema or abstention:** Delegates to the configured LLM (`router_schema`), passes grounded scalars into plain JSON backfill (`hybrid_fill_schema`), or fails open cleanly if SpanCall hits `spancall_timeout_ms`.
 
 ---
 
 ## 6. Common Developer Workflows
 
-### Inspect a Checkpoint on Custom Prompts
-Use `scripts/probe.py` to interactively test or inspect predictions from a local checkpoint.
-
-### Run Local LLM & HybridFill Evaluations
-Copy `.env.example` to `.env` and set `HF_TOKEN`. The defaults target the Hugging Face
-Inference Providers router (`https://router.huggingface.co/v1`) with
-`google/gemma-4-26B-A4B-it`; override `BASE_URL` / `BASE_LLM_MODEL` for any other
-OpenAI-compatible endpoint (then set `API_KEY` too). Then run:
-
+### Export & Run Rust/Candle Parity Verification
 ```bash
-python scripts/eval_llm_local.py --config configs/llm_eval_v3_3.yaml
-python scripts/eval_hybrid_fill.py --config configs/llm_eval_v3_3.yaml --eval-dir data/eval_v3_3 --results-dir results/v3_3
+# 1. Synthetic offline smoke test (no downloads)
+.venv/bin/python scripts/compare_rust_python.py --synthetic --batch-size 2 --strict
+
+# 2. Full eval parity against a real checkpoint
+.venv/bin/python scripts/compare_rust_python.py \
+  --checkpoint convoicon/spancall-lean-v4-modernbert-8k \
+  --data data/eval_v4/fair_eval_combined.jsonl \
+  --out results/v4_parity_check \
+  --strict
+```
+See [`docs/rust_python_parity_walkthrough.md`](docs/rust_python_parity_walkthrough.md) for Metal/CUDA server commands and tolerance gates.
+
+### Profile & Benchmark the Rust Engine (`spancall-bench`)
+```bash
+./rust/target/release/spancall-bench \
+  --model-dir results/candle_v4_modernbert_8k_fp16 \
+  --device metal --compute-type fp16 \
+  --batch-sizes 1,4 --seq-lens 128,512 \
+  --profile-ops --parity-check
+```
+For v4.1 ModernBERT prefix KV-cache benchmarks, run `.venv/bin/python scripts/compare_v4_vs_v4_1_rust.py --prefix-lens 256,512,1024,2048 --suffix-len 128 --compare-v4-server`.
+
+### Export & Run CTranslate2
+```bash
+python -m spancall.infer.ct2_export --source convoicon/spancall-lean-v4-modernbert-8k --out results/ct2_v4_fp16 --quantization float16
+PYTHONPATH=. python scripts/run_ct2_spancall.py --bundle results/ct2_v4_fp16 --device cuda --compute-type float16
 ```
 
-### Add a New Model Version or Resolver
-The agent router (`spancall/agent/`) and evaluators (`spancall/eval/`) depend only on the abstract base classes in `spancall/infer/base.py` (`BaseResolver`, `BaseResolveResult`, `BaseJointDecoder`). Subclass `BaseResolver` to plug a new model in without touching router or eval code.
-
-### Add a New Dataset Source
-Subclass `BaseDatasetLoader` (`spancall/data/base.py`) under `spancall/data/sources/` to emit `UnifiedSample` records (`spancall/data/schema.py`). From there, `ReverseAligner`, `DataAugmenter`, and `tensorize_sample_lean` work out of the box.
+### Add a New Model Version, Resolver, or Dataset Source
+- **Resolver:** Subclass `BaseResolver` (`spancall/infer/base.py`); `SpanCallEngine`, `SpanCallRouter`, `ToolCallRouter`, and `ToolCallEvaluator` work without modification.
+- **Dataset Source:** Subclass `BaseDatasetLoader` (`spancall/data/base.py`) under `spancall/data/sources/` to emit `UnifiedSample` records (`spancall/data/schema.py`).
 
 ---
 
 ## 7. Key Invariants & Gotchas
 
-- **One render path for train and serve:** Both offline alignment (`spancall/data/align.py`) and online inference (`spancall/lean/resolver.py`) call `span_template.template.build_input_multi`. If you change the template or marker grammar, `span_template/stamp.py` will intentionally flag stale data splits until they are re-aligned.
-- **Atomic special markers:** Marker tokens (`<|tool|>`, `<|param|>`, `<|ctx_*|>`) are registered via `encoder.add_marker_tokens(...)` so the tokenizer never splits them into subwords.
-- **Keep prediction heads in `fp32`:** `load_resolver()` in `spancall/hub.py` may cast the encoder backbone to `bf16`/`fp16` (for FlashAttention-2 / speed), but intentionally keeps `tool_head` and `pointer_head` in `fp32` so the tight `min_joint_margin = 0.02` abstention gate stays calibrated.
-- **Safe weight loading:** Checkpoints are exported as a plain `state_dict` (`model.pt`) plus `resolve_config.json` and loaded with `weights_only=True`.
-- **Keep `scripts/` thin:** Put reusable logic in `spancall/` with unit tests in `tests/`, and keep `scripts/` to CLI argument parsing and wiring.
-- **Lightweight top-level import:** `spancall/__init__.py` uses lazy `__getattr__` exports so `import spancall` does not import `torch` until needed.
+- **One render path for train and serve:** Both offline alignment (`spancall/data/align.py`), online Python inference (`spancall/lean/resolver.py`), and Rust (`spancall-pipeline/src/template.rs`) render identically, guarded by `span_template/stamp.py` (`f44eb59a...` for v4).
+- **Atomic special markers:** All 15 `<|...|>` markers are registered via `encoder.add_marker_tokens(...)`, `config.json["vocab_size"]` is synced to `len(tokenizer)`, and `tokenizer.json` is saved *after* registration so Rust `tokenizers` matches Python token IDs and offsets (`byte_to_char` mapping for UTF-8).
+- **Keep prediction heads in `fp32`:** Backbones may run in `bf16`, `fp16`, or `int8`, but `tool_head` and `pointer_head` **must stay in `fp32`** across PyTorch, CTranslate2 (`spancall_heads.pt`), and Rust/Candle so `min_joint_margin = 0.02` stays calibrated.
+- **Normalized `backbone.*` prefix & Metal `.contiguous()`:** `spancall/infer/export.py` normalizes keys to `backbone.*` for Candle; on Apple Metal, always call `.contiguous()` after slicing/gathering anchors before `Linear::forward` / `matmul` (candle#3138).
+- **Strict `v4` vs `v4.1` isolation:** Standard `v4` bidirectional training/serving (`span_template/`, `spancall/lean/`) is never modified by `spancall/v4_1/` prefix-causal KV-cache experiments.
+- **Lightweight top-level import:** `spancall/__init__.py` uses lazy `__getattr__` exports so `import spancall` never imports `torch` until needed (safe for zero-PyTorch `RemoteResolver` services).
 
 ---
 
 ## 8. Suggested Reading Order
 
-If you want to understand the whole codebase quickly, read these 5 files in order:
-
 1. [`spancall/data/schema.py`](spancall/data/schema.py) — core data types (`UnifiedSample`, `ToolDefinition`, `ParameterSchema`, `SpanTarget`)
-2. [`span_template/template.py`](span_template/template.py) — how tools, utterance, and context are serialized
-3. [`spancall/lean/model.py`](spancall/lean/model.py) — `LeanSpanCallModel` and `LeanPointerHead`
-4. [`spancall/lean/resolver.py`](spancall/lean/resolver.py) — end-to-end two-step inference and gating
-5. [`spancall/combine.py`](spancall/combine.py) — public `SpanCallLLM` API and LLM fallback policies
+2. [`span_template/template.py`](span_template/template.py) — how tools, utterance, and $\Omega$ context are serialized
+3. [`spancall/lean/model.py`](spancall/lean/model.py) & [`spancall/lean/resolver.py`](spancall/lean/resolver.py) — `LeanSpanCallModel`, `LeanPointerHead`, and `two_step`/`single_pass` resolution
+4. [`spancall/runtime.py`](spancall/runtime.py), [`spancall/policy.py`](spancall/policy.py), & [`spancall/sdk/router.py`](spancall/sdk/router.py) — `SpanCallEngine`, `PolicyConfig`, and message-native `SpanCallRouter`
+5. [`rust/crates/spancall-model/src/engine.rs`](rust/crates/spancall-model/src/engine.rs) & [`rust/crates/spancall-server/src/openai.rs`](rust/crates/spancall-server/src/openai.rs) — Candle engine, KV pool, and OpenAI gateway
 
-For deeper design details, see [`docs/architecture.md`](docs/architecture.md), [`docs/heads.md`](docs/heads.md), and [`PROJECT_STATE.md`](PROJECT_STATE.md).
+For deeper design details, see [`docs/architecture.md`](docs/architecture.md), [`docs/agentic_interface_design.md`](docs/agentic_interface_design.md), [`docs/deployment_candle.md`](docs/deployment_candle.md), and [`PROJECT_STATE.md`](PROJECT_STATE.md).

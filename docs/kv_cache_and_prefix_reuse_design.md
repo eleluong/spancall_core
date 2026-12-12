@@ -1,8 +1,13 @@
 # KV Caching & Prefix Reuse Design for SpanCall
 
-> Status: Design Document  
-> Scope: `spancall-model` (`ModernBertEncoder`, `UltraBertEncoder`, `BackboneEncoder`), `spancall-pipeline` (`SchemaCache`, `RustResolver`), and optional training mask updates  
-> Related docs: [agentic_interface_design.md](./agentic_interface_design.md), [architecture.md](./architecture.md), [deployment_candle.md](./deployment_candle.md)
+> Status: Implemented for ModernBERT (Rust Runtime + v4.1 Prefix-Causal Finetuning)  
+> Scope: `spancall-model` (`ModernBertEncoder`, `PrefixKvCache`, `PrefixKvPool`), `spancall-pipeline` (`SchemaCache`, `RustResolver`), and `spancall/v4_1/` continual training  
+> Related docs: [v4_1_kv_cache_training.md](./v4_1_kv_cache_training.md), [agentic_interface_design.md](./agentic_interface_design.md), [architecture.md](./architecture.md), [deployment_candle.md](./deployment_candle.md)
+
+> [!NOTE]
+> **Implementation Update (2026-12-11):**
+> - **Option A (`single_pass`):** Implemented in `RustResolver` (`spancall-pipeline`), `SpanCallEngine` (`spancall/runtime.py`), and `spancall-server` (`--resolve-mode single_pass`).
+> - **Option B (`PrefixKvCache` / `PrefixKvPool` + `v4.1`):** Implemented for `ModernBERT-large` in [`rust/crates/spancall-model/src/kv_cache.rs`](../rust/crates/spancall-model/src/kv_cache.rs), [`modernbert.rs`](../rust/crates/spancall-model/src/modernbert.rs), [`engine.rs`](../rust/crates/spancall-model/src/engine.rs) (2 GiB LRU pool), and [`spancall/v4_1/`](../spancall/v4_1/) (`template_mode="prefix_causal"`). Measured Apple Metal FP16 speedups (`S=128`): **2.80×** (`P=512`), **3.84×** (`P=1024`), and **5.11×** (`P=2048`, `1187.7 -> 232.5 ms`). See [v4_1_kv_cache_training.md](./v4_1_kv_cache_training.md) for full details and Colab pilot workflow. `UltraBERT-380M` KV caching remains future work.
 
 ---
 
@@ -178,9 +183,6 @@ When an agent exposes dozens or hundreds of tools:
 
 ## 4. Phased Implementation Roadmap
 
-1. **Phase 1 — Single-Pass Fast Path (No Retrain):**
-   - Wire `single_pass` execution path in `RustResolver` for small toolsets / budgets and benchmark against `two_step` on `rust_metal_fp16` (target: `268 ms -> ~140 ms`).
-2. **Phase 2 — Prefix-Causal Mask Finetuning Study (Python):**
-   - Test suffix-side `[TOOL]` / `[PARAM]` markers + block-causal mask on `eval_v4` to quantify exact accuracy delta vs bidirectional v4 and measure FLOP/latency scaling across `prefix_len ∈ {256, 1024, 2048, 4096}`.
-3. **Phase 3 — `PrefixKvCache` in `spancall-model` & `SchemaCache`:**
-   - Implement `PrefixKvCache`, `forward_prefix`, and `forward_suffix_with_kv` on `ModernBertEncoder`, add byte-bounded LRU caching to `SchemaCache`, add `kv_cache_*` Prometheus metrics + `X-SpanCall-Profile` fields, and verify exact cached-vs-uncached numerical parity tests.
+1. **Phase 1 — Single-Pass Fast Path (No Retrain):** ✅ Implemented in `RustResolver` (`--resolve-mode single_pass`), `SpanCallEngine`, and `spancall-server`.
+2. **Phase 2 — Prefix-Causal Mask Finetuning Study (`spancall/v4_1/`):** ✅ Implemented (`build_input_prefix_causal`, dual 4D masks with `0.0` prefix drift, Colab pilot notebook `notebooks/spancall_v4_1_modernbert_kv_train.ipynb`); 20% data pilot training & eval in progress.
+3. **Phase 3 — `PrefixKvCache` in `spancall-model`:** ✅ `LayerKv`, `PrefixKvCache`, `PrefixKvPool` (2 GiB LRU), `forward_prefix_with_hook`, `forward_suffix_with_kv_hook`, and `spancall-bench --kv-prefix-len` implemented and benchmarked (`2.80×–5.11×` on Metal FP16). Remaining: `SchemaCache` end-to-end wiring in `spancall-server` and `UltraBERT-380M` KV support.

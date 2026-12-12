@@ -34,9 +34,20 @@ class ModernBertPrefixCausalEncoder(nn.Module):
             return self.base_encoder(input_ids=input_ids, attention_mask=attention_mask)
         if attention_mask is None:
             attention_mask = torch.ones_like(input_ids)
-        # Keep float dtype aligned with backbone weights (e.g. BF16/FP16/FP32).
-        ref_param = next(self.base_encoder.backbone.parameters(), None)
-        mask_dtype = ref_param.dtype if ref_param is not None else torch.float32
+        # Align mask dtype with active autocast dtype (e.g. FP16 on T4, BF16 on Ampere+)
+        # or fall back to backbone parameter dtype.
+        dev_type = input_ids.device.type
+        mask_dtype = None
+        if dev_type in ("cuda", "cpu", "mps"):
+            try:
+                if torch.is_autocast_enabled(dev_type):
+                    mask_dtype = torch.get_autocast_dtype(dev_type)
+            except TypeError:
+                if dev_type == "cuda" and torch.is_autocast_enabled():
+                    mask_dtype = torch.get_autocast_gpu_dtype()
+        if mask_dtype is None:
+            ref_param = next(self.base_encoder.backbone.parameters(), None)
+            mask_dtype = ref_param.dtype if ref_param is not None else torch.float32
         mask_dict = build_prefix_causal_modernbert_masks(
             attention_mask,
             prefix_lens,

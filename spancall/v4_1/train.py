@@ -185,6 +185,30 @@ def evaluate_prefix_causal_dev(
     return {"loss": sum_loss / max(1, n_batches)}
 
 
+def _resolve_amp_dtype(
+    eff_dev: str,
+    *,
+    amp_dtype: Optional[str] = "auto",
+    use_bf16: bool = True,
+) -> Optional[torch.dtype]:
+    """Resolve autocast dtype safely for T4 (FP16) vs Ampere+ (BF16) vs CPU (None)."""
+    if not eff_dev.startswith("cuda"):
+        return None
+    mode = (amp_dtype or "auto").strip().lower()
+    if mode in ("none", "fp32", "float32", "off", "false"):
+        return None
+    if mode in ("fp16", "float16"):
+        return torch.float16
+    if mode in ("bf16", "bfloat16"):
+        if getattr(torch.cuda, "is_bf16_supported", lambda: False)():
+            return torch.bfloat16
+        return torch.float16
+    # mode == "auto"
+    if use_bf16 and getattr(torch.cuda, "is_bf16_supported", lambda: False)():
+        return torch.bfloat16
+    return torch.float16
+
+
 def train_v4_1_prefix_causal(
     *,
     checkpoint_source: str,
@@ -200,18 +224,32 @@ def train_v4_1_prefix_causal(
     warmup_ratio: float = 0.05,
     max_grad_norm: float = 1.0,
     eval_every_steps: int = 200,
+    eval_batch_size: Optional[int] = None,
+    log_every_steps: int = 25,
     device: Optional[str] = None,
     use_bf16: bool = True,
+    amp_dtype: Optional[str] = "auto",
+    gradient_checkpointing: bool = False,
     seed: int = 42,
 ) -> Dict[str, Any]:
     """Continual-finetune v4 ModernBERT into v4.1 Prefix-Causal KV mode."""
     torch.manual_seed(seed)
     eff_dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
-    amp_dtype = torch.bfloat16 if (use_bf16 and eff_dev.startswith("cuda")) else None
+    resolved_amp_dtype = _resolve_amp_dtype(eff_dev, amp_dtype=amp_dtype, use_bf16=use_bf16)
+    use_grad_scaler = resolved_amp_dtype == torch.float16 and eff_dev.startswith("cuda")
+    scaler = torch.amp.GradScaler("cuda", enabled=use_grad_scaler)
+    eff_eval_bs = int(eval_batch_size or batch_size)
 
     model, kv_encoder, tokenizer, orig_cfg = load_v4_for_prefix_causal_finetune(
         checkpoint_source, device=eff_dev
     )
+    if gradient_checkpointing:
+        hf_bb = getattr(model.backbone, "backbone", None)
+        if hf_bb is not None and hasattr(hf_bb, "gradient_checkpointing_enable"):
+            try:
+                hf_bb.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            except TypeError:
+                hf_bb.gradient_checkpointing_enable()
     pad_id = int(getattr(tokenizer, "pad_token_id", 0) or orig_cfg.get("pad_token_id", 0) or 0)
 
     out_dir = Path(output_dir)
@@ -252,52 +290,98 @@ def train_v4_1_prefix_causal(
     global_opt_step = 0
     history: List[Dict[str, Any]] = []
     t_start = time.perf_counter()
+    print(
+        f"[v4.1 train] device={eff_dev} amp={resolved_amp_dtype} grad_scaler={use_grad_scaler} "
+        f"grad_ckpt={gradient_checkpointing} bs={batch_size}x{grad_accum} "
+        f"opt_steps={total_opt_steps} train_rows={len(train_rows)} dev_rows={len(dev_rows or [])}"
+    )
 
     model.train()
     optimizer.zero_grad(set_to_none=True)
     for ep in range(1, epochs + 1):
         ep_loss = 0.0
+        window_loss = 0.0
+        window_n = 0
         for step_idx, batch in enumerate(loader, start=1):
             batch_dev = {
                 k: (v.to(eff_dev) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()
             }
             loss, _m = prefix_causal_forward_and_loss(
-                model, kv_encoder, batch_dev, amp_dtype=amp_dtype
+                model, kv_encoder, batch_dev, amp_dtype=resolved_amp_dtype
             )
-            (loss / max(1, grad_accum)).backward()
-            ep_loss += float(loss.item())
+            scaled_loss = loss / max(1, grad_accum)
+            if use_grad_scaler:
+                scaler.scale(scaled_loss).backward()
+            else:
+                scaled_loss.backward()
+            loss_val = float(loss.item())
+            ep_loss += loss_val
+            window_loss += loss_val
+            window_n += 1
 
             if step_idx % grad_accum == 0 or step_idx == len(loader):
+                if use_grad_scaler:
+                    scaler.unscale_(optimizer)
                 nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
-                optimizer.step()
+                if use_grad_scaler:
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
                 global_opt_step += 1
 
+                if log_every_steps > 0 and (
+                    global_opt_step == 1
+                    or global_opt_step % log_every_steps == 0
+                    or global_opt_step == total_opt_steps
+                ):
+                    vram_str = ""
+                    if eff_dev.startswith("cuda") and torch.cuda.is_available():
+                        peak_gb = torch.cuda.max_memory_allocated() / (1024**3)
+                        vram_str = f" peak_vram={peak_gb:.2f}GB"
+                    print(
+                        f"  step {global_opt_step:4d}/{total_opt_steps} (ep {ep}/{epochs}) | "
+                        f"loss={window_loss / max(1, window_n):.4f} | "
+                        f"lr={scheduler.get_last_lr()[0]:.2e} | "
+                        f"elapsed={time.perf_counter() - t_start:.0f}s{vram_str}"
+                    )
+                    window_loss = 0.0
+                    window_n = 0
+
                 if dev_rows and eval_every_steps > 0 and global_opt_step % eval_every_steps == 0:
+                    if eff_dev.startswith("cuda") and torch.cuda.is_available():
+                        torch.cuda.empty_cache()
                     dev_m = evaluate_prefix_causal_dev(
                         model,
                         kv_encoder,
                         dev_rows,
-                        batch_size=batch_size,
+                        batch_size=eff_eval_bs,
                         pad_token_id=pad_id,
                         device=eff_dev,
-                        amp_dtype=amp_dtype,
+                        amp_dtype=resolved_amp_dtype,
                     )
                     history.append({"step": global_opt_step, "epoch": ep, "dev_loss": dev_m["loss"]})
                     if dev_m["loss"] < best_dev:
                         best_dev = dev_m["loss"]
                         _save_v4_1_checkpoint(model, tokenizer, orig_cfg, out_dir, pad_id)
+                    print(
+                        f"  [dev @ step {global_opt_step}] dev_loss={dev_m['loss']:.4f} "
+                        f"best_dev={best_dev:.4f}"
+                    )
 
+        if eff_dev.startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
         dev_end = (
             evaluate_prefix_causal_dev(
                 model,
                 kv_encoder,
                 dev_rows,
-                batch_size=batch_size,
+                batch_size=eff_eval_bs,
                 pad_token_id=pad_id,
                 device=eff_dev,
-                amp_dtype=amp_dtype,
+                amp_dtype=resolved_amp_dtype,
             )
             if dev_rows
             else {"loss": ep_loss / max(1, len(loader))}
@@ -322,6 +406,8 @@ def train_v4_1_prefix_causal(
         "output_dir": str(out_dir),
         "best_dev_loss": best_dev,
         "elapsed_s": time.perf_counter() - t_start,
+        "amp_dtype": str(resolved_amp_dtype),
+        "gradient_checkpointing": bool(gradient_checkpointing),
         "history": history,
     }
 

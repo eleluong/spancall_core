@@ -1,8 +1,11 @@
 ---
 language:
 - en
-base_model: answerdotai/ModernBERT-large
+base_model:
+- dmis-lab/UltraBERT-380M
+- answerdotai/ModernBERT-large
 datasets:
+- convoicon/spancall
 - NousResearch/hermes-function-calling-v1
 - Salesforce/xlam-function-calling-60k
 tags:
@@ -10,31 +13,40 @@ tags:
 - tool-calling
 - span-extraction
 - pointer-network
+- ultrabert
 - modernbert
 - spancall
 - non-autoregressive
 library_name: spancall
 ---
 
-# SpanCall Lean v3.3 (`convoicon/spancall-lean-v3-3`)
+# SpanCall v4 Model Family (`convoicon/spancall-lean-v4-*`)
 
-**SpanCall** is a non-autoregressive extractive function-calling model built on [`answerdotai/ModernBERT-large`](https://huggingface.co/answerdotai/ModernBERT-large) (395M parameters).
+**SpanCall** is a non-autoregressive extractive function-calling model family built on [`dmis-lab/UltraBERT-380M`](https://huggingface.co/dmis-lab/UltraBERT-380M) (380M params, 32K native context) and [`answerdotai/ModernBERT-large`](https://huggingface.co/answerdotai/ModernBERT-large) (395M params, 8K context).
 
-Instead of autoregressively generating JSON tokens, SpanCall jointly encodes candidate tool/parameter schema anchors, the sanitized user utterance, and a canonical literal context pool, then emits schema-valid JSON in parallel using a tool selection head, a type-filtered span pointer head, and exclusivity-constrained two-step decoding.
+Instead of autoregressively generating JSON tokens, SpanCall jointly encodes candidate tool/parameter schema anchors, the sanitized user utterance, and a canonical literal context pool ($\Omega$), then emits schema-valid JSON in parallel using a tool selection head ($H_1$), a type-filtered boundary-factorized span pointer ($H_3$), and exclusivity-constrained decoding.
 
 ---
 
-## Model Specifications
+## Model Checkpoints & Specifications
+
+| Model ID | Backbone | Params | Layers / $d$ | Trained Context | Context Budget | Status |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **`convoicon/spancall-lean-v4-ultrabert`** | `dmis-lab/UltraBERT-380M` (`trust_remote_code=true`, RoPE/SwiGLU/RMSNorm) | 380M | 24 / 1024 | `16,384` *(32K native)* | `12,288` tok | **Primary (Best Macro & Long-Context)** |
+| **`convoicon/spancall-lean-v4-modernbert-8k`** | `answerdotai/ModernBERT-large` (RoPE/GeGLU/LayerNorm) | 395M | 28 / 1024 | `8,192` | `5,120` tok | **Primary (Fastest & Best Scalar xLAM)** |
+| `convoicon/spancall-lean-v4-1-modernbert-kv` | `ModernBERT-large` (`template_mode="prefix_causal"`) | 395M | 28 / 1024 | `8,192` | `4,096` tok | Experimental (`exp/v4_1_modernbert_kv_cache` KV-cache pilot) |
+| `convoicon/spancall-lean-v3-3` | `ModernBERT-large` | 395M | 28 / 1024 | `4,096` | — | Legacy v3.3 baseline |
+
+### Shared Architecture & Decoding Specs
 
 | Property | Value |
 | :--- | :--- |
-| **Backbone** | `answerdotai/ModernBERT-large` (395M params, 28 layers, hidden size 1024) |
-| **Heads** | Tool scorer (`H1`): 2-layer GELU MLP · Span pointer (`H3`): boundary-factorized pointer (`head_dim = 256`, learned span-width bias) |
-| **Sequence & Candidate Budget** | Max length 4096 tokens, max span width 16 tokens, up to 1024 type-filtered candidate spans |
+| **Heads** | Tool scorer (`H1`): 2-layer GELU MLP (`[h_tool; h_cls]`) · Span pointer (`H3`): boundary-factorized pointer (`head_dim = 256`, learned span-width bias, ~2.89–3.1M total head params, always executed in `fp32`) |
+| **Span & Candidate Budget** | Max span width `16` tokens, up to `1,024` type-filtered candidate spans per parameter |
 | **Context Serialization** | `<|ctx_meta|>` (booleans/null), `<|ctx_time|>` (resolved calendar offsets), `<|ctx_enum|>` (deduplicated schema enums), `<|ctx_recent|>` (recent tool outputs); nested `object` parameters flattened to dotted paths up to depth 3 |
-| **Inference Mode** | `two_step` (selects the top tool first, then re-encodes a single-tool sequence so all 1024 candidate slots serve that tool) |
-| **Decoding & Gating** | Value probability aggregation across repeated mentions -> exclusivity-constrained joint search (min margin 0.02) -> strict type casting, unflattening, duplicate-span guard, and JSON Schema validation |
-| **Export Format** | `model.pt` (`state_dict`, load with `weights_only=True`), tokenizer files (with atomic `<|...|>` special marker tokens), `resolve_config.json` |
+| **Inference Modes** | `two_step` (eval default: selects top tool $\hat{t}$ first, then re-encodes a compact $T=1$ focus sequence) and `single_pass` (low-latency serving fast-path in `SpanCallEngine` / `spancall-server`) |
+| **Decoding & Gating** | Value probability aggregation across repeated mentions → exclusivity-constrained joint DFS (`min_joint_margin = 0.02`) → strict type casting, unflattening, collapse guard, and JSON Schema validation |
+| **Export Formats** | PyTorch (`model.pt`, load with `weights_only=True`), Candle (`model.safetensors` `fp32`/`fp16`/`bf16`/`int8` + `resolve_config.json`), CTranslate2 (`model.bin` `float32`/`float16`/`int8_float16` + `spancall_heads.pt`) |
 
 ---
 
@@ -42,108 +54,154 @@ Instead of autoregressively generating JSON tokens, SpanCall jointly encodes can
 
 SpanCall is designed for **Stratum F** tool calls—turns where all arguments are directly groundable in the user request, recent dialogue, or schema literals—and excels on **all-scalar (`Normal`)** schemas (`string`, `integer`, `number`, `boolean`, `date`, `enum`).
 
-For production traffic containing complex schemas (`array`, `object`) or ungroundable/compositional turns (**Stratum A**), pair SpanCall with any off-the-shelf LLM using one of the zero-training collaboration policies below:
+For production traffic containing complex schemas (`array`, `object`), mutating tools, or ungroundable/compositional turns (**Stratum A**), pair SpanCall with any off-the-shelf LLM using `PolicyConfig`:
 
-| Policy | LLM Trigger | What SpanCall Keeps | LLM Mode | Recommended When |
+| Policy (`PolicyConfig.mode`) | LLM Trigger | What SpanCall Keeps | LLM Mode | Recommended When |
 | :--- | :--- | :--- | :--- | :--- |
-| **Router** | SpanCall abstains | Committed scalar hits | Full multi-tool FC | Maximum latency/token savings (~80% fewer tokens) on mostly scalar traffic |
-| **Router+Schema** *(default)* | Selected tool has `array`/`object` params, or abstain | All-scalar (`Normal`) hits | Full multi-tool FC | Highest accuracy (**0.855–0.857** macro EM) & 100% complex recovery (~60% token savings) |
-| **HybridFill+Schema** | Selected tool has `array`/`object` params, or abstain | Selected tool + grounded scalars | Plain JSON (`tools=[]`) | Concise-reasoning LLMs when prompt-token cost or ungroundable-turn safety dominates |
+| **`router_schema`** *(default)* | Selected tool has `array`/`object` params, or abstain | All-scalar (`Normal`) hits | Full multi-tool FC | Highest accuracy (**0.807–0.816** macro EM) & 100% complex recovery (~60% token savings) |
+| **`router`** | SpanCall abstains | Committed scalar hits | Full multi-tool FC | Maximum latency/token savings (~80% fewer tokens) on mostly scalar traffic |
+| **`hybrid_fill_schema`** | Selected tool has `array`/`object` params, or abstain | Selected tool + grounded scalars | Plain JSON (`tools=[]`) | Concise-reasoning LLMs when prompt-token cost dominates |
+| **`hybrid_fill`** | SpanCall abstains | Selected tool + grounded scalars | Plain JSON (`tools=[]`) | Scalar-heavy calls needing partial argument backfill |
+| **`prefetch_router`** | Speculatively resolves & executes read-only tools pre-LLM | Executed read-only tool outputs (`s_inject`) | Full multi-tool FC | Multi-step agents collapsing read-only lookup hops |
+| **`shadow`** | Always uses LLM; runs SpanCall silently in background | Telemetry only (`ShadowAggregator`) | Full multi-tool FC | Zero-risk live rollout evaluation & calibration |
+| **`spancall_only`** | Never | All committed hits | None (0 tokens) | Deterministic/edge pipelines with explicit abstention handling |
+| **`llm_only`** | Always | None | Full multi-tool FC | Pure-LLM baseline / circuit-breaker fallback |
 
 ### Out-of-Scope Uses
-- Standalone deployment without an LLM fallback on open-ended prose generation, multi-step arithmetic/compositional arguments, or unanswerable/adversarial traffic (see **Limitations** below).
-- Multi-call turns in a single step (this checkpoint was trained and evaluated on single-call turns).
+- Standalone deployment without an LLM fallback on open-ended prose generation, non-extractive/computed arguments (e.g., implicit unit conversions or arithmetic seen in BFCL audits), or unanswerable/adversarial traffic (see **Limitations** below).
+- Zero-shot `v4` weights under prefix-causal KV masking without continual finetuning (`v4.1`): running unmodified bidirectional `v4` weights with a prefix-causal mask preserves latency speedups but degrades accuracy until finetuned (`spancall/v4_1/`).
 
 ---
 
 ## How to Load & Run Inference
 
-Install the `spancall` package from the [repository](README.md), then:
+Install `spancall` from the [repository](README.md):
 
 ```bash
 pip install -e ".[model,data,agent]" huggingface_hub openai
 ```
 
-```python
-from spancall import SpanCallLLM
+### 1. Drop-In Agentic SDK (`SpanCallEngine` + `wrap_openai`)
 
-caller = SpanCallLLM.from_pretrained(
-    "convoicon/spancall-lean-v3-3",
-    policy="router_schema",   # llm_only | spancall_only | router | router_schema | hybrid_fill | hybrid_fill_schema
-    base_url="https://api.openai.com/v1", api_key="sk-...", model="gpt-4o-mini",
+```python
+from openai import OpenAI
+from spancall import PolicyConfig, SpanCallEngine, wrap_openai
+
+engine = SpanCallEngine.from_pretrained(
+    "convoicon/spancall-lean-v4-ultrabert",   # or "convoicon/spancall-lean-v4-modernbert-8k"
+    backend="auto",                           # "auto" | "ct2" | "pytorch" | "remote"
 )
-out = caller(
-    "Flights from Hanoi to Da Nang tomorrow, direct only",
-    tools=[...],              # OpenAI function dicts or spancall ToolDefinition objects
-    now="2026-10-23",
+client = wrap_openai(
+    OpenAI(),
+    engine=engine,
+    policy=PolicyConfig(mode="router_schema"),
 )
-print(out.hit, out.tool_name, out.arguments, out.source)
+resp = client.chat.completions.create(
+    model="gpt-4o-mini",
+    messages=[{"role": "user", "content": "Flights from Hanoi to Da Nang tomorrow, direct only"}],
+    tools=[...],  # OpenAI or MCP tool definitions
+)
 ```
 
-For SpanCall alone (no LLM), use `from spancall import load_resolver; resolver = load_resolver("convoicon/spancall-lean-v3-3")` and call `resolver.try_resolve_candidates(candidate_schemas=[...], utterance=..., now="2026-10-23")`. `load_resolver` reads `head_dim`, `max_cands=1024`, and `resolve_mode="two_step"` from `resolve_config.json` and loads weights with `weights_only=True`.
+### 2. One-Call API (`SpanCallLLM`) & Standalone Resolver (`load_resolver`)
+
+```python
+from spancall import SpanCallLLM, load_resolver
+
+caller = SpanCallLLM.from_pretrained(
+    "convoicon/spancall-lean-v4-modernbert-8k",
+    policy="router_schema",
+    base_url="https://api.openai.com/v1",
+    api_key="sk-...",
+    model="gpt-4o-mini",
+)
+out = caller("Flights from Hanoi to Da Nang tomorrow, direct only", tools=[...], now="2026-10-23")
+print(out.hit, out.tool_name, out.arguments, out.source)
+
+# Standalone (no LLM):
+resolver = load_resolver("convoicon/spancall-lean-v4-modernbert-8k")
+res = resolver.try_resolve_candidates(candidate_schemas=[...], utterance=..., now="2026-10-23")
+```
+
+### 3. Production Runtimes: Rust/Candle & CTranslate2
+
+```bash
+# Export to Candle Safetensors (fp16, bf16, fp32, or int8) and launch spancall-server
+python -m spancall.infer.export \
+  --source convoicon/spancall-lean-v4-modernbert-8k \
+  --out results/candle_v4_modernbert_8k_fp16 \
+  --backbone-dtype fp16
+
+./rust/target/release/spancall-server \
+  --model-dir results/candle_v4_modernbert_8k_fp16 \
+  --device auto --compute-type float16 --policy router_schema --port 8080
+
+# Or export to CTranslate2 (requires patched ctranslate2 4.9.2)
+python -m spancall.infer.ct2_export \
+  --source convoicon/spancall-lean-v4-modernbert-8k \
+  --out results/ct2_v4_modernbert_8k_fp16 \
+  --quantization float16
+```
+
+Connect Python agents to `spancall-server` with zero `torch` dependency via `SpanCallEngine.from_remote("http://127.0.0.1:8080")`.
 
 ---
 
 ## Training Details
 
-- **Training Corpora:** Single-call turns from **NousResearch Hermes Function-Calling V1** and **Salesforce xLAM-60k** (instances whose gold tool is absent from candidate schemas are filtered out).
-- **1:1 Corpus Balancing:** All 69,412 xLAM training records combined with upsampled Hermes (19,096 → 69,412, each copy using a distinct distractor-packing seed with up to 6 tools) into 138,824 records, yielding **117,760** aligned tensorized training instances.
-- **Optimization:** 3 epochs in `bf16`, effective batch size 128, cosine learning-rate decay with 10% floor, seed `42`.
-- **Model Selection:** Separate held-out dev splits (Hermes 669 rows / 1,239 targets; xLAM 2,384 rows / 4,145 targets) using unweighted macro-average `exact_call`, plus a disjoint 313-row probe evaluated every 2,000 optimizer steps.
-
-| Epoch | Train Loss | Hermes Dev `exact_call` | xLAM Dev `exact_call` | **Macro Dev `exact_call`** | Tool Acc (H / X) |
-| :---: | :---: | :---: | :---: | :---: | :---: |
-| 1 | 1.503 | `.849` | `.864` | `.857` | `.999` / `.991` |
-| 2 | 0.354 | `.865` | `.871` | `.868` | `.999` / `.995` |
-| **3 (best)** | **0.287** | **`.876`** | **`.872`** | **`.874`** | **`1.000`** / **`.992`** |
+- **Dataset (`convoicon/spancall`, `config="v4"`):** Pre-aligned single-call turns from **NousResearch Hermes Function-Calling V1** and **Salesforce xLAM-60k**, locked by template stamp `f44eb59afd767a0b4ae9fee134113bcd1e0be6ad83cf6f7d7f602114581429d8`.
+- **1:1 Corpus Balancing:** Hermes (~19K 1-call rows) upsampled 1:1 with xLAM (~69K 1-call rows) using distinct distractor-packing seeds (`pack_tools=6`).
+- **Optimization:** `bf16`, AdamW (`lr_encoder=3e-5`, `lr_head=1e-4`, `weight_decay=0.01`, `warmup_ratio=0.06`, cosine decay with 10% floor), effective batch size `128`, `lambda_pointer=2.0`, `lambda_tool=0.2`, `pointer_focal_gamma=1.0`, `multi_pos_slot_weight=1.5`, `num_epochs=3`, seed `42` (early stopping patience 1, restoring best macro dev checkpoint; `ModernBERT-8K` restored best at epoch 2 with `macro_exact_call = 0.848`).
+- **v4.1 Prefix-Causal Pilot (`exp/v4_1_modernbert_kv_cache`):** Continually finetunes `convoicon/spancall-lean-v4-modernbert-8k` under dual 4D prefix-causal attention masks (`spancall/v4_1/`, `BACKBONE_LR=2e-5`, `HEAD_LR=1e-4`, `EPOCHS=2`, 20% data pilot) so prefix K/V states over static tool schemas remain strictly invariant (`0.0` drift) across user turns.
 
 ---
 
 ## Evaluation Results
 
-### Tier 1 Matched Fair Eval (1,735 rows per corpus: 1,277 groundable, 458 ungroundable)
+### 1. Tier 1 Matched Fair Eval (`data/eval_v4/`, $n=1{,}735$ per corpus: $n_F=1{,}277$, $n_A=458$)
 
-| System | Hermes `exact_F` | xLAM `exact_F` | **Macro `exact_F`** | Macro `param_F1` | Macro Complex `exact_F` | `false_hit_A` ↓ | Mean Lat. (ms) | API Tokens / Turn |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **SpanCall v3.3** | **`.743`** | `.766` | **`.755`** | **`.801`** | `.331` | **`.664`** | **77.0** | **0** |
-| `gemma-4-26b-a4b-it` | `.390` | `.778` | `.584` | `.704` | `.754` | `.895` | 7025.6 | 443 |
-| Router (Gemma 4) | `.801` | `.815` | `.808` | `.851` | `.379` | `.975` | 1364.0 | 88 |
-| **Router+Schema (Gemma 4)** | **`.826`** | **`.889`** | **`.857`** | **`.889`** | **`.754`** | `.956` | 2565.6 | 179 |
-| HybridFill+Schema (Gemma 4) | `.822` | `.866` | `.844` | — | `.698` | **`.853`** | 4721.4 | 345 |
-| `gpt-oss-120b` | `.420` | `.777` | `.598` | `.715` | `.746` | `.879` | 2986.7 | 500 |
-| Router (gpt-oss-120b) | `.800` | `.814` | `.807` | `.853` | `.376` | `.965` | 657.2 | 102 |
-| **Router+Schema (gpt-oss-120b)** | `.821` | **`.889`** | **`.855`** | **`.889`** | **`.746`** | `.936` | 1151.1 | 200 |
-| HybridFill+Schema (gpt-oss-120b) | `.823` | `.871` | `.847` | — | `.710` | `.862` | 1446.5 | 177 |
+| System | Hermes `exact_F` | xLAM `exact_F` | **Macro `exact_F`** | Macro `param_F1` | `hit_F` | `P@hit` | `false_hit_A` ↓ | Mean Lat. (ms) | Tokens / Row |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **SpanCall v4 UltraBERT-32K** | **68.6%** | 76.6% | **72.6%** | **79.8%** | 88.8% | 77.4% | **65.9%** | 78.3 | **0** |
+| **SpanCall v4 ModernBERT-8K** | 60.1% | **79.1%** | 69.6% | 77.1% | 87.9% | 74.7% | 66.8% | **35.8** | **0** |
+| `gemma-4-26b-a4b-it` (no reas.) | 41.7% | 79.7% | 60.7% | 71.8% | 88.6% | 66.9% | 93.9% | 778.2 | 475.3 |
+| Router (UB + Gemma-4 no reas.) | 71.7% | 81.9% | 76.8% | 83.9% | 99.5% | 77.1% | 98.7% | 231.2 | 96.3 |
+| **R+Schema (UB + Gemma-4 no reas.)** | **74.4%** | 88.7% | **81.6%** | **87.2%** | 99.0% | **82.3%** | 98.3% | 378.3 | 189.9 |
+| **R+Schema (MB + Gemma-4 no reas.)** | 69.5% | **90.9%** | 80.2% | 86.3% | 98.8% | 81.1% | 98.1% | 339.9 | 192.0 |
+| `gpt-oss-120b` (reas.) | 42.7% | 76.0% | 59.3% | 70.9% | 88.8% | 65.6% | 90.3% | 1166.9 | 517.4 |
+| **R+Schema (UB + gpt-oss-120b reas.)** | **74.7%** | 87.3% | **81.0%** | **86.9%** | 99.1% | 81.7% | 94.4% | 563.2 | 208.4 |
+| `qwen4-35b-a3b` (reas.) | 41.5% | 79.6% | 60.5% | 71.7% | 86.9% | 68.0% | 93.7% | 949.2 | 663.5 |
+| **R+Schema (UB + Qwen4-35B reas.)** | **74.0%** | 89.3% | **81.6%** | **87.2%** | 98.4% | **82.9%** | 98.1% | 454.1 | 256.0 |
+| **R+Schema (MB + Qwen4-35B reas.)** | 68.9% | **91.5%** | 80.2% | 86.1% | 98.2% | 81.5% | 98.3% | 412.9 | 258.2 |
 
-*Note: SpanCall latency is measured locally on a Google Colab A100 (batch 8); hosted LLM latencies are Novita AI API round trips.*
+- **Normal (`n_F=1,108`) vs. Complex (`n_F=169`):** On all-scalar calls, `UltraBERT-32K` reaches **73.7%** on Hermes (vs `36.7%–40.2%` LLMs) and `ModernBERT-8K` reaches **86.6%** on xLAM (vs `72.9%–78.6%` LLMs). On complex `array`/`object` calls, SpanCall drops to `27.8%–34.9%` vs `47.3%–59.8%` (Hermes) and `84.6%–88.2%` (xLAM) for LLMs—motivating `Router+Schema`.
+- **Swap Elimination & Zero Collapse:** Standalone SpanCall incurs **0** duplicate-span collapses across all splits and **0** entity swaps on Hermes (vs `47–66` for LLMs) and `10–12` on xLAM (vs `120–125`).
 
-### Normal (All-Scalar) vs. Complex (`array`/`object`) & Error Funnel
+### 2. Tier 2 Full Splits: Zero-Shot OOD & Adversarial Generalization
 
-- **Normal all-scalar calls** (1,108 per corpus, 86.8% of groundable turns): SpanCall achieves **0.798** on Hermes (vs. 0.360 / 0.397 for Gemma 4 / `gpt-oss-120b`) and **0.840** on xLAM (vs. 0.755 / 0.755).
-- **Complex calls** (169 per corpus): SpanCall drops to **0.385** (Hermes) and **0.278** (xLAM), while LLMs reach 0.568–0.586 (Hermes) and 0.923 (xLAM)—motivating `Router+Schema`.
-- **Precision upon commitment (`P@hit`) & swaps:** SpanCall reaches **0.806** (Hermes) and **0.824** (xLAM) `P@hit` with **0** duplicate-span collapse and only **4** (Hermes) / **34** (xLAM) entity swaps (vs. 76–79 and 136–162 for the LLMs).
-
-### Tier 2 Full Splits: Zero-Shot OOD & Adversarial Generalization (34,969 Rows)
-
-| Split | Total | Groundable | `exact_F` | `hit_F` | `param_F1` | `false_hit_A` | Mean Lat. (ms) |
+| Split | $n$ | $n_F$ | MB-8K `exact_F` | UB-32K `exact_F` | MB-8K `param_F1` | UB-32K `param_F1` | MB-8K / UB-32K `false_hit_A` ↓ |
 | :--- | ---: | ---: | :---: | :---: | :---: | :---: | :---: |
-| Hermes ID eval | 1,829 | 1,367 | `.708` | `.873` | `.776` | `.636` | 127.6 |
-| xLAM ID eval | 6,811 | 4,571 | `.757` | `.871` | `.793` | `.661` | 46.9 |
-| Hermes OOD-Schema | 1,599 | 1,204 | `.711` | `.835` | `.774` | `.648` | 89.6 |
-| xLAM OOD-Schema | 7,227 | 5,010 | **`.799`** | **`.887`** | `.753` | `.714` | 43.2 |
-| Hermes OOD-Para | 1,342 | 1,341 | `.735` | `.834` | `.779` | `1.00` | 87.4 |
-| xLAM OOD-Para | 6,876 | 6,868 | **`.793`** | `.880` | `.780` | `.875` | 38.7 |
-| Hermes Adversarial | 4,285 | 0 | — | — | — | `.816` | 164.6 |
-| xLAM Adversarial | 5,000 | 0 | — | — | — | `.788` | 48.3 |
+| Hermes ID eval | 1,829 | 1,367 | 57.9% | **65.7%** | 70.4% | **76.9%** | 64.7% / 65.2% |
+| xLAM ID eval | 6,811 | 4,571 | **77.5%** | 75.9% | **80.5%** | 79.4% | 66.3% / 64.9% |
+| Hermes OOD-Schema | 1,599 | 1,204 | 63.3% | **67.8%** | 72.3% | **77.2%** | 68.6% / 64.8% |
+| xLAM OOD-Schema | 7,227 | 5,010 | 81.0% | **81.9%** | 76.1% | **77.5%** | 71.8% / 71.8% |
+| Hermes OOD-Para | 1,342 | 1,341 | 63.2% | **71.7%** | 72.1% | **80.1%** | 100.0% / 100.0% |
+| xLAM OOD-Para | 6,876 | 6,868 | **80.5%** | 80.2% | 78.9% | **79.0%** | 87.5% / 87.5% |
+| Hermes Adversarial | 4,285 | 0 | — | — | — | — | 81.4% / 82.1% |
+| xLAM Adversarial | 10,130 | 0 | — | — | — | — | 80.0% / 79.8% |
+
+### 3. Zero-Shot BFCL v3, Live $\tau^2$-Bench, and Production Runtime Speedups
+
+- **Zero-Shot BFCL v3 (840 rows):** `H1` tool selection hits **99.3%–99.7%** (`20–22 ms`). With `Router+Schema` (`MB-8K + gemma-4-26b`), an offline confidence gate sweeps smoothly from **0.744** Pos Macro (`conf >= 0`, `+62.2%` token savings) to **0.847** (`conf >= 0.90`, `+29.2%` savings) to **0.895** (`conf >= 0.995`, `+10.6%` savings, `0.721` irrelevance).
+- **Live $\tau^2$-Bench Pilot (20 tasks/domain, `gemma-4-26b-a4b-it`):** `router_schema` lifts `pass^1` from `30.0%` → **45.0%** (`retail`, `MB-8K`) and `35.0%` → **45.0%** (`airline`, `UB-32K`).
+- **CTranslate2 (`float16`, Tesla T4):** `+0.00 pp` `exact_F` delta vs PyTorch FP32 (`100.0%` xLAM / `97.4%` Hermes agreement) at **2.99×–3.72×** speedup (`131 ms` Hermes / `52 ms` xLAM) and **753 MB** (`float16`) / **378 MB** (`int8_float16`) on disk.
+- **Rust/Candle (`spancall-bench`, Metal FP16, `ModernBERT-8K`):** `268.3 ms` mean (`two_step`, `100.0%` agreement vs CT2 CPU FP32); ModernBERT `PrefixKvPool` (`S=128`) achieves **2.80×** (`P=512`), **3.84×** (`P=1024`), and **5.11×** (`P=2048`, `1187.7 -> 232.5 ms`) suffix speedup.
 
 ---
 
 ## Limitations & Safety
 
-> [!NOTE]
-> **Verification scope:** `spancall.hub.load_resolver` was checked against current constructor signatures and `SpanCallLLM` was unit-tested across all 6 policies with fakes, but not executed end-to-end against the Hub repo. It assumes the pushed folder contains `model.pt` and `resolve_config.json` (the v3.3 notebook pushes the best-checkpoint directory and writes `resolve_config.json` there). `Router+Schema` rows are produced by `scripts/eval_hybrid_fill.py` (`merge_router_schema`) and are not yet included in the audited `final_report.md` export.
-
-1. **Abstention on ungroundable turns (Stratum A):** Standalone semantic abstention remains weak (`false_hit_on_A` 0.638–0.690 on Tier 1; 0.788–0.816 on adversarial splits). Explicit Stratum A negative supervision is needed before standalone deployment on high-risk or unanswerable traffic.
-2. **Complex argument structures:** Linear span extraction cannot reliably model multi-span list cardinality (`array`) or nested `object` grouping; use `Router+Schema` or `HybridFill+Schema` to delegate complex schemas to an LLM.
-3. **Single training seed:** Trained with seed `42` (statistical significance on Tier 1 is assessed via 10,000-resample paired bootstrap CIs, not multi-seed training runs).
-4. **Single-call scope:** Trained and evaluated on single-call Hermes V1 and xLAM-60k turns; multi-turn stateful benchmarks (BFCL, tau-bench, ToolSandbox) are future work.
+1. **Abstention on ungroundable turns (Stratum A):** Standalone semantic abstention remains weak (`false_hit_A` `65.9%–66.8%` on Tier 1; `79.8%–82.1%` on adversarial splits). Explicit Stratum A negative supervision and calibrated confidence thresholds (or `Router`/`Router+Schema`) are required for unanswerable traffic.
+2. **Complex argument structures & non-extractive values:** Linear span extraction cannot reliably construct arbitrary `array`/`object` payloads (`27.8%–34.9%` on Tier 1 Complex) or unstated numeric/implicit conversions (52.4% of BFCL gaps). Use `Router+Schema` or `HybridFill+Schema` to delegate these to an LLM.
+3. **Single training seed & single-call training:** Checkpoints were trained with seed `42` on single-call Hermes/xLAM turns (significance on Tier 1 is assessed via 10,000-resample paired bootstrap CIs).
+4. **KV-cache accuracy requires `v4.1` finetuning:** Unmodified `v4` checkpoints execute `PrefixKvPool` at full speedup in Rust, but prefix-causal attention degrades accuracy until continually finetuned (`spancall/v4_1/`).
