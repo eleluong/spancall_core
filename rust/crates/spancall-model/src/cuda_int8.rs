@@ -109,10 +109,10 @@ impl CudaInt8Linear {
         let q_fn = module.load_function("quantize_rows_to_i8")?;
         let deq_fn = module.load_function("dequantize_i32_to_float")?;
 
-        let weight_i8 = stream.memcpy_stod(&weight.data)?;
-        let weight_scale = stream.memcpy_stod(&weight.scales)?;
+        let weight_i8 = stream.clone_htod(&weight.data)?;
+        let weight_scale = stream.clone_htod(&weight.scales)?;
         let bias = match bias_vec {
-            Some(b) => Some(stream.memcpy_stod(&b)?),
+            Some(b) => Some(stream.clone_htod(&b)?),
             None => None,
         };
 
@@ -204,36 +204,38 @@ impl Module for CudaInt8Linear {
 
             // Row-major Y[M, N] = X_q[M, K] @ W_q[N, K]^T
             // In column-major cuBLAS: C_col[N, M] = W_col[K, N]^T @ X_col[K, M]
-            let alpha: i32 = 1;
-            let beta: i32 = 0;
-            use cudarc::driver::{DevicePtr, DevicePtrMut};
-            let (w_ptr, _w_sync) = self.weight_i8.device_ptr(&self.stream);
-            let (x_ptr, _x_sync) = x_q.device_ptr(&self.stream);
-            let (y_ptr, _y_sync) = y_i32.device_ptr_mut(&self.stream);
+            {
+                let alpha: i32 = 1;
+                let beta: i32 = 0;
+                use cudarc::driver::{DevicePtr, DevicePtrMut};
+                let (w_ptr, _w_sync) = self.weight_i8.device_ptr(&self.stream);
+                let (x_ptr, _x_sync) = x_q.device_ptr(&self.stream);
+                let (y_ptr, _y_sync) = y_i32.device_ptr_mut(&self.stream);
 
-            let status = cublas_sys::cublasGemmEx(
-                *self.blas.handle(),
-                cublas_sys::cublasOperation_t::CUBLAS_OP_T,
-                cublas_sys::cublasOperation_t::CUBLAS_OP_N,
-                n_i32,
-                m_i32,
-                k_i32,
-                (&alpha as *const i32).cast(),
-                w_ptr as *const std::ffi::c_void,
-                cublas_sys::cudaDataType_t::CUDA_R_8I,
-                k_i32,
-                x_ptr as *const std::ffi::c_void,
-                cublas_sys::cudaDataType_t::CUDA_R_8I,
-                k_i32,
-                (&beta as *const i32).cast(),
-                y_ptr as *mut std::ffi::c_void,
-                cublas_sys::cudaDataType_t::CUDA_R_32I,
-                n_i32,
-                cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32I,
-                cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
-            );
-            if status != cublas_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
-                candle_core::bail!("cublasGemmEx INT8 failed with status {:?}", status);
+                let status = cublas_sys::cublasGemmEx(
+                    *self.blas.handle(),
+                    cublas_sys::cublasOperation_t::CUBLAS_OP_T,
+                    cublas_sys::cublasOperation_t::CUBLAS_OP_N,
+                    n_i32,
+                    m_i32,
+                    k_i32,
+                    (&alpha as *const i32).cast(),
+                    w_ptr as *const std::ffi::c_void,
+                    cublas_sys::cudaDataType_t::CUDA_R_8I,
+                    k_i32,
+                    x_ptr as *const std::ffi::c_void,
+                    cublas_sys::cudaDataType_t::CUDA_R_8I,
+                    k_i32,
+                    (&beta as *const i32).cast(),
+                    y_ptr as *mut std::ffi::c_void,
+                    cublas_sys::cudaDataType_t::CUDA_R_32I,
+                    n_i32,
+                    cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32I,
+                    cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                );
+                if status != cublas_sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                    candle_core::bail!("cublasGemmEx INT8 failed with status {:?}", status);
+                }
             }
 
             let total = (m_dim * n_dim) as u32;
