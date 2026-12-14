@@ -27,6 +27,36 @@ fn ensure_contiguous(t: &Tensor) -> Result<(Tensor, bool)> {
     }
 }
 
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[derive(Clone, Copy)]
+struct FusedCudaCfg<'a> {
+    enabled: bool,
+    radius: usize,
+    block_p: usize,
+    key_pad: Option<&'a Tensor>,
+}
+
+#[inline]
+fn fused_cuda_enabled(dev: &Device, dtype: DType, head_dim: usize) -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        if !dev.is_cuda() || dtype != DType::F16 || head_dim > 128 || head_dim % 32 != 0 {
+            return false;
+        }
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("SPANCALL_FUSED_CUDA")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true)
+        })
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (dev, dtype, head_dim);
+        false
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct RopeSubConfig {
     rope_theta: f64,
@@ -245,6 +275,7 @@ impl ModernBertAttention {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_with_hook<H: ModelHook>(
         &self,
         hidden_states: &Tensor,
@@ -252,6 +283,7 @@ impl ModernBertAttention {
         sin: &Tensor,
         attention_mask: Option<&Tensor>,
         use_metal_sdpa: bool,
+        fused: FusedCudaCfg<'_>,
         layer_idx: usize,
         is_local: bool,
         pass: &'static str,
@@ -262,6 +294,96 @@ impl ModernBertAttention {
         let orig_dtype = hidden_states.dtype();
         let (b, seq_len, d) = hidden_states.dims3()?;
         let (hs_c, hs_was_contig) = ensure_contiguous(hidden_states)?;
+
+        #[cfg(feature = "cuda")]
+        if fused.enabled {
+            let scale = (self.attention_head_size as f64).powf(-0.5);
+            let qkv_proj = trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::QkvProj,
+                hs_was_contig,
+                origin,
+                || hs_c.apply(&self.qkv),
+            )?;
+            let qkv_split = trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::RopeApply,
+                true,
+                origin,
+                || {
+                    crate::cuda_fused::fused_rope_split_f16(
+                        &qkv_proj,
+                        cos,
+                        sin,
+                        b,
+                        seq_len,
+                        self.num_attention_heads,
+                        self.attention_head_size,
+                    )
+                },
+            )?;
+            let q = qkv_split.get(0)?;
+            let k = qkv_split.get(1)?;
+            let v = qkv_split.get(2)?;
+            let xs = trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::AttnCore,
+                true,
+                origin,
+                || {
+                    if is_local {
+                        crate::cuda_fused::fused_banded_attn_f16(
+                            &q,
+                            &k,
+                            &v,
+                            scale as f32,
+                            0,
+                            0,
+                            fused.radius,
+                            fused.block_p,
+                            fused.key_pad,
+                        )
+                    } else {
+                        let att_raw = q.matmul(&k.transpose(D::Minus2, D::Minus1)?.contiguous()?)?;
+                        let att = crate::cuda_fused::fused_scale_mask_softmax_f16(
+                            &att_raw,
+                            scale as f32,
+                            0,
+                            0,
+                            0,
+                            fused.block_p,
+                            fused.key_pad,
+                        )?;
+                        att.matmul(&v)?.transpose(1, 2)?.contiguous()?.reshape((b, seq_len, d))
+                    }
+                },
+            )?;
+            let (xs_c, proj_was_contig) = ensure_contiguous(&xs)?;
+            return trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::AttnProj,
+                proj_was_contig,
+                origin,
+                || xs_c.apply(&self.proj),
+            );
+        }
+        let _ = fused;
         let qkv = trace_tensor_op(
             hook,
             dev,
@@ -379,6 +501,7 @@ impl ModernBertAttention {
         sin: &Tensor,
         attention_mask: Option<&Tensor>,
         use_metal_sdpa: bool,
+        fused: FusedCudaCfg<'_>,
         layer_idx: usize,
         is_local: bool,
         pass: &'static str,
@@ -389,6 +512,101 @@ impl ModernBertAttention {
         let orig_dtype = hidden_states.dtype();
         let (b, seq_len, d) = hidden_states.dims3()?;
         let (hs_c, hs_was_contig) = ensure_contiguous(hidden_states)?;
+
+        #[cfg(feature = "cuda")]
+        if fused.enabled {
+            let scale = (self.attention_head_size as f64).powf(-0.5);
+            let qkv_proj = trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::QkvProj,
+                hs_was_contig,
+                origin,
+                || hs_c.apply(&self.qkv),
+            )?;
+            let qkv_split = trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::RopeApply,
+                true,
+                origin,
+                || {
+                    crate::cuda_fused::fused_rope_split_f16(
+                        &qkv_proj,
+                        cos,
+                        sin,
+                        b,
+                        seq_len,
+                        self.num_attention_heads,
+                        self.attention_head_size,
+                    )
+                },
+            )?;
+            let q = qkv_split.get(0)?;
+            let k = qkv_split.get(1)?;
+            let v = qkv_split.get(2)?;
+            let layer_kv = LayerKv {
+                k: k.clone(),
+                v: v.clone(),
+            };
+            let xs = trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::AttnCore,
+                true,
+                origin,
+                || {
+                    if is_local {
+                        crate::cuda_fused::fused_banded_attn_f16(
+                            &q,
+                            &k,
+                            &v,
+                            scale as f32,
+                            0,
+                            0,
+                            fused.radius,
+                            0,
+                            None,
+                        )
+                    } else {
+                        let att_raw = q.matmul(&k.transpose(D::Minus2, D::Minus1)?.contiguous()?)?;
+                        let att = crate::cuda_fused::fused_scale_mask_softmax_f16(
+                            &att_raw,
+                            scale as f32,
+                            0,
+                            0,
+                            0,
+                            0,
+                            None,
+                        )?;
+                        att.matmul(&v)?.transpose(1, 2)?.contiguous()?.reshape((b, seq_len, d))
+                    }
+                },
+            )?;
+            let (xs_c, proj_was_contig) = ensure_contiguous(&xs)?;
+            let out = trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::AttnProj,
+                proj_was_contig,
+                origin,
+                || xs_c.apply(&self.proj),
+            )?;
+            return Ok((out, layer_kv));
+        }
+        let _ = fused;
         let qkv = trace_tensor_op(
             hook,
             dev,
@@ -500,6 +718,7 @@ impl ModernBertAttention {
         sin: &Tensor,
         attention_mask: Option<&Tensor>,
         use_metal_sdpa: bool,
+        fused: FusedCudaCfg<'_>,
         layer_idx: usize,
         is_local: bool,
         pass: &'static str,
@@ -510,6 +729,118 @@ impl ModernBertAttention {
         let orig_dtype = hidden_states.dtype();
         let (b, s_len, d) = hidden_states.dims3()?;
         let (hs_c, hs_was_contig) = ensure_contiguous(hidden_states)?;
+
+        #[cfg(feature = "cuda")]
+        if fused.enabled {
+            let scale = (self.attention_head_size as f64).powf(-0.5);
+            let p_len = kv.k.dim(2)?;
+            let qkv_proj = trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::QkvProj,
+                hs_was_contig,
+                origin,
+                || hs_c.apply(&self.qkv),
+            )?;
+            let qkv_split = trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::RopeApply,
+                true,
+                origin,
+                || {
+                    crate::cuda_fused::fused_rope_split_f16(
+                        &qkv_proj,
+                        cos,
+                        sin,
+                        b,
+                        s_len,
+                        self.num_attention_heads,
+                        self.attention_head_size,
+                    )
+                },
+            )?;
+            let q = qkv_split.get(0)?;
+            let k_new = qkv_split.get(1)?;
+            let v_new = qkv_split.get(2)?;
+
+            let (k_total, v_total, k_off) = if is_local && p_len > fused.radius {
+                let off = p_len - fused.radius;
+                let kp = kv.k.narrow(2, off, fused.radius)?;
+                let vp = kv.v.narrow(2, off, fused.radius)?;
+                (
+                    Tensor::cat(&[&kp, &k_new], 2)?.contiguous()?,
+                    Tensor::cat(&[&vp, &v_new], 2)?.contiguous()?,
+                    off,
+                )
+            } else {
+                (
+                    Tensor::cat(&[&kv.k, &k_new], 2)?.contiguous()?,
+                    Tensor::cat(&[&kv.v, &v_new], 2)?.contiguous()?,
+                    0usize,
+                )
+            };
+
+            let xs = trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::AttnCore,
+                true,
+                origin,
+                || {
+                    if is_local {
+                        crate::cuda_fused::fused_banded_attn_f16(
+                            &q,
+                            &k_total,
+                            &v_total,
+                            scale as f32,
+                            p_len,
+                            k_off,
+                            fused.radius,
+                            0,
+                            None,
+                        )
+                    } else {
+                        let att_raw = q.matmul(&k_total.transpose(D::Minus2, D::Minus1)?.contiguous()?)?;
+                        let att = crate::cuda_fused::fused_scale_mask_softmax_f16(
+                            &att_raw,
+                            scale as f32,
+                            p_len,
+                            0,
+                            0,
+                            0,
+                            None,
+                        )?;
+                        att.matmul(&v_total)?
+                            .transpose(1, 2)?
+                            .contiguous()?
+                            .reshape((b, s_len, d))
+                    }
+                },
+            )?;
+            let (xs_c, proj_was_contig) = ensure_contiguous(&xs)?;
+            return trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::AttnProj,
+                proj_was_contig,
+                origin,
+                || xs_c.apply(&self.proj),
+            );
+        }
+        let _ = fused;
         let qkv = trace_tensor_op(
             hook,
             dev,
@@ -716,6 +1047,22 @@ impl ModernBertMLP {
             origin,
             || xs_c.apply(&self.wi),
         )?;
+        #[cfg(feature = "cuda")]
+        if proj.dtype() == DType::F16 {
+            if let LinearLayer::Int8Cuda(ref cuda_wo) = self.wo {
+                return trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::MlpWo,
+                    proj.is_contiguous(),
+                    origin,
+                    || cuda_wo.forward_geglu_f16(&proj),
+                );
+            }
+        }
         let act = trace_tensor_op(
             hook,
             dev,
@@ -726,6 +1073,10 @@ impl ModernBertMLP {
             proj.is_contiguous(),
             origin,
             || {
+                #[cfg(feature = "cuda")]
+                if fused_cuda_enabled(dev, proj.dtype(), 64) {
+                    return crate::cuda_fused::fused_geglu_f16(&proj);
+                }
                 let chunks = proj.chunk(2, D::Minus1)?;
                 let dt = chunks[0].dtype();
                 // Phase 1: run gelu_erf natively in F16 on GPU/Metal (avoiding F32 round-trip);
@@ -796,6 +1147,7 @@ impl ModernBertLayer {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_with_hook<H: ModelHook>(
         &self,
         xs: &Tensor,
@@ -804,6 +1156,7 @@ impl ModernBertLayer {
         global_attention_mask: Option<&Tensor>,
         local_attention_mask: Option<&Tensor>,
         use_metal_sdpa: bool,
+        fused: FusedCudaCfg<'_>,
         layer_idx: usize,
         pass: &'static str,
         origin: Instant,
@@ -837,6 +1190,7 @@ impl ModernBertLayer {
             sin,
             attention_mask,
             use_metal_sdpa,
+            fused,
             layer_idx,
             is_local,
             pass,
@@ -864,6 +1218,7 @@ impl ModernBertLayer {
         global_attention_mask: Option<&Tensor>,
         local_attention_mask: Option<&Tensor>,
         use_metal_sdpa: bool,
+        fused: FusedCudaCfg<'_>,
         layer_idx: usize,
         pass: &'static str,
         origin: Instant,
@@ -897,6 +1252,7 @@ impl ModernBertLayer {
             sin,
             attention_mask,
             use_metal_sdpa,
+            fused,
             layer_idx,
             is_local,
             pass,
@@ -925,6 +1281,7 @@ impl ModernBertLayer {
         global_attention_mask: Option<&Tensor>,
         local_attention_mask: Option<&Tensor>,
         use_metal_sdpa: bool,
+        fused: FusedCudaCfg<'_>,
         layer_idx: usize,
         pass: &'static str,
         origin: Instant,
@@ -959,6 +1316,7 @@ impl ModernBertLayer {
             sin,
             attention_mask,
             use_metal_sdpa,
+            fused,
             layer_idx,
             is_local,
             pass,
@@ -1228,7 +1586,14 @@ impl ModernBertEncoder {
             || emb.apply(&self.norm),
         )?;
 
-        let use_metal_sdpa = xs.device().is_metal()
+        let fused = FusedCudaCfg {
+            enabled: fused_cuda_enabled(xs.device(), xs.dtype(), self.attention_head_size),
+            radius: self.local_attention_size / 2,
+            block_p: 0,
+            key_pad: if has_padding { Some(attention_mask) } else { None },
+        };
+        let use_metal_sdpa = !fused.enabled
+            && xs.device().is_metal()
             && seq_len > 8
             && matches!(self.attention_head_size, 32 | 64 | 72 | 80 | 96 | 128 | 256)
             && matches!(xs.dtype(), DType::BF16 | DType::F16 | DType::F32);
@@ -1241,7 +1606,7 @@ impl ModernBertEncoder {
         let mut global_mask_opt: Option<Tensor> = None;
         let mut local_mask_opt: Option<Tensor> = None;
         let needs_sliding = seq_len > self.local_attention_size / 2 + 1;
-        if has_padding || needs_sliding {
+        if !fused.enabled && (has_padding || needs_sliding) {
             // Prepare both global and local masks under MaskPrep timing when hooks are enabled.
             let prep_dummy = trace_tensor_op(
                 hook,
@@ -1312,6 +1677,7 @@ impl ModernBertEncoder {
                 global_mask_opt.as_ref(),
                 local_mask_opt.as_ref(),
                 use_metal_sdpa,
+                fused,
                 layer_idx,
                 pass,
                 origin,
@@ -1375,14 +1741,21 @@ impl ModernBertEncoder {
             || emb.apply(&self.norm),
         )?;
         let cache_dtype = xs.dtype();
+        let fused = FusedCudaCfg {
+            enabled: fused_cuda_enabled(xs.device(), xs.dtype(), self.attention_head_size),
+            radius: self.local_attention_size / 2,
+            block_p: 0,
+            key_pad: None,
+        };
 
-        let use_metal_sdpa = xs.device().is_metal()
+        let use_metal_sdpa = !fused.enabled
+            && xs.device().is_metal()
             && prefix_len > 8
             && matches!(self.attention_head_size, 32 | 64 | 72 | 80 | 96 | 128 | 256)
             && matches!(xs.dtype(), DType::BF16 | DType::F16 | DType::F32);
         let mask_dtype = if use_metal_sdpa { xs.dtype() } else { DType::F32 };
         let needs_sliding = prefix_len > self.local_attention_size / 2 + 1;
-        let local_mask_opt = if needs_sliding {
+        let local_mask_opt = if !fused.enabled && needs_sliding {
             Some(self.local_attention_mask(prefix_len, mask_dtype)?)
         } else {
             None
@@ -1400,6 +1773,7 @@ impl ModernBertEncoder {
                 None,
                 local_mask_opt.as_ref(),
                 use_metal_sdpa,
+                fused,
                 layer_idx,
                 pass,
                 origin,
@@ -1471,8 +1845,14 @@ impl ModernBertEncoder {
         // for guaranteed rectangular mask compatibility without Metal SDPA shape limits.
         let use_metal_sdpa = false;
         let radius = self.local_attention_size / 2;
+        let fused = FusedCudaCfg {
+            enabled: fused_cuda_enabled(xs.device(), xs.dtype(), self.attention_head_size),
+            radius,
+            block_p: 0,
+            key_pad: None,
+        };
         let needs_sliding = (p_len + s_len) > radius + 1;
-        let local_mask_opt = if needs_sliding {
+        let local_mask_opt = if !fused.enabled && needs_sliding {
             Some(build_rectangular_local_mask(
                 p_len,
                 s_len,
@@ -1496,6 +1876,7 @@ impl ModernBertEncoder {
                 None,
                 local_mask_opt.as_ref(),
                 use_metal_sdpa,
+                fused,
                 layer_idx,
                 pass,
                 origin,
@@ -1551,17 +1932,29 @@ impl ModernBertEncoder {
             || emb.apply(&self.norm),
         )?;
 
-        let use_metal_sdpa = xs.device().is_metal()
+        let radius = self.local_attention_size / 2;
+        let fused = FusedCudaCfg {
+            enabled: fused_cuda_enabled(xs.device(), xs.dtype(), self.attention_head_size),
+            radius,
+            block_p: prefix_len,
+            key_pad: None,
+        };
+        let use_metal_sdpa = !fused.enabled
+            && xs.device().is_metal()
             && total_len > 8
             && matches!(self.attention_head_size, 32 | 64 | 72 | 80 | 96 | 128 | 256)
             && matches!(xs.dtype(), DType::BF16 | DType::F16 | DType::F32);
         let mask_dtype = if use_metal_sdpa { xs.dtype() } else { DType::F32 };
-        let global_mask = build_block_causal_global_mask(prefix_len, suffix_len, mask_dtype, dev)?;
-        let radius = self.local_attention_size / 2;
-        let local_mask = if total_len > radius + 1 {
-            build_block_causal_local_mask(prefix_len, suffix_len, radius, mask_dtype, dev)?
+        let (global_mask, local_mask) = if fused.enabled {
+            (None, None)
         } else {
-            global_mask.clone()
+            let gm = build_block_causal_global_mask(prefix_len, suffix_len, mask_dtype, dev)?;
+            let lm = if total_len > radius + 1 {
+                build_block_causal_local_mask(prefix_len, suffix_len, radius, mask_dtype, dev)?
+            } else {
+                gm.clone()
+            };
+            (Some(gm), Some(lm))
         };
 
         let (g_cos, g_sin) = self.global_rotary_emb.slice_range(0, total_len)?;
@@ -1572,9 +1965,10 @@ impl ModernBertEncoder {
                 &xs,
                 (&g_cos, &g_sin),
                 (&l_cos, &l_sin),
-                Some(&global_mask),
-                Some(&local_mask),
+                global_mask.as_ref(),
+                local_mask.as_ref(),
                 use_metal_sdpa,
+                fused,
                 layer_idx,
                 pass,
                 origin,

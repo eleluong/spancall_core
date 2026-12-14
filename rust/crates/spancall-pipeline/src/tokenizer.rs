@@ -69,6 +69,55 @@ impl SpanTokenizer {
 
         Ok((ids, per_token, offsets))
     }
+
+    /// Tokenize v4.1 prefix and suffix independently so `prefix_ids` are 100% invariant
+    /// across suffix changes and directly reusable with `PrefixKvPool`.
+    pub fn tokenize_prefix_causal<'a>(
+        &self,
+        out: &'a crate::template::PrefixCausalTemplateOutput,
+        max_len: Option<usize>,
+    ) -> Result<
+        (
+            Vec<u32>,
+            Vec<u32>,
+            Vec<u32>,
+            Vec<Option<&'a Entry>>,
+            Vec<(usize, usize)>,
+        ),
+        SanitizeError,
+    > {
+        let p_ci = CharIndex::new(&out.prefix_text);
+        let s_ci = CharIndex::new(&out.suffix_text);
+        let (p_ids, p_off) = self.encode_with_char_offsets(&out.prefix_text, &p_ci)?;
+        let (s_ids, s_off) = self.encode_with_char_offsets(&out.suffix_text, &s_ci)?;
+
+        let mut ids = Vec::with_capacity(p_ids.len() + s_ids.len());
+        ids.extend_from_slice(&p_ids);
+        ids.extend_from_slice(&s_ids);
+
+        if let Some(cap) = max_len {
+            if ids.len() > cap {
+                return Err(SanitizeError::new(format!(
+                    "overflow: {} tokens > L_max={}",
+                    ids.len(),
+                    cap
+                )));
+            }
+        }
+
+        let mut offsets = Vec::with_capacity(p_off.len() + s_off.len());
+        offsets.extend_from_slice(&p_off);
+        for (cs, ce) in s_off {
+            offsets.push((cs + out.prefix_char_end, ce + out.prefix_char_end));
+        }
+        let per_token = align_legend_offsets(
+            &out.full.text,
+            &out.full.char_index,
+            &out.full.entries,
+            &offsets,
+        )?;
+        Ok((p_ids, s_ids, ids, per_token, offsets))
+    }
 }
 
 /// Aligns parsed legend `entries` onto non-empty token `offsets` via binary search.

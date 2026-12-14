@@ -279,6 +279,122 @@ pub fn build_input_multi(
     })
 }
 
+/// Rendered v4.1 Prefix-Causal template + split `(prefix_text, suffix_text)`.
+pub struct PrefixCausalTemplateOutput {
+    pub prefix_text: String,
+    pub suffix_text: String,
+    pub prefix_char_end: usize,
+    pub full: SpanTemplateOutput,
+}
+
+/// Deterministic v4.1 Prefix-Causal render matching `spancall/v4_1/template_prefix_causal.py`.
+pub fn build_input_prefix_causal(
+    tools: &[ToolDefinition],
+    utterance: &str,
+    recent_context: &[RecentRow],
+    now: NaiveDate,
+) -> Result<PrefixCausalTemplateOutput, SanitizeError> {
+    if tools.is_empty() {
+        return Err(SanitizeError::new("no_candidates"));
+    }
+
+    let norm = sanitize_utterance(utterance)?;
+    validate_enums(tools)?;
+
+    let time_window = build_time_window(now);
+    let mut enum_set: BTreeSet<String> = BTreeSet::new();
+    for t in tools {
+        for p in &t.parameters {
+            if let Some(ref evs) = p.enum_vals {
+                for v in evs {
+                    enum_set.insert(enum_value_to_str(v));
+                }
+            }
+        }
+    }
+    let enums: Vec<String> = enum_set.into_iter().collect();
+
+    let mut prefix_lines: Vec<String> = Vec::new();
+    prefix_lines.push("<|cls|>".to_string());
+    for t in tools {
+        if t.description.is_empty() {
+            prefix_lines.push(format!("schema_tool: {}", t.name));
+        } else {
+            prefix_lines.push(format!("schema_tool: {} ({})", t.name, t.description));
+        }
+        for p in &t.parameters {
+            if p.description.is_empty() {
+                prefix_lines.push(format!("schema_param: {}", p.name));
+            } else {
+                prefix_lines.push(format!("schema_param: {} ({})", p.name, p.description));
+            }
+        }
+    }
+    prefix_lines.push("<|ctx_meta|> <|null|> | true | false | <|unresolved|>".to_string());
+    if !enums.is_empty() {
+        let joined = enums
+            .iter()
+            .map(|e| enum_token(e))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        prefix_lines.push(format!("<|ctx_enum|> {joined}"));
+    }
+    prefix_lines.push("<|sep|>".to_string());
+    let prefix_text = format!("{}\n", prefix_lines.join("\n"));
+    let prefix_char_end = prefix_text.chars().count();
+
+    let mut suffix_lines: Vec<String> = Vec::new();
+    if !time_window.is_empty() {
+        let joined = time_window
+            .iter()
+            .map(|e| format!("{}={}", e.key, e.iso))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        suffix_lines.push(format!("<|ctx_time|> {joined}"));
+        suffix_lines.push("<|sep|>".to_string());
+    }
+    suffix_lines.push(norm.norm.clone());
+    if !recent_context.is_empty() {
+        suffix_lines.push("<|sep|>".to_string());
+        let joined = recent_context
+            .iter()
+            .map(|r| format!("{}={}", r.key, quote_value(&r.value)))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        suffix_lines.push(format!("<|ctx_recent|> {joined}"));
+    }
+    suffix_lines.push("<|sep|>".to_string());
+    for t in tools {
+        suffix_lines.push(format!("<|tool|> {}", t.name));
+        for p in &t.parameters {
+            suffix_lines.push(format!("<|param|> {}", p.name));
+        }
+    }
+    suffix_lines.push("<|none|>".to_string());
+    suffix_lines.push("<|eos|>".to_string());
+    let suffix_text = suffix_lines.join("\n");
+
+    let text = format!("{prefix_text}{suffix_text}");
+    let char_index = CharIndex::new(&text);
+    let norm_char_index = CharIndex::new(&norm.norm);
+    let entries = parse_rendered(&text);
+
+    Ok(PrefixCausalTemplateOutput {
+        prefix_text,
+        suffix_text,
+        prefix_char_end,
+        full: SpanTemplateOutput {
+            text,
+            char_index,
+            norm_char_index,
+            entries,
+            tools: tools.to_vec(),
+            utterance: norm.norm.clone(),
+            norm,
+        },
+    })
+}
+
 fn tool_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"<\|tool\|>\s+([^\s(]+)").expect("tool re"))
@@ -361,6 +477,8 @@ pub fn parse_rendered(text: &str) -> Vec<Entry> {
         if stripped.starts_with("<|cls|>")
             || stripped.starts_with("<|sep|>")
             || stripped.starts_with("<|eos|>")
+            || stripped.starts_with("schema_tool:")
+            || stripped.starts_with("schema_param:")
         {
             if stripped.starts_with("<|sep|>") {
                 current_tool = None;

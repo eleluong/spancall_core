@@ -98,6 +98,25 @@ fn parse_csv_usize(s: &str) -> anyhow::Result<Vec<usize>> {
         .collect()
 }
 
+fn percentile_sorted(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) as f64 * q).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn summarize_ms(mut samples: Vec<f64>) -> (f64, f64, f64) {
+    if samples.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let p50 = percentile_sorted(&samples, 0.50);
+    let p95 = percentile_sorted(&samples, 0.95);
+    (mean, p50, p95)
+}
+
 fn build_synthetic_engine(
     backbone: &str,
     device: &Device,
@@ -218,6 +237,14 @@ fn make_inputs(b: usize, l: usize) -> (Vec<Vec<u32>>, Vec<Vec<u32>>, Vec<Vec<i64
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    #[cfg(feature = "cuda")]
+    if std::env::var("SPANCALL_GEMM_F16_FULL_PRECISION")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        candle_core::cuda_backend::set_gemm_reduced_precision_f16(false);
+        candle_core::cuda_backend::set_gemm_reduced_precision_bf16(false);
+    }
     let device = select_device(&args.device)?;
     let compute_type = parse_compute_type(&args.compute_type)?;
 
@@ -248,46 +275,95 @@ fn main() -> anyhow::Result<()> {
             .to_vec3::<f32>()?;
         let suff_vec = suffix_h.to_dtype(DType::F32)?.to_vec3::<f32>()?;
         let mut max_abs = 0.0_f32;
+        let mut dot = 0.0_f64;
+        let mut norm_a = 0.0_f64;
+        let mut norm_b = 0.0_f64;
+        let mut diff_sq = 0.0_f64;
+        let mut nan_full = 0usize;
+        let mut nan_suff = 0usize;
+        let mut inf_full = 0usize;
+        let mut inf_suff = 0usize;
         for ti in 0..s_len {
             for di in 0..full_tail[0][ti].len() {
-                max_abs = max_abs.max((suff_vec[0][ti][di] - full_tail[0][ti][di]).abs());
+                let a = full_tail[0][ti][di];
+                let b = suff_vec[0][ti][di];
+                if a.is_nan() {
+                    nan_full += 1;
+                } else if a.is_infinite() {
+                    inf_full += 1;
+                }
+                if b.is_nan() {
+                    nan_suff += 1;
+                } else if b.is_infinite() {
+                    inf_suff += 1;
+                }
+                if a.is_finite() && b.is_finite() {
+                    let d = (b - a).abs();
+                    if d > max_abs {
+                        max_abs = d;
+                    }
+                    let af = a as f64;
+                    let bf = b as f64;
+                    dot += af * bf;
+                    norm_a += af * af;
+                    norm_b += bf * bf;
+                    diff_sq += (bf - af) * (bf - af);
+                }
             }
         }
+        let cos_sim = if norm_a > 0.0 && norm_b > 0.0 {
+            dot / (norm_a.sqrt() * norm_b.sqrt())
+        } else {
+            0.0
+        };
+        let rel_err = if norm_a > 0.0 {
+            (diff_sq / norm_a).sqrt()
+        } else {
+            0.0
+        };
 
         // Benchmark uncached full (P+S), prefill (P), and cached suffix (S)
-        for _ in 0..args.warmup {
+        let warmup = args.warmup.max(1);
+        let iters = args.iters.max(1);
+        for _ in 0..warmup {
             let _ = engine.encode_block_causal_modernbert(&full_ids, p_len)?;
             let _ = engine.encode_prefix_modernbert(&prefix_ids)?;
             let _ = engine.encode_suffix_with_kv_modernbert(&suffix_ids, &kv)?;
             device.synchronize()?;
         }
-        let tf0 = Instant::now();
-        for _ in 0..args.iters {
+        let mut full_samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
             let _ = engine.encode_block_causal_modernbert(&full_ids, p_len)?;
             device.synchronize()?;
+            full_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
         }
-        let full_ms = tf0.elapsed().as_secs_f64() * 1000.0 / args.iters as f64;
+        let (full_ms, full_p50, full_p95) = summarize_ms(full_samples);
 
-        let tp0 = Instant::now();
-        for _ in 0..args.iters {
+        let mut prefill_samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
             let _ = engine.encode_prefix_modernbert(&prefix_ids)?;
             device.synchronize()?;
+            prefill_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
         }
-        let prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0 / args.iters as f64;
+        let (prefill_ms, _pf_p50, _pf_p95) = summarize_ms(prefill_samples);
 
-        let ts0 = Instant::now();
-        for _ in 0..args.iters {
+        let mut cached_samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t0 = Instant::now();
             let _ = engine.encode_suffix_with_kv_modernbert(&suffix_ids, &kv)?;
             device.synchronize()?;
+            cached_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
         }
-        let cached_ms = ts0.elapsed().as_secs_f64() * 1000.0 / args.iters as f64;
+        let (cached_ms, cached_p50, cached_p95) = summarize_ms(cached_samples);
         let kv_mb = kv.bytes as f64 / (1024.0 * 1024.0);
         println!(
             "=== v4.1 KV Cache Bench (P={p_len}, S={s_len}, kv_mb={kv_mb:.1} MB, dtype={:?}) ===",
             kv.dtype
         );
         println!(
-            "  uncached_full={full_ms:.2} ms | prefill={prefill_ms:.2} ms | cached_suffix={cached_ms:.2} ms | speedup={:.2}x | max_abs_diff={max_abs:.6}",
+            "  uncached_full={full_ms:.2} ms | prefill={prefill_ms:.2} ms | cached_suffix={cached_ms:.2} ms | speedup={:.2}x | max_abs_diff={max_abs:.6} | cos={cos_sim:.6} | rel_err={rel_err:.6} | nans=({nan_full},{nan_suff}) | infs=({inf_full},{inf_suff}) | full_p50={full_p50:.2} | full_p95={full_p95:.2} | kv_p50={cached_p50:.2} | kv_p95={cached_p95:.2}",
             full_ms / cached_ms.max(1e-6)
         );
         return Ok(());

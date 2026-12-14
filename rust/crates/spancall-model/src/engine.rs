@@ -799,6 +799,64 @@ impl SpanCallEngine {
         let h_full = Tensor::cat(&[&h_prefix, &h_suffix], 1)?.contiguous()?;
         Ok((h_full, false))
     }
+
+    /// Runs Step-1 encoding via `PrefixKvPool` (v4.1 prefix-causal ModernBERT) and scores `ToolHead`.
+    /// Returns `(Step1Output, h_full, cache_hit)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_step1_with_prefix_cache_and_hook<H: ModelHook>(
+        &self,
+        schema_digest: u64,
+        prefix_ids: &[u32],
+        suffix_ids: &[u32],
+        tool_positions: &[Vec<i64>],
+        cls_positions: Option<&[i64]>,
+        hook: &mut H,
+    ) -> Result<(Step1Output, Tensor, bool)> {
+        let t_enc = Instant::now();
+        let (h, cache_hit) =
+            self.encode_with_prefix_cache_modernbert(schema_digest, prefix_ids, suffix_ids)?;
+        if hook.sync_per_op() {
+            self.device.synchronize()?;
+        }
+        let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+
+        let t_heads = Instant::now();
+        let total_len = prefix_ids.len() + suffix_ids.len();
+        let row_lens = vec![total_len];
+        let tool_slices: Vec<&[i64]> = tool_positions.iter().map(|r| r.as_slice()).collect();
+        let default_cls;
+        let cls_slice: &[i64] = match cls_positions {
+            Some(cp) => cp,
+            None => {
+                default_cls = vec![0i64];
+                &default_cls
+            }
+        };
+        let total_t: usize = tool_slices.iter().map(|s| s.len()).sum();
+        let tool_logits = trace_op(
+            hook,
+            &self.device,
+            "step1",
+            None,
+            None,
+            OpKind::ToolHead,
+            vec![1, total_t],
+            "f32",
+            total_t * 4,
+            t_heads,
+            || self.tool_head.forward_flat(&h, &row_lens, &tool_slices, cls_slice),
+        )?;
+        let heads_ms = t_heads.elapsed().as_secs_f64() * 1000.0;
+        Ok((
+            Step1Output {
+                tool_logits,
+                enc_ms,
+                heads_ms,
+            },
+            h,
+            cache_hit,
+        ))
+    }
 }
 
 #[cfg(test)]

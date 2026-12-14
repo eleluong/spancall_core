@@ -1,5 +1,7 @@
 pub mod config;
 #[cfg(feature = "cuda")]
+pub mod cuda_fused;
+#[cfg(feature = "cuda")]
 pub mod cuda_int8;
 pub mod engine;
 pub mod heads;

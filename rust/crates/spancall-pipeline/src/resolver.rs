@@ -15,7 +15,8 @@ use crate::schema::{
     LeanCallResult, LeanParameterResolution, LeanResolveResult, ParameterSchema, ResolveOptions,
     ResolveRequest, ToolDefinition,
 };
-use crate::template::{build_input_multi, parse_date};
+use crate::schema_cache::hash_tool_catalog;
+use crate::template::{build_input_multi, build_input_prefix_causal, parse_date, SpanTemplateOutput};
 use crate::tokenizer::SpanTokenizer;
 
 #[derive(Debug, Error)]
@@ -185,38 +186,103 @@ impl RustResolver {
                 "failed to parse `now`; relative dates resolved against the fallback epoch"
             );
         }
-        let output1 = match trace_stage(
-            phook,
-            PipelineStage::TemplateRender,
-            req.tools.len(),
-            || build_input_multi(&req.tools, &req.utterance, &sel_recent, now_date),
-        ) {
-            Ok(o) => o,
-            Err(e) => {
-                let mut r = LeanResolveResult::abstain(format!("sanitize: {e}"), elapsed_ms(t0));
-                r.features.extend(ctx_feats);
-                return r;
+        let use_prefix_causal = self
+            .engine
+            .resolve_config
+            .template_mode
+            .as_deref()
+            .map(|m| m.eq_ignore_ascii_case("prefix_causal"))
+            .unwrap_or(false);
+
+        let mut pc_prefix_ids: Option<Vec<u32>> = None;
+        let mut pc_suffix_ids: Option<Vec<u32>> = None;
+        let output1_pc = if use_prefix_causal {
+            match trace_stage(
+                phook,
+                PipelineStage::TemplateRender,
+                req.tools.len(),
+                || build_input_prefix_causal(&req.tools, &req.utterance, &sel_recent, now_date),
+            ) {
+                Ok(o) => Some(o),
+                Err(e) => {
+                    let mut r =
+                        LeanResolveResult::abstain(format!("sanitize: {e}"), elapsed_ms(t0));
+                    r.features.extend(ctx_feats);
+                    return r;
+                }
             }
+        } else {
+            None
+        };
+        let output1_std = if !use_prefix_causal {
+            match trace_stage(
+                phook,
+                PipelineStage::TemplateRender,
+                req.tools.len(),
+                || build_input_multi(&req.tools, &req.utterance, &sel_recent, now_date),
+            ) {
+                Ok(o) => Some(o),
+                Err(e) => {
+                    let mut r =
+                        LeanResolveResult::abstain(format!("sanitize: {e}"), elapsed_ms(t0));
+                    r.features.extend(ctx_feats);
+                    return r;
+                }
+            }
+        } else {
+            None
+        };
+        let output1: &SpanTemplateOutput = match (&output1_pc, &output1_std) {
+            (Some(pc), _) => &pc.full,
+            (None, Some(std_o)) => std_o,
+            _ => unreachable!(),
         };
 
-        let (ids1, per_tok1, off1) = match trace_stage(
-            phook,
-            PipelineStage::Tokenize,
-            output1.text.len(),
-            || self.tokenizer.tokenize_legend(&output1, Some(max_seq_len)),
-        ) {
-            Ok(t) => t,
-            Err(e) => {
-                let is_ov = e.reason.starts_with("overflow");
-                let reason = if is_ov {
-                    format!("context_overflow: {e}")
-                } else {
-                    format!("sanitize: {e}")
-                };
-                let mut r = LeanResolveResult::abstain(reason, elapsed_ms(t0));
-                ctx_feats.insert("context_overflow_seq".into(), json!(is_ov));
-                r.features.extend(ctx_feats);
-                return r;
+        let (ids1, per_tok1, off1) = if let Some(ref pc) = output1_pc {
+            match trace_stage(
+                phook,
+                PipelineStage::Tokenize,
+                pc.full.text.len(),
+                || self.tokenizer.tokenize_prefix_causal(pc, Some(max_seq_len)),
+            ) {
+                Ok((p_ids, s_ids, ids, pt, off)) => {
+                    pc_prefix_ids = Some(p_ids);
+                    pc_suffix_ids = Some(s_ids);
+                    (ids, pt, off)
+                }
+                Err(e) => {
+                    let is_ov = e.reason.starts_with("overflow");
+                    let reason = if is_ov {
+                        format!("context_overflow: {e}")
+                    } else {
+                        format!("sanitize: {e}")
+                    };
+                    let mut r = LeanResolveResult::abstain(reason, elapsed_ms(t0));
+                    ctx_feats.insert("context_overflow_seq".into(), json!(is_ov));
+                    r.features.extend(ctx_feats);
+                    return r;
+                }
+            }
+        } else {
+            match trace_stage(
+                phook,
+                PipelineStage::Tokenize,
+                output1.text.len(),
+                || self.tokenizer.tokenize_legend(output1, Some(max_seq_len)),
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    let is_ov = e.reason.starts_with("overflow");
+                    let reason = if is_ov {
+                        format!("context_overflow: {e}")
+                    } else {
+                        format!("sanitize: {e}")
+                    };
+                    let mut r = LeanResolveResult::abstain(reason, elapsed_ms(t0));
+                    ctx_feats.insert("context_overflow_seq".into(), json!(is_ov));
+                    r.features.extend(ctx_feats);
+                    return r;
+                }
             }
         };
         if phook.is_enabled() {
@@ -251,12 +317,30 @@ impl RustResolver {
 
         let pre_ms = elapsed_ms(t0);
         let attn1 = vec![1u32; ids1.len()];
+        let schema_digest = if use_prefix_causal {
+            Some(hash_tool_catalog(&req.tools))
+        } else {
+            None
+        };
         let (step1, hidden_opt) = match trace_stage(
             phook,
             PipelineStage::Step1Infer,
             ids1.len(),
             || {
-                if use_single_pass {
+                if let (Some(digest), Some(p_ids), Some(s_ids)) =
+                    (schema_digest, pc_prefix_ids.as_deref(), pc_suffix_ids.as_deref())
+                {
+                    let (s, h, hit) = self.engine.forward_step1_with_prefix_cache_and_hook(
+                        digest,
+                        p_ids,
+                        s_ids,
+                        &[tool_positions],
+                        Some(&[0]),
+                        mhook,
+                    )?;
+                    ctx_feats.insert("kv_cache_hit".into(), json!(hit));
+                    Ok((s, if use_single_pass { Some(h) } else { None }))
+                } else if use_single_pass {
                     self.engine
                         .forward_step1_with_hidden_and_hook(
                             &[ids1.clone()],

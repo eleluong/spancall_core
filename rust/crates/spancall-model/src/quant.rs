@@ -435,7 +435,9 @@ impl QuantBundleContext {
             self.compute_type.output_dtype()
         };
         if let Some(i8_w) = self.try_read_int8_weight(&weight_key)? {
-            if !self.compute_type.is_int8() || self.device.is_metal() {
+            // Keep INT8 compact gather on CPU; on GPU (CUDA/Metal), expand to dense out_dt on load
+            // so embedding lookup stays 100% on-device with zero CPU roundtrips.
+            if !self.compute_type.is_int8() || !self.device.is_cpu() {
                 let w_t = i8_w.to_tensor(out_dt, &self.device)?;
                 return Ok(EmbeddingLayer::Dense(Embedding::new(w_t, hidden_size)));
             }
@@ -446,7 +448,7 @@ impl QuantBundleContext {
             }));
         }
         let emb = embedding(vocab_size, hidden_size, vb)?;
-        if self.compute_type.is_int8() && !self.device.is_metal() {
+        if self.compute_type.is_int8() && self.device.is_cpu() {
             let w_f32 = emb
                 .embeddings()
                 .to_device(&Device::Cpu)?

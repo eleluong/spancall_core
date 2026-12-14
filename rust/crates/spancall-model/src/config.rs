@@ -131,6 +131,8 @@ pub enum ComputeType {
     Int8Float32,
     Int8Float16,
     Int8BFloat16,
+    /// Expands INT8 weights to FP16 on load (no activation quantization); matches FP16 latency & accuracy.
+    Int8WeightOnly,
 }
 
 impl ComputeType {
@@ -143,6 +145,7 @@ impl ComputeType {
             Self::Int8Float32 => "int8_float32",
             Self::Int8Float16 => "int8_float16",
             Self::Int8BFloat16 => "int8_bfloat16",
+            Self::Int8WeightOnly => "int8_weight_only",
         }
     }
 
@@ -156,7 +159,7 @@ impl ComputeType {
     pub fn output_dtype(self) -> DType {
         match self {
             Self::Auto | Self::Float32 | Self::Int8Float32 => DType::F32,
-            Self::Float16 | Self::Int8Float16 => DType::F16,
+            Self::Float16 | Self::Int8Float16 | Self::Int8WeightOnly => DType::F16,
             Self::BFloat16 | Self::Int8BFloat16 => DType::BF16,
         }
     }
@@ -171,8 +174,9 @@ pub fn parse_compute_type(spec: &str) -> anyhow::Result<ComputeType> {
         "int8" | "int8_float32" | "int8_fp32" => Ok(ComputeType::Int8Float32),
         "int8_float16" | "int8_fp16" => Ok(ComputeType::Int8Float16),
         "int8_bfloat16" | "int8_bf16" => Ok(ComputeType::Int8BFloat16),
+        "int8_weight_only" | "int8_wo" | "int8_wo_fp16" => Ok(ComputeType::Int8WeightOnly),
         other => anyhow::bail!(
-            "Unsupported compute_type '{other}'; expected auto|float32|float16|bfloat16|int8_float32|int8_float16|int8_bfloat16"
+            "Unsupported compute_type '{other}'; expected auto|float32|float16|bfloat16|int8_float32|int8_float16|int8_bfloat16|int8_weight_only"
         ),
     }
 }
@@ -191,7 +195,8 @@ pub fn resolve_compute_type(
             ComputeType::Auto
             | ComputeType::Float16
             | ComputeType::Int8Float32
-            | ComputeType::Int8Float16 => ComputeType::Float16,
+            | ComputeType::Int8Float16
+            | ComputeType::Int8WeightOnly => ComputeType::Float16,
         };
     }
     if device.is_cuda() {
@@ -208,6 +213,7 @@ pub fn resolve_compute_type(
                     ComputeType::BFloat16
                 }
             }
+            ComputeType::Int8WeightOnly => ComputeType::Float16,
             ComputeType::Int8Float16 | ComputeType::Int8Float32 => {
                 if has_cuda_int8 {
                     ComputeType::Int8Float16
@@ -234,9 +240,10 @@ pub fn resolve_compute_type(
                 ComputeType::Float32
             }
         }
-        ComputeType::Int8Float32 | ComputeType::Int8Float16 | ComputeType::Int8BFloat16 => {
-            ComputeType::Int8Float32
-        }
+        ComputeType::Int8Float32
+        | ComputeType::Int8Float16
+        | ComputeType::Int8BFloat16
+        | ComputeType::Int8WeightOnly => ComputeType::Int8Float32,
         ComputeType::Float16 | ComputeType::BFloat16 => ComputeType::Float32,
         ComputeType::Float32 => ComputeType::Float32,
     }
