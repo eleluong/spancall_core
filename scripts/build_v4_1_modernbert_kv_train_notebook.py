@@ -161,39 +161,47 @@ _bf16_ok = _has_cuda and getattr(torch.cuda, "is_bf16_supported", lambda: False)
 
 if _has_cuda and _vram_gb <= 18.0:
     # NVIDIA T4 (15 GB usable, Turing SM 7.5): FP16 + GradScaler + gradient checkpointing
-    GPU_PROFILE            = "T4_15GB"
-    AMP_DTYPE              = "bf16" if _bf16_ok else "fp16"
-    GRADIENT_CHECKPOINTING = True
-    MAX_SEQ_LEN            = 4096
-    CONTEXT_BUDGET         = 2048
-    BATCH_SIZE             = 4
-    GRAD_ACCUM             = 4                  # effective batch size = 16
-    EVAL_BATCH_SIZE        = 4
+    # Length-bucketed MAX_TOKENS_PER_BATCH=4096 keeps VRAM flat (~8-9 GB) instead of spiking to 16 GB.
+    GPU_PROFILE               = "T4_15GB"
+    AMP_DTYPE                 = "bf16" if _bf16_ok else "fp16"
+    GRADIENT_CHECKPOINTING    = True
+    MAX_SEQ_LEN               = 4096
+    CONTEXT_BUDGET            = 2048
+    BATCH_SIZE                = 4
+    GRAD_ACCUM                = 4                  # effective batch size = 16
+    MAX_TOKENS_PER_BATCH      = 4096
+    EVAL_BATCH_SIZE           = 4
+    EVAL_MAX_TOKENS_PER_BATCH = 6144
 elif _has_cuda and _vram_gb <= 28.0:
     # NVIDIA L4 (24 GB)
-    GPU_PROFILE            = "L4_24GB"
-    AMP_DTYPE              = "bf16" if _bf16_ok else "fp16"
-    GRADIENT_CHECKPOINTING = False
-    MAX_SEQ_LEN            = 4096
-    CONTEXT_BUDGET         = 2048
-    BATCH_SIZE             = 4
-    GRAD_ACCUM             = 4
-    EVAL_BATCH_SIZE        = 4
+    GPU_PROFILE               = "L4_24GB"
+    AMP_DTYPE                 = "bf16" if _bf16_ok else "fp16"
+    GRADIENT_CHECKPOINTING    = False
+    MAX_SEQ_LEN               = 4096
+    CONTEXT_BUDGET            = 2048
+    BATCH_SIZE                = 8
+    GRAD_ACCUM                = 4
+    MAX_TOKENS_PER_BATCH      = 12288
+    EVAL_BATCH_SIZE           = 8
+    EVAL_MAX_TOKENS_PER_BATCH = 16384
 else:
     # A100 / H100 (40–80 GB) or CPU fallback
-    GPU_PROFILE            = "A100_PLUS" if _has_cuda else "CPU"
-    AMP_DTYPE              = ("bf16" if _bf16_ok else "fp16") if _has_cuda else "none"
-    GRADIENT_CHECKPOINTING = False
-    MAX_SEQ_LEN            = 8192
-    CONTEXT_BUDGET         = 4096
-    BATCH_SIZE             = 4
-    GRAD_ACCUM             = 4
-    EVAL_BATCH_SIZE        = 4
+    GPU_PROFILE               = "A100_PLUS" if _has_cuda else "CPU"
+    AMP_DTYPE                 = ("bf16" if _bf16_ok else "fp16") if _has_cuda else "none"
+    GRADIENT_CHECKPOINTING    = False
+    MAX_SEQ_LEN               = 8192
+    CONTEXT_BUDGET            = 4096
+    BATCH_SIZE                = 16
+    GRAD_ACCUM                = 4
+    MAX_TOKENS_PER_BATCH      = 16384
+    EVAL_BATCH_SIZE           = 16
+    EVAL_MAX_TOKENS_PER_BATCH = 32768
 
 print(
     f"Profile={GPU_PROFILE} (VRAM={_vram_gb:.1f} GB, bf16={_bf16_ok}) | "
     f"amp={AMP_DTYPE} | grad_ckpt={GRADIENT_CHECKPOINTING} | "
-    f"max_seq={MAX_SEQ_LEN} | bs={BATCH_SIZE}x{GRAD_ACCUM} (eval_bs={EVAL_BATCH_SIZE})"
+    f"max_seq={MAX_SEQ_LEN} | bs<={BATCH_SIZE}x{GRAD_ACCUM} | "
+    f"tok_cap={MAX_TOKENS_PER_BATCH} (eval_bs<={EVAL_BATCH_SIZE}, eval_tok_cap={EVAL_MAX_TOKENS_PER_BATCH})"
 )
 """
     ),
@@ -341,6 +349,8 @@ summary = train_v4_1_prefix_causal(
     epochs=EPOCHS,
     batch_size=BATCH_SIZE,
     grad_accum=GRAD_ACCUM,
+    max_tokens_per_batch=MAX_TOKENS_PER_BATCH,
+    eval_max_tokens_per_batch=EVAL_MAX_TOKENS_PER_BATCH,
     backbone_lr=BACKBONE_LR,
     head_lr=HEAD_LR,
     eval_every_steps=EVAL_EVERY_STEPS,
@@ -438,7 +448,19 @@ for src in DATA_SOURCES:
     ),
     _md("## 5b. Evaluate `v4` Bidirectional & `v4` Zero-Shot KV Baselines"),
     _code(
-        """def _eval_model(model, rows, *, kv_enc=None, pad_token_id=0, device=dev, batch_size=EVAL_BATCH_SIZE):
+        """from spancall.v4_1.train import make_token_budget_batches
+
+
+def _eval_model(
+    model,
+    rows,
+    *,
+    kv_enc=None,
+    pad_token_id=0,
+    device=dev,
+    batch_size=EVAL_BATCH_SIZE,
+    max_tokens_per_batch=EVAL_MAX_TOKENS_PER_BATCH,
+):
     collator = None if kv_enc is not None else LeanBatchCollate()
     _torch_amp = (
         torch.bfloat16
@@ -452,8 +474,12 @@ for src in DATA_SOURCES:
     )
     tool_ok = tool_tot = ptr_ok = ptr_tot = 0
     with torch.no_grad():
-        for i in range(0, len(rows), batch_size):
-            chunk = rows[i : i + batch_size]
+        for chunk in make_token_budget_batches(
+            rows,
+            batch_size=batch_size,
+            max_tokens_per_batch=max_tokens_per_batch,
+            shuffle=False,
+        ):
             if kv_enc is not None:
                 batch = collate_prefix_causal(chunk, pad_token_id=pad_token_id)
             else:
