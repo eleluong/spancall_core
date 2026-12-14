@@ -48,7 +48,7 @@ CELLS: List[Dict[str, Any]] = [
 
 Isolated v4.1 experiment (`exp/v4_1_kv_cache_aware_training` / `spancall.v4_1`):
 1. **Starts from v4 weights (`convoicon/spancall-lean-v4-modernbert-8k`)** — zero new special tokens, zero embedding resizing.
-2. **T4-Optimized 20% Data Pilot:** Auto-detects T4 (15 GB VRAM, SM 7.5) and enables FP16 + `GradScaler`, gradient checkpointing, `MAX_SEQ_LEN=2048`, and `BATCH_SIZE=1 x GRAD_ACCUM=16` (effective batch 16) while scaling up automatically on L4/A100.
+2. **T4-Optimized 20% Data Pilot:** Auto-detects T4 (15 GB VRAM, SM 7.5) and enables FP16 + `GradScaler`, gradient checkpointing, `MAX_SEQ_LEN=4096`, and `BATCH_SIZE=4 x GRAD_ACCUM=4` (effective batch 16) while scaling up automatically on L4/A100.
 3. **Prefix-Causal Layout (`spancall/v4_1/template_prefix_causal.py`):**
    - **Prefix (`0..P`, cached KV across requests/turns):** static tool/param schemas, `<|ctx_meta|>`, and `<|ctx_enum|>`.
    - **Suffix (`P..P+S`, uncached per-turn):** `<|ctx_time|>`, user `utterance`, `<|ctx_recent|>`, and suffix-side `<|tool|>`, `<|param|>`, `<|none|>` readout anchors.
@@ -161,15 +161,14 @@ _bf16_ok = _has_cuda and getattr(torch.cuda, "is_bf16_supported", lambda: False)
 
 if _has_cuda and _vram_gb <= 18.0:
     # NVIDIA T4 (15 GB usable, Turing SM 7.5): FP16 + GradScaler + gradient checkpointing
-    # bs=1 x grad_accum=16 keeps effective batch=16 while avoiding OOM spikes on 15 GB VRAM.
     GPU_PROFILE            = "T4_15GB"
     AMP_DTYPE              = "bf16" if _bf16_ok else "fp16"
     GRADIENT_CHECKPOINTING = True
-    MAX_SEQ_LEN            = 2048
-    CONTEXT_BUDGET         = 1024
-    BATCH_SIZE             = 1
-    GRAD_ACCUM             = 16                 # effective batch size = 16
-    EVAL_BATCH_SIZE        = 2
+    MAX_SEQ_LEN            = 4096
+    CONTEXT_BUDGET         = 2048
+    BATCH_SIZE             = 4
+    GRAD_ACCUM             = 4                  # effective batch size = 16
+    EVAL_BATCH_SIZE        = 4
 elif _has_cuda and _vram_gb <= 28.0:
     # NVIDIA L4 (24 GB)
     GPU_PROFILE            = "L4_24GB"
