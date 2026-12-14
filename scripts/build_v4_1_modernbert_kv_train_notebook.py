@@ -130,10 +130,12 @@ HF_DATASET_ID    = "convoicon/spancall"
 HF_DATASET_CFG   = "v4"
 DATA_SOURCES     = ["hermes", "xlam"]
 
-OUTPUT_DIR       = "results/v4_1_modernbert_kv"
-CANDLE_OUT_DIR   = "results/candle_v4_1_modernbert_kv_fp16"
-HF_REPO_ID       = "convoicon/spancall-lean-v4-1-modernbert-kv"
-PUSH_TO_HUB      = False
+OUTPUT_DIR          = "results/v4_1_modernbert_kv"
+CANDLE_OUT_DIR      = "results/candle_v4_1_modernbert_kv_fp16"
+CANDLE_INT8_OUT_DIR = "results/candle_v4_1_modernbert_kv_int8"
+HF_REPO_ID          = "convoicon/spancall-lean-v4-1-modernbert-kv"
+PUSH_TO_HUB      = True     # Push right after training (4c) & after Candle export (6b) for local testing
+HF_PUSH_PRIVATE  = True
 
 SEED             = 42
 DATA_FRACTION    = 0.20     # 20% data pilot to validate KV-cache-aware training theory
@@ -149,8 +151,14 @@ EVAL_EVERY_STEPS = 100
 LOG_EVERY_STEPS  = 25
 
 if PUSH_TO_HUB and not os.environ.get("HF_TOKEN"):
-    os.environ["HF_TOKEN"] = getpass("HF_TOKEN: ")
-print(f"Init checkpoint: {INIT_CHECKPOINT} -> {OUTPUT_DIR} (DATA_FRACTION={DATA_FRACTION})")
+    _tok = getpass("HF_TOKEN [Enter to skip Hub push]: ").strip()
+    if _tok:
+        os.environ["HF_TOKEN"] = _tok
+        os.environ["HUGGING_FACE_HUB_TOKEN"] = _tok
+    else:
+        PUSH_TO_HUB = False
+        print("No HF_TOKEN provided; set PUSH_TO_HUB=False.")
+print(f"Init checkpoint: {INIT_CHECKPOINT} -> {OUTPUT_DIR} (DATA_FRACTION={DATA_FRACTION}, PUSH_TO_HUB={PUSH_TO_HUB})")
 """
     ),
     _md("## 1b. Auto-Tune GPU Profile (15 GB T4 vs L4 vs A100)"),
@@ -173,17 +181,18 @@ if _has_cuda and _vram_gb <= 18.0:
     EVAL_BATCH_SIZE           = 4
     EVAL_MAX_TOKENS_PER_BATCH = 6144
 elif _has_cuda and _vram_gb <= 28.0:
-    # NVIDIA L4 (24 GB)
+    # NVIDIA L4 (22.0 GiB usable, Ada SM 8.9): 4D prefix-causal masks disable FlashAttn-2,
+    # so GRADIENT_CHECKPOINTING=True + MAX_TOKENS_PER_BATCH=8192 keeps peak VRAM ~10-12 GiB.
     GPU_PROFILE               = "L4_24GB"
     AMP_DTYPE                 = "bf16" if _bf16_ok else "fp16"
-    GRADIENT_CHECKPOINTING    = False
+    GRADIENT_CHECKPOINTING    = True
     MAX_SEQ_LEN               = 4096
     CONTEXT_BUDGET            = 2048
-    BATCH_SIZE                = 8
+    BATCH_SIZE                = 4
     GRAD_ACCUM                = 4
-    MAX_TOKENS_PER_BATCH      = 12288
-    EVAL_BATCH_SIZE           = 8
-    EVAL_MAX_TOKENS_PER_BATCH = 16384
+    MAX_TOKENS_PER_BATCH      = 8192
+    EVAL_BATCH_SIZE           = 4
+    EVAL_MAX_TOKENS_PER_BATCH = 8192
 else:
     # A100 / H100 (40–80 GB) or CPU fallback
     GPU_PROFILE               = "A100_PLUS" if _has_cuda else "CPU"
@@ -375,6 +384,24 @@ gc.collect()
 if torch.cuda.is_available():
     torch.cuda.empty_cache()
     print("CUDA cache cleared.")
+"""
+    ),
+    _md("## 4c. Push Trained Checkpoint to Hugging Face Hub (Before Testing)"),
+    _code(
+        """if PUSH_TO_HUB:
+    from huggingface_hub import HfApi
+    if not os.environ.get("HF_TOKEN"):
+        os.environ["HF_TOKEN"] = getpass("HF_TOKEN: ").strip()
+    api = HfApi(token=os.environ.get("HF_TOKEN"))
+    api.create_repo(HF_REPO_ID, private=HF_PUSH_PRIVATE, exist_ok=True)
+    api.upload_folder(
+        folder_path=OUTPUT_DIR,
+        repo_id=HF_REPO_ID,
+        commit_message="Upload v4.1 KV-cache-aware trained checkpoint (post-training)",
+    )
+    print(f"Uploaded checkpoint {OUTPUT_DIR} -> https://huggingface.co/{HF_REPO_ID} (private={HF_PUSH_PRIVATE})")
+else:
+    print("PUSH_TO_HUB=False; skipped post-training Hub upload.")
 """
     ),
     _md("## 5a. Load & Tensorize Aligned `eval_v4` Split (Bidirectional vs Prefix-Causal)"),
@@ -623,7 +650,8 @@ print("Saved post-training comparison ->", comp_path)
     ),
     _md("## 6a. Export Candle FP16 Bundle (`template_mode='prefix_causal'`) & Package `.tar.gz`"),
     _code(
-        """import tarfile
+        """import json
+import tarfile
 from spancall.infer.export import CandleBundleExporter
 
 CandleBundleExporter.from_hub_or_dir(
@@ -650,16 +678,65 @@ print(
 )
 """
     ),
-    _md("## 6b. Optional: Upload Trained Checkpoint to Hugging Face Hub"),
+    _md("## 6b. Export Candle INT8 Bundle (`backbone_dtype='int8'`, `template_mode='prefix_causal'`) & Package `.tar.gz`"),
+    _code(
+        """import json
+import tarfile
+from spancall.infer.export import CandleBundleExporter
+
+CandleBundleExporter.from_hub_or_dir(
+    OUTPUT_DIR,
+    CANDLE_INT8_OUT_DIR,
+    backbone_dtype="int8",
+)
+rc_int8_path = Path(CANDLE_INT8_OUT_DIR) / "resolve_config.json"
+rc_int8 = json.loads(rc_int8_path.read_text(encoding="utf-8"))
+rc_int8["template_mode"] = "prefix_causal"
+rc_int8["resolve_mode"] = "single_pass"
+rc_int8_path.write_text(json.dumps(rc_int8, indent=2), encoding="utf-8")
+
+int8_archive_path = Path(CANDLE_INT8_OUT_DIR).with_suffix(".tar.gz")
+with tarfile.open(int8_archive_path, "w:gz") as tar:
+    tar.add(CANDLE_INT8_OUT_DIR, arcname=Path(CANDLE_INT8_OUT_DIR).name)
+
+fp16_mb = (Path(CANDLE_OUT_DIR) / "model.safetensors").stat().st_size / (1024 * 1024)
+int8_mb = (Path(CANDLE_INT8_OUT_DIR) / "model.safetensors").stat().st_size / (1024 * 1024)
+print(
+    f"Exported v4.1 Candle INT8 bundle -> {CANDLE_INT8_OUT_DIR} "
+    f"(safetensors: {int8_mb:.1f} MB vs FP16 {fp16_mb:.1f} MB, {fp16_mb / max(int8_mb, 1e-6):.2f}x smaller)"
+)
+print(f"Packaged archive -> {int8_archive_path} ({int8_archive_path.stat().st_size / (1024 * 1024):.1f} MB)")
+"""
+    ),
+    _md("## 6c. Push Exported Candle Bundles (`fp16` + `int8`) & Eval Results to Hugging Face Hub"),
     _code(
         """if PUSH_TO_HUB:
     from huggingface_hub import HfApi
-    api = HfApi()
-    api.create_repo(HF_REPO_ID, exist_ok=True)
-    api.upload_folder(folder_path=OUTPUT_DIR, repo_id=HF_REPO_ID)
-    print(f"Uploaded {OUTPUT_DIR} -> https://huggingface.co/{HF_REPO_ID}")
+    api = HfApi(token=os.environ.get("HF_TOKEN"))
+    api.create_repo(HF_REPO_ID, private=HF_PUSH_PRIVATE, exist_ok=True)
+    api.upload_folder(
+        folder_path=CANDLE_OUT_DIR,
+        path_in_repo="candle_fp16",
+        repo_id=HF_REPO_ID,
+        commit_message="Upload v4.1 Candle FP16 bundle (template_mode=prefix_causal)",
+    )
+    api.upload_folder(
+        folder_path=CANDLE_INT8_OUT_DIR,
+        path_in_repo="candle_int8",
+        repo_id=HF_REPO_ID,
+        commit_message="Upload v4.1 Candle INT8 bundle (template_mode=prefix_causal)",
+    )
+    comp_path = Path(OUTPUT_DIR) / "post_train_comparison.json"
+    if comp_path.is_file():
+        api.upload_file(
+            path_or_fileobj=str(comp_path),
+            path_in_repo="post_train_comparison.json",
+            repo_id=HF_REPO_ID,
+            commit_message="Upload post-training 3-way comparison JSON",
+        )
+    print(f"Uploaded FP16 + INT8 Candle bundles & eval JSON -> https://huggingface.co/{HF_REPO_ID}")
 else:
-    print("PUSH_TO_HUB=False; skipped Hub upload.")
+    print("PUSH_TO_HUB=False; skipped Candle Hub upload.")
 """
     ),
     _md("## 7a. Install Rust Toolchain (`rustup`)"),
@@ -699,9 +776,15 @@ else:
     _code(
         """if RUN_RUST_VERIFY:
     print("Running cargo test -p spancall-model...")
-    subprocess.check_call([
-        CARGO, "test", "--manifest-path", "rust/Cargo.toml", "-p", "spancall-model",
-    ])
+    proc = subprocess.run(
+        [CARGO, "test", "--manifest-path", "rust/Cargo.toml", "-p", "spancall-model"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    print(proc.stdout[-4000:] if len(proc.stdout) > 4000 else proc.stdout)
+    if proc.returncode != 0:
+        raise RuntimeError(f"cargo test failed (exit={proc.returncode})")
 else:
     print("Skipped cargo test (RUN_RUST_VERIFY=False).")
 """
@@ -715,7 +798,7 @@ if RUN_RUST_VERIFY:
     _has_mps = getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available()
     if _has_cuda:
         rust_device = "cuda"
-        rust_compute_type = "bf16" if AMP_DTYPE == "bf16" else "fp16"
+        rust_compute_type = "fp16"  # matches exported candle_v4_1_modernbert_kv_fp16 bundle
         cargo_features = "cuda"
     elif _has_mps:
         rust_device = "metal"
@@ -731,7 +814,10 @@ if RUN_RUST_VERIFY:
         build_cmd.extend(["--features", cargo_features])
     print("Building spancall-bench:", " ".join(build_cmd))
     t_build = time.perf_counter()
-    subprocess.check_call(build_cmd)
+    proc = subprocess.run(build_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if proc.returncode != 0:
+        print(proc.stdout[-8000:] if len(proc.stdout) > 8000 else proc.stdout)
+        raise RuntimeError(f"cargo build failed (exit={proc.returncode})")
     bench_bin = Path("rust/target/release/spancall-bench")
     print(f"Built {bench_bin} in {time.perf_counter() - t_build:.1f}s (device={rust_device}, dtype={rust_compute_type})")
 else:
@@ -804,13 +890,12 @@ else:
     print("Skipped Python latency bench (RUN_RUST_VERIFY=False).")
 """
     ),
-    _md("## 7e. Benchmark Rust Candle v4.1 KV Cache & Print Rust-vs-Python Table"),
+    _md("## 7e. Benchmark Rust Candle FP16 (Non-KV vs KV Cache)"),
     _code(
-        """import json
-from scripts.compare_v4_vs_v4_1_rust import parse_bench_output
+        """from scripts.compare_v4_vs_v4_1_rust import parse_bench_output
 
+rust_fp16_rows = {}
 if RUN_RUST_VERIFY:
-    rust_rows = []
     for p_len in RUST_PREFIX_LENS:
         cmd = [
             str(bench_bin),
@@ -825,26 +910,93 @@ if RUN_RUST_VERIFY:
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
             raise RuntimeError(
-                f"spancall-bench failed (P={p_len}):\\nSTDOUT:\\n{proc.stdout}\\nSTDERR:\\n{proc.stderr}"
+                f"spancall-bench FP16 failed (P={p_len}):\\nSTDOUT:\\n{proc.stdout}\\nSTDERR:\\n{proc.stderr}"
             )
         row = parse_bench_output(proc.stdout + "\\n" + proc.stderr)
-        row["python_full_ms"] = py_bench_ms[p_len]
-        row["rust_kv_vs_python_speedup"] = py_bench_ms[p_len] / max(row["cached_suffix_ms"], 1e-6)
-        rust_rows.append(row)
-
-    print(f"\\n### Rust Candle ({rust_device}/{rust_compute_type}) vs Python PyTorch ({py_dev}/{AMP_DTYPE}) — v4.1 Trained Bundle\\n")
-    print(
-        "| P (prefix) | S (suffix) | KV MB | Python Full (ms) | Rust Uncached (ms) | "
-        "Rust Prefill (ms) | Rust KV Cached (ms) | Rust KV vs Rust | Rust KV vs Python | Rust KV Max Abs Diff |"
-    )
-    print("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
-    for r in rust_rows:
+        rust_fp16_rows[p_len] = row
         print(
-            f"| {r['prefix_len']} | {r['suffix_len']} | {r['kv_mb']:.1f} | "
-            f"{r['python_full_ms']:.2f} | {r['uncached_full_ms']:.2f} | "
-            f"{r['prefill_ms']:.2f} | {r['cached_suffix_ms']:.2f} | "
-            f"{r['speedup']:.2f}x | {r['rust_kv_vs_python_speedup']:.2f}x | {r['max_abs_diff']:.6f} |"
+            f"[Rust FP16] P={p_len:4d}, S={RUST_SUFFIX_LEN} | "
+            f"non_kv={row['uncached_full_ms']:.2f} ms | kv={row['cached_suffix_ms']:.2f} ms "
+            f"({row['speedup']:.2f}x) | kv_mb={row['kv_mb']:.1f} | diff={row['max_abs_diff']:.6f}"
         )
+else:
+    print("Skipped Rust FP16 bench (RUN_RUST_VERIFY=False).")
+"""
+    ),
+    _md("## 7f. Benchmark Rust Candle INT8 & Print 2×2 Matrix (Quantized vs Non-Quantized × KV vs Non-KV)"),
+    _code(
+        """import json
+
+rust_int8_rows = {}
+if RUN_RUST_VERIFY:
+    rust_int8_compute_type = "int8_float16" if rust_device in ("cuda", "metal") else "int8_float32"
+    for p_len in RUST_PREFIX_LENS:
+        cmd = [
+            str(bench_bin),
+            "--model-dir", CANDLE_INT8_OUT_DIR,
+            "--device", rust_device,
+            "--compute-type", rust_int8_compute_type,
+            "--kv-prefix-len", str(p_len),
+            "--kv-suffix-len", str(RUST_SUFFIX_LEN),
+            "--warmup", str(RUST_WARMUP),
+            "--iters", str(RUST_ITERS),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"spancall-bench INT8 failed (P={p_len}):\\nSTDOUT:\\n{proc.stdout}\\nSTDERR:\\n{proc.stderr}"
+            )
+        row = parse_bench_output(proc.stdout + "\\n" + proc.stderr)
+        rust_int8_rows[p_len] = row
+        print(
+            f"[Rust INT8] P={p_len:4d}, S={RUST_SUFFIX_LEN} | "
+            f"non_kv={row['uncached_full_ms']:.2f} ms | kv={row['cached_suffix_ms']:.2f} ms "
+            f"({row['speedup']:.2f}x) | kv_mb={row['kv_mb']:.1f} | diff={row['max_abs_diff']:.6f}"
+        )
+
+    print(
+        f"\\n### Concrete 2x2 Matrix: Quantized (INT8) vs Non-Quantized (FP16) x KV Cache vs Non-KV "
+        f"(Rust `{rust_device}` vs Python `{py_dev}/{AMP_DTYPE}`)\\n"
+    )
+    print(
+        "| P | S | Mode | Quantized | KV Cache | Latency (ms) | Prefill (ms) | "
+        "vs Python | vs FP16 Non-KV | KV MB | Max Abs Diff |"
+    )
+    print("|---:|---:|:---|:---:|:---:|---:|---:|---:|---:|---:|---:|")
+    matrix_rows = []
+    for p_len in RUST_PREFIX_LENS:
+        py_ms = py_bench_ms[p_len]
+        fp = rust_fp16_rows[p_len]
+        q8 = rust_int8_rows[p_len]
+        fp_non_kv = fp["uncached_full_ms"]
+        entries = [
+            ("Python PyTorch", "No (AMP)", "No",  py_ms,                 None,             1.0,                            py_ms / max(fp_non_kv, 1e-6), 0.0,         None),
+            ("Rust FP16",      "No (FP16)", "No",  fp["uncached_full_ms"], None,             py_ms / max(fp["uncached_full_ms"], 1e-6), 1.0,                 0.0,         None),
+            ("Rust FP16",      "No (FP16)", "Yes", fp["cached_suffix_ms"], fp["prefill_ms"], py_ms / max(fp["cached_suffix_ms"], 1e-6), fp_non_kv / max(fp["cached_suffix_ms"], 1e-6), fp["kv_mb"], fp["max_abs_diff"]),
+            ("Rust INT8",      "Yes (INT8)", "No", q8["uncached_full_ms"], None,             py_ms / max(q8["uncached_full_ms"], 1e-6), fp_non_kv / max(q8["uncached_full_ms"], 1e-6), 0.0,         None),
+            ("Rust INT8",      "Yes (INT8)", "Yes", q8["cached_suffix_ms"], q8["prefill_ms"], py_ms / max(q8["cached_suffix_ms"], 1e-6), fp_non_kv / max(q8["cached_suffix_ms"], 1e-6), q8["kv_mb"], q8["max_abs_diff"]),
+        ]
+        for mode, quant, kv_flag, lat, prefill, vs_py, vs_fp, kv_mb, diff in entries:
+            pf_s = f"{prefill:.2f}" if prefill is not None else "—"
+            kv_s = f"{kv_mb:.1f}" if kv_mb > 0 else "—"
+            df_s = f"{diff:.6f}" if diff is not None else "—"
+            print(
+                f"| {p_len} | {RUST_SUFFIX_LEN} | `{mode}` | {quant} | {kv_flag} | "
+                f"{lat:.2f} | {pf_s} | {vs_py:.2f}x | {vs_fp:.2f}x | {kv_s} | {df_s} |"
+            )
+            matrix_rows.append({
+                "prefix_len": p_len,
+                "suffix_len": RUST_SUFFIX_LEN,
+                "mode": mode,
+                "quantized": quant,
+                "kv_cache": kv_flag == "Yes",
+                "latency_ms": lat,
+                "prefill_ms": prefill,
+                "speedup_vs_python": vs_py,
+                "speedup_vs_fp16_non_kv": vs_fp,
+                "kv_mb": kv_mb,
+                "max_abs_diff": diff,
+            })
 
     rust_comp_path = Path(OUTPUT_DIR) / "rust_vs_python_comparison.json"
     rust_comp_path.write_text(
@@ -854,17 +1006,30 @@ if RUN_RUST_VERIFY:
                 "python_device": py_dev,
                 "python_amp": AMP_DTYPE,
                 "rust_device": rust_device,
-                "rust_compute_type": rust_compute_type,
-                "candle_dir": CANDLE_OUT_DIR,
-                "rows": rust_rows,
+                "rust_fp16_compute_type": rust_compute_type,
+                "rust_int8_compute_type": rust_int8_compute_type,
+                "candle_fp16_dir": CANDLE_OUT_DIR,
+                "candle_int8_dir": CANDLE_INT8_OUT_DIR,
+                "fp16_rows": list(rust_fp16_rows.values()),
+                "int8_rows": list(rust_int8_rows.values()),
+                "matrix": matrix_rows,
             },
             indent=2,
         ),
         encoding="utf-8",
     )
-    print("\\nSaved Rust-vs-Python comparison ->", rust_comp_path)
+    print("\\nSaved concrete 2x2 comparison ->", rust_comp_path)
+    if PUSH_TO_HUB and os.environ.get("HF_TOKEN"):
+        from huggingface_hub import HfApi
+        HfApi(token=os.environ.get("HF_TOKEN")).upload_file(
+            path_or_fileobj=str(rust_comp_path),
+            path_in_repo="rust_vs_python_comparison.json",
+            repo_id=HF_REPO_ID,
+            commit_message="Upload 2x2 Quantized/Non-Quantized x KV/Non-KV benchmark JSON",
+        )
+        print(f"Uploaded rust_vs_python_comparison.json -> https://huggingface.co/{HF_REPO_ID}")
 else:
-    print("Skipped Rust KV bench (RUN_RUST_VERIFY=False).")
+    print("Skipped Rust INT8 bench & 2x2 matrix (RUN_RUST_VERIFY=False).")
 """
     ),
 ]

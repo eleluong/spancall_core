@@ -187,13 +187,14 @@ impl Module for CudaInt8Linear {
         let n_i32 = n_dim as i32;
 
         unsafe {
-            self.stream
-                .launch_builder(&self.q_fn)
+            let mut q_launch = self.stream.launch_builder(&self.q_fn);
+            q_launch
                 .arg(x_slice)
                 .arg(&mut x_q)
                 .arg(&mut a_scales)
                 .arg(&m_i32)
-                .arg(&k_i32)
+                .arg(&k_i32);
+            q_launch
                 .launch(LaunchConfig {
                     grid_dim: (m_dim as u32, 1, 1),
                     block_dim: (256, 1, 1),
@@ -205,7 +206,7 @@ impl Module for CudaInt8Linear {
             // In column-major cuBLAS: C_col[N, M] = W_col[K, N]^T @ X_col[K, M]
             let alpha: i32 = 1;
             let beta: i32 = 0;
-            use cudarc::driver::DevicePtr;
+            use cudarc::driver::{DevicePtr, DevicePtrMut};
             let (w_ptr, _w_sync) = self.weight_i8.device_ptr(&self.stream);
             let (x_ptr, _x_sync) = x_q.device_ptr(&self.stream);
             let (y_ptr, _y_sync) = y_i32.device_ptr_mut(&self.stream);
@@ -240,8 +241,8 @@ impl Module for CudaInt8Linear {
             let blocks = total.div_ceil(threads);
             let has_bias: i32 = if self.bias.is_some() { 1 } else { 0 };
             let bias_ref = self.bias.as_ref().unwrap_or(&self.weight_scale);
-            self.stream
-                .launch_builder(&self.deq_fn)
+            let mut deq_launch = self.stream.launch_builder(&self.deq_fn);
+            deq_launch
                 .arg(&y_i32)
                 .arg(&a_scales)
                 .arg(&self.weight_scale)
@@ -249,7 +250,8 @@ impl Module for CudaInt8Linear {
                 .arg(&has_bias)
                 .arg(&mut out_f32)
                 .arg(&m_i32)
-                .arg(&n_i32)
+                .arg(&n_i32);
+            deq_launch
                 .launch(LaunchConfig {
                     grid_dim: (blocks, 1, 1),
                     block_dim: (threads, 1, 1),
