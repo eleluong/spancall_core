@@ -54,7 +54,7 @@ Isolated v4.1 experiment (`exp/v4_1_kv_cache_aware_training` / `spancall.v4_1`):
    - **Suffix (`P..P+S`, uncached per-turn):** `<|ctx_time|>`, user `utterance`, `<|ctx_recent|>`, and suffix-side `<|tool|>`, `<|param|>`, `<|none|>` readout anchors.
 4. **3-Way Python Accuracy Check, Candle FP16 Export & Rust-vs-Python Benchmark:** Compares `v4_bidir` vs `v4_zeroshot_kv` vs `v4_1_trained_kv`, exports a Candle FP16 bundle (`template_mode="prefix_causal"`), installs Rust (`rustup`), runs `cargo test -p spancall-model`, and benchmarks Rust Candle KV vs Python PyTorch right in Colab."""
     ),
-    _md("## 0. Pull `spancall_core` (`main`), Install Dependencies & Check GPU"),
+    _md("## 0a. Clone / Pull `spancall_core` (`main`)"),
     _code(
         """import os
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -88,23 +88,40 @@ if (PROJECT_ROOT / ".git").is_dir():
     subprocess.run(["git", "checkout", GIT_BRANCH], check=False)
     subprocess.run(["git", "pull", "origin", GIT_BRANCH], check=False)
 
-subprocess.check_call([
+print("PROJECT_ROOT:", PROJECT_ROOT)
+"""
+    ),
+    _md("## 0b. Install Python Dependencies"),
+    _code(
+        """subprocess.check_call([
     sys.executable, "-m", "pip", "install", "-q", "-e", ".[model,data,agent]",
     "transformers>=5.20", "datasets", "huggingface_hub", "tqdm", "safetensors",
 ])
-
-import torch
+print("Dependencies installed.")
+"""
+    ),
+    _md("## 0c. Check GPU, PyTorch & Transformers"),
+    _code(
+        """import torch
 import transformers
+
 if torch.cuda.is_available():
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
 print("Device:", "cuda" if torch.cuda.is_available() else "cpu")
 if torch.cuda.is_available():
-    print("GPU:", torch.cuda.get_device_name(0), "VRAM:", round(torch.cuda.get_device_properties(0).total_memory / 1024**3, 1), "GB")
+    print(
+        "GPU:",
+        torch.cuda.get_device_name(0),
+        "| VRAM:",
+        round(torch.cuda.get_device_properties(0).total_memory / 1024**3, 1),
+        "GB | bf16:",
+        getattr(torch.cuda, "is_bf16_supported", lambda: False)(),
+    )
 print("torch:", torch.__version__, "| transformers:", transformers.__version__)
 """
     ),
-    _md("## 1. Configure v4.1 Continual-Finetuning Run (T4 Auto-Tuned, `DATA_FRACTION=0.20`)"),
+    _md("## 1a. Configure Checkpoint, Dataset & Pilot Hyperparameters (`DATA_FRACTION=0.20`)"),
     _code(
         """from getpass import getpass
 
@@ -131,8 +148,14 @@ HEAD_LR          = 1e-4
 EVAL_EVERY_STEPS = 100
 LOG_EVERY_STEPS  = 25
 
-# Auto-tune precision, sequence budget, micro-batch, and gradient checkpointing for GPU tier
-_has_cuda = torch.cuda.is_available()
+if PUSH_TO_HUB and not os.environ.get("HF_TOKEN"):
+    os.environ["HF_TOKEN"] = getpass("HF_TOKEN: ")
+print(f"Init checkpoint: {INIT_CHECKPOINT} -> {OUTPUT_DIR} (DATA_FRACTION={DATA_FRACTION})")
+"""
+    ),
+    _md("## 1b. Auto-Tune GPU Profile (15 GB T4 vs L4 vs A100)"),
+    _code(
+        """_has_cuda = torch.cuda.is_available()
 _vram_gb = (torch.cuda.get_device_properties(0).total_memory / 1024**3) if _has_cuda else 0.0
 _bf16_ok = _has_cuda and getattr(torch.cuda, "is_bf16_supported", lambda: False)()
 
@@ -168,27 +191,19 @@ else:
     GRAD_ACCUM             = 4
     EVAL_BATCH_SIZE        = 4
 
-if PUSH_TO_HUB and not os.environ.get("HF_TOKEN"):
-    os.environ["HF_TOKEN"] = getpass("HF_TOKEN: ")
 print(
     f"Profile={GPU_PROFILE} (VRAM={_vram_gb:.1f} GB, bf16={_bf16_ok}) | "
     f"amp={AMP_DTYPE} | grad_ckpt={GRADIENT_CHECKPOINTING} | "
-    f"max_seq={MAX_SEQ_LEN} | bs={BATCH_SIZE}x{GRAD_ACCUM} (eval_bs={EVAL_BATCH_SIZE}) | "
-    f"DATA_FRACTION={DATA_FRACTION}"
+    f"max_seq={MAX_SEQ_LEN} | bs={BATCH_SIZE}x{GRAD_ACCUM} (eval_bs={EVAL_BATCH_SIZE})"
 )
-print(f"Init checkpoint: {INIT_CHECKPOINT} -> {OUTPUT_DIR}")
 """
     ),
-    _md("## 2. Load `convoicon/spancall` (`v4`) Splits & Verify Prefix-Causal Invariance"),
+    _md("## 2a. Load `convoicon/spancall` (`v4`) Train & Dev Splits"),
     _code(
         """import json
 import random
 from datasets import load_dataset
 from spancall.data.schema import UnifiedSample, hf_row_to_sample_dict
-from spancall.v4_1 import build_input_prefix_causal, ModernBertPrefixCausalEncoder
-from spancall.data.align import tooldef_to_template_tool
-from span_template.template import RecentRow
-from datetime import date
 
 train_by_source = {}
 dev_by_source = {}
@@ -204,16 +219,35 @@ for src in DATA_SOURCES:
     train_by_source[src] = [UnifiedSample.from_dict(hf_row_to_sample_dict(r)) for r in ds_tr]
     dev_by_source[src] = [UnifiedSample.from_dict(hf_row_to_sample_dict(r)) for r in ds_dv]
     print(f"{src:<8}: train={len(train_by_source[src]):6d} | dev={len(dev_by_source[src]):5d}")
-
-# Sanity-check prefix byte-invariance on a real sample
-s0 = train_by_source[DATA_SOURCES[0]][0]
-r1 = build_input_prefix_causal([tooldef_to_template_tool(t) for t in s0.tools], s0.utterance, now=date(2026, 12, 11))
-r2 = build_input_prefix_causal([tooldef_to_template_tool(t) for t in s0.tools], "Completely different utterance", recent_context=[RecentRow(key="user", value="u1")], now=date(2027, 1, 1))
-assert r1.prefix_text == r2.prefix_text
-print(f"Prefix invariance OK | prefix_chars={r1.prefix_char_end} | readout anchors={sum(1 for e in r1.suffix_entries() if e.segment == 'schema')}")
 """
     ),
-    _md("## 3. Tensorize with `spancall.v4_1.tensorize_prefix_causal_sample` (1:1 Hermes/xLAM Balance)"),
+    _md("## 2b. Sanity-Check Prefix Byte-Invariance on a Real Sample"),
+    _code(
+        """from datetime import date
+from span_template.template import RecentRow
+from spancall.data.align import tooldef_to_template_tool
+from spancall.v4_1 import build_input_prefix_causal
+
+s0 = train_by_source[DATA_SOURCES[0]][0]
+r1 = build_input_prefix_causal(
+    [tooldef_to_template_tool(t) for t in s0.tools],
+    s0.utterance,
+    now=date(2026, 12, 11),
+)
+r2 = build_input_prefix_causal(
+    [tooldef_to_template_tool(t) for t in s0.tools],
+    "Completely different utterance",
+    recent_context=[RecentRow(key="user", value="u1")],
+    now=date(2027, 1, 1),
+)
+assert r1.prefix_text == r2.prefix_text
+print(
+    f"Prefix invariance OK | prefix_chars={r1.prefix_char_end} | "
+    f"readout anchors={sum(1 for e in r1.suffix_entries() if e.segment == 'schema')}"
+)
+"""
+    ),
+    _md("## 3a. Load Tokenizer, Build `ToolPool`, & Create 1:1 Balanced Train Split"),
     _code(
         """from transformers import AutoTokenizer
 from span_template.sanitize import SPECIAL_MARKER_TOKENS
@@ -241,8 +275,12 @@ x_tr = train_by_source.get("xlam", [])
 target_n = max(len(h_tr), len(x_tr))
 balanced_train = _upsample(h_tr, target_n, SEED) + _upsample(x_tr, target_n, SEED + 7)
 random.Random(SEED).shuffle(balanced_train)
-
-train_stats = {}
+print(f"Tokenizer vocab={len(tok)} | ToolPool tools={len(pool.names)} | balanced_train={len(balanced_train)}")
+"""
+    ),
+    _md("## 3b. Tensorize `train_rows` (`tensorize_prefix_causal_sample`)"),
+    _code(
+        """train_stats = {}
 train_rows = []
 for idx, sample in enumerate(balanced_train):
     row = tensorize_prefix_causal_sample(
@@ -261,7 +299,18 @@ for idx, sample in enumerate(balanced_train):
     if row is not None and bool((row["pos_indices"] >= 0).any()):
         train_rows.append(row)
 
-dev_rows = []
+kept = max(1, len(train_rows))
+print(f"Tensorized train_rows={len(train_rows)} (from {len(balanced_train)})")
+print(
+    f"Mean prefix_tok={train_stats.get('prefix_tokens_sum', 0) / kept:.1f} | "
+    f"mean suffix_tok={train_stats.get('suffix_tokens_sum', 0) / kept:.1f} | "
+    f"dropped_over_length={train_stats.get('dropped_over_length', 0)}"
+)
+"""
+    ),
+    _md("## 3c. Tensorize `dev_rows`"),
+    _code(
+        """dev_rows = []
 for src, samples in dev_by_source.items():
     for sample in samples:
         row = tensorize_prefix_causal_sample(
@@ -278,19 +327,12 @@ for src, samples in dev_by_source.items():
         if row is not None:
             dev_rows.append(row)
 
-kept = max(1, len(train_rows))
-print(f"Tensorized train_rows={len(train_rows)} | dev_rows={len(dev_rows)}")
-print(
-    f"Mean prefix_tok={train_stats.get('prefix_tokens_sum', 0) / kept:.1f} | "
-    f"mean suffix_tok={train_stats.get('suffix_tokens_sum', 0) / kept:.1f} | "
-    f"dropped_over_length={train_stats.get('dropped_over_length', 0)}"
-)
+print(f"Tensorized dev_rows={len(dev_rows)}")
 """
     ),
-    _md("## 4. Continual Finetuning (`train_v4_1_prefix_causal`)"),
+    _md("## 4a. Run Continual Finetuning (`train_v4_1_prefix_causal`)"),
     _code(
-        """import gc
-from spancall.v4_1 import train_v4_1_prefix_causal
+        """from spancall.v4_1 import train_v4_1_prefix_causal
 
 summary = train_v4_1_prefix_causal(
     checkpoint_source=INIT_CHECKPOINT,
@@ -310,12 +352,23 @@ summary = train_v4_1_prefix_causal(
     seed=SEED,
 )
 print("Training finished:", {k: v for k, v in summary.items() if k != "history"})
+"""
+    ),
+    _md("## 4b. Inspect Saved Checkpoint & Free Training VRAM"),
+    _code(
+        """import gc
+
+out_files = sorted(p.name for p in Path(OUTPUT_DIR).iterdir()) if Path(OUTPUT_DIR).is_dir() else []
+print("Saved files in", OUTPUT_DIR, ":", out_files)
+print("Dev history:", summary.get("history", []))
+
 gc.collect()
 if torch.cuda.is_available():
     torch.cuda.empty_cache()
+    print("CUDA cache cleared.")
 """
     ),
-    _md("## 5. Post-Training Comparison: `v4` Bidirectional vs `v4` Zero-Shot KV vs `v4.1` Trained KV"),
+    _md("## 5a. Load & Tensorize Aligned `eval_v4` Split (Bidirectional vs Prefix-Causal)"),
     _code(
         """import contextlib
 import gc
@@ -382,9 +435,11 @@ for src in DATA_SOURCES:
     v4_rows_by_src[src] = r_v4
     v4_1_rows_by_src[src] = r_v4_1
     print(f"Aligned {src}_eval rows: {len(r_v4)}")
-
-
-def _eval_model(model, rows, *, kv_enc=None, pad_token_id=0, device=dev, batch_size=EVAL_BATCH_SIZE):
+"""
+    ),
+    _md("## 5b. Evaluate `v4` Bidirectional & `v4` Zero-Shot KV Baselines"),
+    _code(
+        """def _eval_model(model, rows, *, kv_enc=None, pad_token_id=0, device=dev, batch_size=EVAL_BATCH_SIZE):
     collator = None if kv_enc is not None else LeanBatchCollate()
     _torch_amp = (
         torch.bfloat16
@@ -473,13 +528,21 @@ for src in DATA_SOURCES:
     comparison["v4_zeroshot_kv"][src] = _eval_model(
         init_model, v4_1_rows_by_src[src], kv_enc=init_kv_enc, pad_token_id=pad_id, device=dev
     )
+    b, z = comparison["v4_bidir"][src], comparison["v4_zeroshot_kv"][src]
+    print(
+        f"[{src}] v4_bidir H1={b['h1_acc']*100:.2f}% H3={b['h3_acc']*100:.2f}% | "
+        f"v4_zeroshot_kv H1={z['h1_acc']*100:.2f}% H3={z['h3_acc']*100:.2f}%"
+    )
 
 del init_model, init_kv_enc
 gc.collect()
 if torch.cuda.is_available():
     torch.cuda.empty_cache()
-
-trained_model, trained_kv_enc, _, _ = load_v4_for_prefix_causal_finetune(OUTPUT_DIR, device=dev)
+"""
+    ),
+    _md("## 5c. Evaluate `v4.1` Trained KV & Print 3-Way Comparison Table"),
+    _code(
+        """trained_model, trained_kv_enc, _, _ = load_v4_for_prefix_causal_finetune(OUTPUT_DIR, device=dev)
 trained_model.eval()
 trained_kv_enc.eval()
 for src in DATA_SOURCES:
@@ -488,7 +551,7 @@ for src in DATA_SOURCES:
     )
 
 for k in comparison:
-    comparison[k]["overall"] = _agg_overall(comparison[k])
+    comparison[k]["overall"] = _agg_overall({s: comparison[k][s] for s in DATA_SOURCES})
 
 print("\\n### Post-Training Accuracy Comparison (Held-Out `eval_v4`)\\n")
 print("| Split | System | H1 tool_acc | H3 param_top1 | H1 delta vs v4_bidir | H3 delta vs v4_bidir | H3 delta vs zeroshot_kv |")
@@ -505,8 +568,11 @@ for sp in [*DATA_SOURCES, "overall"]:
             f"| {sp} | `{name}` | {m['h1_acc']*100:.2f}% | {m['h3_acc']*100:.2f}% | "
             f"{dh1:+.2f} pp | {dh3:+.2f} pp | {dz3:+.2f} pp |"
         )
-
-# 3-sample Prefix-Invariance Check: mutating suffix [p:] must leave prefix hidden states [0:p] identical
+"""
+    ),
+    _md("## 5d. Verify Prefix Invariance (`0.0` Drift) & Save `post_train_comparison.json`"),
+    _code(
+        """# Mutating suffix [p:] must leave prefix hidden states [0:p] bitwise identical
 probe_rows = [r for src in DATA_SOURCES for r in v4_1_rows_by_src[src]][:3]
 max_drifts = []
 with torch.no_grad():
@@ -522,7 +588,7 @@ with torch.no_grad():
         h1 = trained_kv_enc(ids1, attn1, plens).float()
         h2 = trained_kv_enc(ids2, attn1, plens).float()
         max_drifts.append(float((h1[:, :p, :] - h2[:, :p, :]).abs().max().item()))
-print(f"\\nPrefix-Invariance Check (3 samples): max_abs_diff = {max(max_drifts or [0.0]):.3e}")
+print(f"Prefix-Invariance Check (3 samples): max_abs_diff = {max(max_drifts or [0.0]):.3e}")
 
 comparison["prefix_invariance_max_abs_diff"] = max(max_drifts or [0.0])
 comp_path = Path(OUTPUT_DIR) / "post_train_comparison.json"
@@ -530,15 +596,15 @@ comp_path.write_text(json.dumps(comparison, indent=2), encoding="utf-8")
 print("Saved post-training comparison ->", comp_path)
 """
     ),
-    _md("## 6. Export Candle FP16 Bundle (`template_mode='prefix_causal'`) & Optional Hub Push"),
+    _md("## 6a. Export Candle FP16 Bundle (`template_mode='prefix_causal'`) & Package `.tar.gz`"),
     _code(
-        """from spancall.infer.export import export_candle_bundle
+        """import tarfile
+from spancall.infer.export import CandleBundleExporter
 
-export_candle_bundle(
+CandleBundleExporter.from_hub_or_dir(
     OUTPUT_DIR,
     CANDLE_OUT_DIR,
     backbone_dtype="fp16",
-    verify_parity=False,
 )
 rc_path = Path(CANDLE_OUT_DIR) / "resolve_config.json"
 rc = json.loads(rc_path.read_text(encoding="utf-8"))
@@ -547,7 +613,6 @@ rc["resolve_mode"] = "single_pass"
 rc_path.write_text(json.dumps(rc, indent=2), encoding="utf-8")
 print("Exported v4.1 Candle FP16 bundle ->", CANDLE_OUT_DIR)
 
-import tarfile
 archive_path = Path(CANDLE_OUT_DIR).with_suffix(".tar.gz")
 with tarfile.open(archive_path, "w:gz") as tar:
     tar.add(CANDLE_OUT_DIR, arcname=Path(CANDLE_OUT_DIR).name)
@@ -558,23 +623,24 @@ print(
     f"  tar -xzf {archive_path.name} -C results && "
     f".venv/bin/python scripts/compare_v4_vs_v4_1_rust.py --v4-1-dir {CANDLE_OUT_DIR}"
 )
-
-if PUSH_TO_HUB:
+"""
+    ),
+    _md("## 6b. Optional: Upload Trained Checkpoint to Hugging Face Hub"),
+    _code(
+        """if PUSH_TO_HUB:
     from huggingface_hub import HfApi
     api = HfApi()
     api.create_repo(HF_REPO_ID, exist_ok=True)
     api.upload_folder(folder_path=OUTPUT_DIR, repo_id=HF_REPO_ID)
     print(f"Uploaded {OUTPUT_DIR} -> https://huggingface.co/{HF_REPO_ID}")
+else:
+    print("PUSH_TO_HUB=False; skipped Hub upload.")
 """
     ),
-    _md("## 7. Install Rust, Test `spancall-model`, & Compare Rust Candle KV vs Python PyTorch"),
+    _md("## 7a. Install Rust Toolchain (`rustup`)"),
     _code(
-        """import gc
-import shutil
-import statistics
+        """import shutil
 import subprocess
-import time
-from scripts.compare_v4_vs_v4_1_rust import parse_bench_output
 
 RUN_RUST_VERIFY = True
 RUST_PREFIX_LENS = [256, 512, 1024, 2048]
@@ -583,7 +649,6 @@ RUST_WARMUP = 2
 RUST_ITERS = 5
 
 if RUN_RUST_VERIFY:
-    # 7a. Install Rust toolchain via rustup if missing
     cargo_bin_dir = Path.home() / ".cargo" / "bin"
     if cargo_bin_dir.is_dir() and str(cargo_bin_dir) not in os.environ.get("PATH", ""):
         os.environ["PATH"] = f"{cargo_bin_dir}:{os.environ.get('PATH', '')}"
@@ -600,8 +665,27 @@ if RUN_RUST_VERIFY:
     assert CARGO is not None, "cargo still not found on PATH after rustup install"
     print("rustc:", subprocess.check_output(["rustc", "--version"], text=True).strip())
     print("cargo:", subprocess.check_output([CARGO, "--version"], text=True).strip())
+else:
+    CARGO = None
+    print("Skipped Rust install (RUN_RUST_VERIFY=False).")
+"""
+    ),
+    _md("## 7b. Run Rust `spancall-model` Unit Tests (`cargo test`)"),
+    _code(
+        """if RUN_RUST_VERIFY:
+    print("Running cargo test -p spancall-model...")
+    subprocess.check_call([
+        CARGO, "test", "--manifest-path", "rust/Cargo.toml", "-p", "spancall-model",
+    ])
+else:
+    print("Skipped cargo test (RUN_RUST_VERIFY=False).")
+"""
+    ),
+    _md("## 7c. Build `spancall-bench` (`--release --features cuda/metal`)"),
+    _code(
+        """import time
 
-    # 7b. Select Rust backend & build spancall-bench + run spancall-model unit tests
+if RUN_RUST_VERIFY:
     _has_cuda = torch.cuda.is_available()
     _has_mps = getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available()
     if _has_cuda:
@@ -617,21 +701,29 @@ if RUN_RUST_VERIFY:
         rust_compute_type = "fp32"
         cargo_features = ""
 
-    print(f"\\nRunning Rust unit tests (spancall-model, features={cargo_features or 'none'})...")
-    subprocess.check_call([
-        CARGO, "test", "--manifest-path", "rust/Cargo.toml", "-p", "spancall-model",
-    ])
-
     build_cmd = [CARGO, "build", "--manifest-path", "rust/Cargo.toml", "--release", "-p", "spancall-bench"]
     if cargo_features:
         build_cmd.extend(["--features", cargo_features])
-    print("\\nBuilding spancall-bench:", " ".join(build_cmd))
+    print("Building spancall-bench:", " ".join(build_cmd))
     t_build = time.perf_counter()
     subprocess.check_call(build_cmd)
-    print(f"Built spancall-bench in {time.perf_counter() - t_build:.1f}s")
     bench_bin = Path("rust/target/release/spancall-bench")
+    print(f"Built {bench_bin} in {time.perf_counter() - t_build:.1f}s (device={rust_device}, dtype={rust_compute_type})")
+else:
+    print("Skipped cargo build (RUN_RUST_VERIFY=False).")
+"""
+    ),
+    _md("## 7d. Benchmark Python PyTorch v4.1 (GPU FP16/BF16) & Free VRAM"),
+    _code(
+        """import contextlib
+import gc
+import statistics
+import time
 
-    # 7c. Benchmark Python PyTorch v4.1 (uncached full forward) on identical (P, S) inputs
+py_bench_ms = {}
+if RUN_RUST_VERIFY:
+    _has_cuda = torch.cuda.is_available()
+    _has_mps = getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available()
     py_dev = "cuda" if _has_cuda else ("mps" if _has_mps else "cpu")
     py_amp = (
         torch.bfloat16
@@ -649,7 +741,6 @@ if RUN_RUST_VERIFY:
         trained_model.eval()
         trained_kv_enc.eval()
 
-    py_bench_ms = {}
     with torch.no_grad():
         for p_len in RUST_PREFIX_LENS:
             s_len = RUST_SUFFIX_LEN
@@ -674,6 +765,7 @@ if RUN_RUST_VERIFY:
                     torch.cuda.synchronize()
                 times.append((time.perf_counter() - t0) * 1000.0)
             py_bench_ms[p_len] = statistics.mean(times)
+            print(f"[Python {py_dev}/{AMP_DTYPE}] P={p_len:4d}, S={s_len} -> {py_bench_ms[p_len]:.2f} ms")
 
     # Free PyTorch VRAM so Rust Candle gets the full 15 GB T4 GPU
     if "trained_model" in globals():
@@ -683,8 +775,16 @@ if RUN_RUST_VERIFY:
     gc.collect()
     if _has_cuda:
         torch.cuda.empty_cache()
+else:
+    print("Skipped Python latency bench (RUN_RUST_VERIFY=False).")
+"""
+    ),
+    _md("## 7e. Benchmark Rust Candle v4.1 KV Cache & Print Rust-vs-Python Table"),
+    _code(
+        """import json
+from scripts.compare_v4_vs_v4_1_rust import parse_bench_output
 
-    # 7d. Benchmark Rust Candle v4.1 (uncached full, prefill, cached suffix + parity diff)
+if RUN_RUST_VERIFY:
     rust_rows = []
     for p_len in RUST_PREFIX_LENS:
         cmd = [
@@ -707,7 +807,6 @@ if RUN_RUST_VERIFY:
         row["rust_kv_vs_python_speedup"] = py_bench_ms[p_len] / max(row["cached_suffix_ms"], 1e-6)
         rust_rows.append(row)
 
-    # 7e. Print side-by-side Rust vs Python table and save JSON artifact
     print(f"\\n### Rust Candle ({rust_device}/{rust_compute_type}) vs Python PyTorch ({py_dev}/{AMP_DTYPE}) — v4.1 Trained Bundle\\n")
     print(
         "| P (prefix) | S (suffix) | KV MB | Python Full (ms) | Rust Uncached (ms) | "
@@ -740,7 +839,7 @@ if RUN_RUST_VERIFY:
     )
     print("\\nSaved Rust-vs-Python comparison ->", rust_comp_path)
 else:
-    print("Skipped Rust verification (RUN_RUST_VERIFY=False).")
+    print("Skipped Rust KV bench (RUN_RUST_VERIFY=False).")
 """
     ),
 ]
