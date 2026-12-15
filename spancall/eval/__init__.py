@@ -1,7 +1,5 @@
 """Evaluation subpackage for SpanCall."""
 
-from spancall.eval.cost import CostMetrics, CostModel
-from spancall.eval.toolcall import BaseToolCallEvaluator, ToolCallMetrics
 from spancall.eval.agentic import (
     AgentMetrics,
     BaseAgentEvaluator,
@@ -9,6 +7,8 @@ from spancall.eval.agentic import (
     aggregate_metrics,
 )
 from spancall.eval.compare import ComparativeEvaluator, ComparativeStudyResult
+from spancall.eval.cost import CostMetrics, CostModel
+from spancall.eval.toolcall import BaseToolCallEvaluator, ToolCallMetrics
 
 __all__ = [
     "AgentMetrics",

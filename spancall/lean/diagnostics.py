@@ -110,9 +110,9 @@ _COUNTER_DEFAULTS: Dict[str, int] = {
 
 #: Where a predicted char span landed relative to the user's utterance.
 REGION_IN_UTTERANCE = "in_utterance"
-REGION_BEFORE_UTTERANCE = "before_utterance"   # schema/anchor/ctx block
-REGION_AFTER_UTTERANCE = "after_utterance"     # recent rows rendered after
-REGION_NO_UTTERANCE = "no_utterance_entry"     # render carried no utterance slice
+REGION_BEFORE_UTTERANCE = "before_utterance"  # schema/anchor/ctx block
+REGION_AFTER_UTTERANCE = "after_utterance"  # recent rows rendered after
+REGION_NO_UTTERANCE = "no_utterance_entry"  # render carried no utterance slice
 REGION_NO_SPAN = "no_span"
 
 #: Confidence bucket upper bounds. A pointer that outputs ~0.015 everywhere
@@ -260,7 +260,6 @@ def render_for_sample(
     from datetime import date
 
     from span_template.template import RecentRow, build_input_multi
-
     from spancall.data.align import tooldef_to_template_tool
 
     if not sample.ground_truth_calls or not sample.tools:
@@ -270,7 +269,9 @@ def render_for_sample(
         None,
     )
     if gt_tool is None:
-        raise ValueError(f"GT tool {sample.ground_truth_calls[0].tool_name!r} not among sample.tools")
+        raise ValueError(
+            f"GT tool {sample.ground_truth_calls[0].tool_name!r} not among sample.tools"
+        )
 
     recent = [
         RecentRow(
@@ -435,7 +436,11 @@ def audit_gt_offsets(
             continue
         rendered += 1
         utt_entry = _find_utterance_entry(output)
-        utt_value = str(utt_entry.value) if utt_entry is not None and isinstance(utt_entry.value, str) else ""
+        utt_value = (
+            str(utt_entry.value)
+            if utt_entry is not None and isinstance(utt_entry.value, str)
+            else ""
+        )
 
         for pname, target in span_targets:
             ttype = str(getattr(target, "target_type", "") or "?")
@@ -560,9 +565,7 @@ def audit_gt_offsets(
     # expected to fall outside the utterance by construction.
     utt_stats = by_target_type.get("utterance_span") or {}
     utt_valid = int(utt_stats.get("valid", 0))
-    utt_stale = int(utt_stats.get("stale_recoverable", 0)) + int(
-        utt_stats.get("stale_lost", 0)
-    )
+    utt_stale = int(utt_stats.get("stale_recoverable", 0)) + int(utt_stats.get("stale_lost", 0))
     utt_unresolvable = int(utt_stats.get("unresolvable", 0))
     utt_total = utt_valid + utt_stale
     metrics: Dict[str, Any] = {
@@ -584,9 +587,7 @@ def audit_gt_offsets(
         "span_stale_recoverable_in_utterance": stats["stale_recoverable_in_utterance"],
         "span_stale_lost": stats["stale_lost"],
         "span_valid_rate": _round(_ratio(stats["valid"], usable)),
-        "span_stale_rate": _round(
-            _ratio(stats["stale_recoverable"] + stats["stale_lost"], usable)
-        ),
+        "span_stale_rate": _round(_ratio(stats["stale_recoverable"] + stats["stale_lost"], usable)),
         # --- v2 render-invariance accounting ---------------------------------
         # ``span_with_rel_pair`` / ``span_without_rel_pair`` split the population
         # by label generation. A v2 file must be ~100% rel; a v1 file is 0%, so
@@ -682,7 +683,9 @@ def analyze_predictions(
     src_stats: Dict[str, Dict[str, int]] = defaultdict(
         lambda: {"n": 0, "correct": 0, "wrong": 0, "absent": 0}
     )
-    gt_type_stats: Dict[str, Dict[str, int]] = defaultdict(lambda: {"n": 0, "correct": 0, "wrong": 0})
+    gt_type_stats: Dict[str, Dict[str, int]] = defaultdict(
+        lambda: {"n": 0, "correct": 0, "wrong": 0}
+    )
     region_stats: Dict[str, Dict[str, int]] = defaultdict(lambda: {"correct": 0, "wrong": 0})
     conf_correct: List[float] = []
     conf_wrong: List[float] = []
@@ -706,9 +709,7 @@ def analyze_predictions(
             if sample is None:
                 counts["unjoined"] += 1
                 if len(examples["unjoined"]) < max_examples:
-                    examples["unjoined"].append(
-                        f"{sid}: not present in split {split_name!r}"
-                    )
+                    examples["unjoined"].append(f"{sid}: not present in split {split_name!r}")
                 continue
         elif idx < len(by_index):
             sample = by_index[idx]
@@ -834,7 +835,11 @@ def analyze_predictions(
             else:
                 conf_wrong.append(conf)
                 counts["wrong"] += 1
-                if len(examples["wrong_with_repeat"]) < max_examples and len(set(present_vals)) == 1 and len(present_vals) >= 2:
+                if (
+                    len(examples["wrong_with_repeat"]) < max_examples
+                    and len(set(present_vals)) == 1
+                    and len(present_vals) >= 2
+                ):
                     examples["wrong_with_repeat"].append(
                         f"{sample.sample_id}:{pname} pred={detail.get('value')!r} gt={gt_val!r} "
                         f"src={src} span={detail.get('char_span')} conf={conf:.3f}"
@@ -913,39 +918,59 @@ def _report_offsets(d: Dict[str, Any]) -> None:
     print("=" * 96)
     print(f"GT SPAN VALIDITY AUDIT — {d['split']}  [render={d['render_mode']}]")
     print("=" * 96)
-    print(f"  samples read/rendered : {d['samples_read']} / {d['samples_rendered']}"
-          f"  (render failures={d['render_failed']})")
-    print(f"    of the read: call-0 had span targets={d.get('samples_with_span_targets', 0)},"
-          f" no span targets={d.get('samples_without_span_targets', 0)},"
-          f" no GT/tools={d.get('samples_without_gt_or_tools', 0)}")
+    print(
+        f"  samples read/rendered : {d['samples_read']} / {d['samples_rendered']}"
+        f"  (render failures={d['render_failed']})"
+    )
+    print(
+        f"    of the read: call-0 had span targets={d.get('samples_with_span_targets', 0)},"
+        f" no span targets={d.get('samples_without_span_targets', 0)},"
+        f" no GT/tools={d.get('samples_without_gt_or_tools', 0)}"
+    )
     print(f"  spannable GT targets  : {d['span_targets']}")
-    print(f"  span still VALID      : {d['span_valid']}  ({_fmt(d['span_valid_rate'], 4)} of all targets)")
+    print(
+        f"  span still VALID      : {d['span_valid']}  ({_fmt(d['span_valid_rate'], 4)} of all targets)"
+    )
     print(f"  span STALE (value still findable)        : {d['span_stale_recoverable']}")
     print(f"  span STALE (value lost / non-utterance)  : {d['span_stale_lost']}")
     print(f"  => stale rate         : {_fmt(d['span_stale_rate'], 4)}")
-    print(f"  => UTTERANCE_SPAN valid rate: {_fmt(d.get('utterance_span_valid_rate'), 4)}"
-          "   <- the number that governs the pointer head")
+    print(
+        f"  => UTTERANCE_SPAN valid rate: {_fmt(d.get('utterance_span_valid_rate'), 4)}"
+        "   <- the number that governs the pointer head"
+    )
     if "utterance_span_targets" in d:
         # The acceptance gate. ``span_stale_rate`` above counts context targets
         # (recent_ctx / time_ctx / enum_ctx / boolean_ctx), which are resolved by
         # ``canonical_value`` in tensorize and are *expected* to sit outside the
         # utterance, so it is not a defect rate on a multi-tool split.
-        print(f"  => UTTERANCE_SPAN stale rate: {_fmt(d.get('utterance_span_stale_rate'), 4)}"
-              f"   over {d.get('utterance_span_targets')} utterance targets"
-              "   <- v2 ACCEPTANCE GATE: must be < 0.02")
+        print(
+            f"  => UTTERANCE_SPAN stale rate: {_fmt(d.get('utterance_span_stale_rate'), 4)}"
+            f"   over {d.get('utterance_span_targets')} utterance targets"
+            "   <- v2 ACCEPTANCE GATE: must be < 0.02"
+        )
     if "span_with_rel_pair" in d:
         print("\n  --- v2 render-invariance accounting ---")
-        print(f"  targets with rel pair : {d['span_with_rel_pair']}"
-              f"  (without={d['span_without_rel_pair']})")
-        print(f"    valid via absolute  : {d['span_valid_via_absolute']}"
-              "   (absolute pair still addresses its own value)")
-        print(f"    valid via rel pair  : {d['span_valid_via_rel']}"
-              "   (absolute pair STALE, rel pair repaired it)")
-        print(f"    rel pair unresolved : {d['rel_pair_unresolvable']}"
-              "   (utterance text drifted; label genuinely unusable)")
-        print(f"  => absolute-pair stale rate: {_fmt(d.get('absolute_stale_rate'), 4)}"
-              "   <- REPORTING ONLY: the share of rel targets whose old absolute"
-              " pair had rotted (expected high on multi-tool rows)")
+        print(
+            f"  targets with rel pair : {d['span_with_rel_pair']}"
+            f"  (without={d['span_without_rel_pair']})"
+        )
+        print(
+            f"    valid via absolute  : {d['span_valid_via_absolute']}"
+            "   (absolute pair still addresses its own value)"
+        )
+        print(
+            f"    valid via rel pair  : {d['span_valid_via_rel']}"
+            "   (absolute pair STALE, rel pair repaired it)"
+        )
+        print(
+            f"    rel pair unresolved : {d['rel_pair_unresolvable']}"
+            "   (utterance text drifted; label genuinely unusable)"
+        )
+        print(
+            f"  => absolute-pair stale rate: {_fmt(d.get('absolute_stale_rate'), 4)}"
+            "   <- REPORTING ONLY: the share of rel targets whose old absolute"
+            " pair had rotted (expected high on multi-tool rows)"
+        )
         if d.get("rel_drift_hist"):
             top = sorted(d["rel_drift_hist"].items(), key=lambda kv: -kv[1])[:8]
             print(f"  repaired drift hist   : {top}")
@@ -953,8 +978,10 @@ def _report_offsets(d: Dict[str, Any]) -> None:
         top = sorted(d["drift_hist"].items(), key=lambda kv: -kv[1])[:8]
         print(f"  drift (true-stored)   : {top}")
     for ttype, st in (d.get("by_target_type") or {}).items():
-        print(f"    {ttype:<20} valid={st['valid']:<6} stale_recoverable={st['stale_recoverable']:<6}"
-              f" stale_lost={st['stale_lost']:<6} unresolvable={st.get('unresolvable', 0):<6}")
+        print(
+            f"    {ttype:<20} valid={st['valid']:<6} stale_recoverable={st['stale_recoverable']:<6}"
+            f" stale_lost={st['stale_lost']:<6} unresolvable={st.get('unresolvable', 0):<6}"
+        )
     if d.get("examples"):
         print("  examples:")
         for ex in d["examples"]:
@@ -980,43 +1007,57 @@ def _report_predictions(d: Dict[str, Any]) -> None:
     print(f"PREDICTION ERROR DECOMPOSITION — {d['split']}")
     print(f"  preds: {d['preds_path']}")
     print("=" * 96)
-    print(f"  rows joined           : {c.get('rows', 0)}"
-          f"  (by index={c.get('joined_by_index', 0)}, unjoined={c.get('unjoined', 0)})")
+    print(
+        f"  rows joined           : {c.get('rows', 0)}"
+        f"  (by index={c.get('joined_by_index', 0)}, unjoined={c.get('unjoined', 0)})"
+    )
     for k in sorted(k for k in c if k.startswith("status:")):
         print(f"    {k:<22} {c[k]}")
     print(f"  wrong-tool rows       : {c.get('wrong_tool_rows', 0)}")
-    print(f"  empty-payload 'hits'  : {c.get('empty_payload_hits', 0)}"
-          "   <- schema-valid with ZERO parameters")
-    print(f"  gt params             : {c.get('gt_params', 0)}"
-          f"  (extractable={c.get('gt_params_extractable', 0)},"
-          f" unextractable={c.get('gt_params_unextractable', 0)})")
-    print(f"  scored (correct+wrong): {d['n_scored']}"
-          f"  correct={c.get('correct', 0)} wrong={c.get('wrong', 0)}"
-          f" absent={c.get('extractable_absent', 0)}")
+    print(
+        f"  empty-payload 'hits'  : {c.get('empty_payload_hits', 0)}"
+        "   <- schema-valid with ZERO parameters"
+    )
+    print(
+        f"  gt params             : {c.get('gt_params', 0)}"
+        f"  (extractable={c.get('gt_params_extractable', 0)},"
+        f" unextractable={c.get('gt_params_unextractable', 0)})"
+    )
+    print(
+        f"  scored (correct+wrong): {d['n_scored']}"
+        f"  correct={c.get('correct', 0)} wrong={c.get('wrong', 0)}"
+        f" absent={c.get('extractable_absent', 0)}"
+    )
     print(f"  extractable precision : {_fmt(d['extractable_precision_scored'], 4)}")
 
     print("\n  --- precision by PREDICTED source_type (extractable GT params only) ---")
     print(f"  {'source_type':<16}{'n':>6}{'correct':>9}{'wrong':>7}{'absent':>8}{'prec':>8}")
     for src, st in sorted(d["by_source_type"].items(), key=lambda kv: -kv[1]["n"]):
-        print(f"  {src:<16}{st['n']:>6}{st['correct']:>9}{st['wrong']:>7}"
-              f"{st['absent']:>8}{_fmt(st['precision'], 3):>8}")
+        print(
+            f"  {src:<16}{st['n']:>6}{st['correct']:>9}{st['wrong']:>7}"
+            f"{st['absent']:>8}{_fmt(st['precision'], 3):>8}"
+        )
 
     print("\n  --- precision by GT target_type ---")
     for tt, st in sorted(d["by_gt_target_type"].items(), key=lambda kv: -kv[1]["n"]):
         print(f"  {tt:<20} n={st['n']:<6} prec={_fmt(st['precision'], 3)}")
 
     print("\n  --- where predicted spans land ---")
-    for region, st in sorted(d["by_region"].items(), key=lambda kv: -(kv[1]["correct"] + kv[1]["wrong"])):
-        print(f"  {region:<22} correct={st['correct']:<6} wrong={st['wrong']:<6}"
-              f" share={_fmt(st['share'], 3)}")
+    for region, st in sorted(
+        d["by_region"].items(), key=lambda kv: -(kv[1]["correct"] + kv[1]["wrong"])
+    ):
+        print(
+            f"  {region:<22} correct={st['correct']:<6} wrong={st['wrong']:<6}"
+            f" share={_fmt(st['share'], 3)}"
+        )
     out_utt = sum(
-        st["correct"] + st["wrong"]
-        for k, st in d["by_region"].items()
-        if k != REGION_IN_UTTERANCE
+        st["correct"] + st["wrong"] for k, st in d["by_region"].items() if k != REGION_IN_UTTERANCE
     )
     if d["n_scored"]:
-        print(f"  -> spans OUTSIDE the utterance: {out_utt}/{d['n_scored']}"
-              f" ({out_utt / d['n_scored']:.1%})")
+        print(
+            f"  -> spans OUTSIDE the utterance: {out_utt}/{d['n_scored']}"
+            f" ({out_utt / d['n_scored']:.1%})"
+        )
 
     print("\n  --- confidence: correct vs wrong ---")
     cc, cw = d["confidence_correct"], d["confidence_wrong"]
@@ -1026,11 +1067,15 @@ def _report_predictions(d: Dict[str, Any]) -> None:
     for band, st in d["by_confidence"].items():
         print(f"  {band:<10}{st['correct']:>9}{st['wrong']:>8}{_fmt(st['precision'], 3):>8}")
 
-    print(f"\n  pointer-collapse signatures:")
-    print(f"    rows with >=2 values, ALL identical : "
-          f"{c.get('rows_all_values_identical', 0)} / {c.get('rows_multi_value', 0)}")
-    print(f"    predictions equal to 1st utterance token : "
-          f"{c.get('preds_equal_first_utterance_token', 0)}")
+    print("\n  pointer-collapse signatures:")
+    print(
+        f"    rows with >=2 values, ALL identical : "
+        f"{c.get('rows_all_values_identical', 0)} / {c.get('rows_multi_value', 0)}"
+    )
+    print(
+        f"    predictions equal to 1st utterance token : "
+        f"{c.get('preds_equal_first_utterance_token', 0)}"
+    )
 
     for key, items in (d.get("examples") or {}).items():
         if not items:

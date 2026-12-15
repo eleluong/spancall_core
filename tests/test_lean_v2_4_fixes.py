@@ -1,6 +1,7 @@
 """Unit tests for SpanCall Lean v2.4 bottleneck fixes (W1-W3)."""
 
 from types import SimpleNamespace
+
 from spancall.lean.decode import LeanJointDecoder
 from spancall.model.masks import CandidateMaskBuilder
 
@@ -38,8 +39,24 @@ def test_masks_utterance_survives_huge_recent_and_filters_json_punct():
         pos = idx + len(tok)
 
     entries = [
-        SimpleNamespace(segment="recent", kind="recent_val", value=recent_str, text=recent_str, char_start=r_start, char_end=r_end, selectable=True),
-        SimpleNamespace(segment="utterance", kind="utt_text", value=utt_str, text=utt_str, char_start=u_start, char_end=u_end, selectable=True),
+        SimpleNamespace(
+            segment="recent",
+            kind="recent_val",
+            value=recent_str,
+            text=recent_str,
+            char_start=r_start,
+            char_end=r_end,
+            selectable=True,
+        ),
+        SimpleNamespace(
+            segment="utterance",
+            kind="utt_text",
+            value=utt_str,
+            text=utt_str,
+            char_start=u_start,
+            char_end=u_end,
+            selectable=True,
+        ),
     ]
     param = SimpleNamespace(name="city", param_type="string", required=True, enum=None)
     res = builder.build_param_masks(param, entries, offsets, text, max_cands=64)
@@ -48,7 +65,9 @@ def test_masks_utterance_survives_huge_recent_and_filters_json_punct():
     vals = res["canon_value"]
     assert "utterance" in regions, "Utterance candidates were starved by recent_context"
     # 7-word utterance has 7*8/2 = 28 spans total — all 28 must survive!
-    assert regions.count("utterance") == 28, f"Expected all 28 utterance slots, got {regions.count('utterance')}"
+    assert regions.count("utterance") == 28, (
+        f"Expected all 28 utterance slots, got {regions.count('utterance')}"
+    )
     assert "San Francisco" in vals
     for reg, v in zip(regions, vals):
         if reg == "recent" and v != recent_str:
@@ -75,8 +94,14 @@ def test_decoder_prevents_cross_param_exact_span_collapse():
 
     # Case 2: recent region free strings (side1 vs side2)
     scores_recent = {
-        "side1": [(_cand(4.0, 5, 6, region="recent"), 0.9), (_cand(3.0, 2, 3, region="recent"), 0.7)],
-        "side2": [(_cand(4.0, 5, 6, region="recent"), 0.95), (_cand(3.0, 2, 3, region="recent"), 0.6)],
+        "side1": [
+            (_cand(4.0, 5, 6, region="recent"), 0.9),
+            (_cand(3.0, 2, 3, region="recent"), 0.7),
+        ],
+        "side2": [
+            (_cand(4.0, 5, 6, region="recent"), 0.95),
+            (_cand(3.0, 2, 3, region="recent"), 0.6),
+        ],
     }
     assign_r, _, _, _ = decoder.decode_detailed(scores_recent)
     assert assign_r["side1"] != assign_r["side2"]
@@ -87,6 +112,7 @@ def test_tensorize_abstain_sample_packs_distractors_and_ce_trainer_filters(tmp_p
     """Stratum-A rows tensorized with include_abstain=True pack distractors
     from tool_pool and are filtered out by LeanTrainer.load_rows."""
     import json
+
     from spancall.data.schema import ParameterSchema, ToolDefinition, UnifiedSample
     from spancall.lean.tensorize import ToolPool, tensorize_sample_lean
     from spancall.lean.trainer import LeanTrainer
@@ -107,12 +133,18 @@ def test_tensorize_abstain_sample_packs_distractors_and_ce_trainer_filters(tmp_p
     t1 = ToolDefinition(
         name="get_weather",
         description="Get weather",
-        parameters=[ParameterSchema(name="city", description="City", param_type="string", required=True)],
+        parameters=[
+            ParameterSchema(name="city", description="City", param_type="string", required=True)
+        ],
     )
     t2 = ToolDefinition(
         name="book_flight",
         description="Book flight",
-        parameters=[ParameterSchema(name="dest", description="Destination", param_type="string", required=True)],
+        parameters=[
+            ParameterSchema(
+                name="dest", description="Destination", param_type="string", required=True
+            )
+        ],
     )
     pool = ToolPool([t1, t2], seed=42)
     sample = UnifiedSample(
@@ -141,10 +173,7 @@ def test_tensorize_abstain_sample_packs_distractors_and_ce_trainer_filters(tmp_p
     assert stats.get("abstain_rows") == 1
 
     p = tmp_path / "abstain.jsonl"
-    serial = {
-        k: (v.tolist() if hasattr(v, "tolist") else v)
-        for k, v in row.items()
-    }
+    serial = {k: (v.tolist() if hasattr(v, "tolist") else v) for k, v in row.items()}
     p.write_text(json.dumps(serial) + "\n")
 
     dummy_trainer = SimpleNamespace(
@@ -152,4 +181,3 @@ def test_tensorize_abstain_sample_packs_distractors_and_ce_trainer_filters(tmp_p
     )
     rows_ce = LeanTrainer.load_rows(dummy_trainer, "abstain")
     assert len(rows_ce) == 0
-

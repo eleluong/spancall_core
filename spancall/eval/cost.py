@@ -13,6 +13,7 @@ from dataclasses import dataclass
 @dataclass
 class CostMetrics:
     """Detailed compute and financial metrics per call or task."""
+
     encoder_tflops: float = 0.0
     llm_tflops: float = 0.0
     total_tflops: float = 0.0

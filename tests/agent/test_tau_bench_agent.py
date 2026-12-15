@@ -6,27 +6,23 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import pytest
-
+from scripts.eval.eval_tau_bench import (
+    DeterministicTauRetailBackend,
+    run_simple_tau_retail,
+)
+from scripts.eval.eval_tau_bench import main as eval_tau_main
 from spancall.agent.backends.base import BaseLLMBackend
 from spancall.agent.loop import ReActAgentLoop
 from spancall.agent.router import IntegrationVariant, RouterMode, ToolCallRouter
 from spancall.agent.tools.tau_retail import (
-    TAU_RETAIL_SYSTEM_PROMPT,
     ScriptedUserSimulator,
     SimpleTauRetailEnvironment,
     build_simple_tau_retail_suite,
     make_tau_retail_tools,
 )
 from spancall.agent.trace import RoutingDecision
-from spancall.data.schema import ParameterSchema, ToolDefinition
+from spancall.data.schema import ToolDefinition
 from spancall.infer.base import NoOpResolver, ResolveResult
-
-from scripts.eval_tau_bench import (
-    DeterministicTauRetailBackend,
-    main as eval_tau_main,
-    run_simple_tau_retail,
-)
 
 
 class _ScriptedResolver:
@@ -74,20 +70,32 @@ class _ScriptedBackend(BaseLLMBackend):
 # --------------------------------------------------------------------------- #
 def test_router_schema_delegates_array_tool_to_llm() -> None:
     tools = make_tau_retail_tools()
-    resolver = _ScriptedResolver([
-        ResolveResult(
-            hit=True,
-            tool_name="return_delivered_order_items",
-            payload={"order_id": "#W2002", "item_ids": ["item_401_white"], "payment_method_id": "gift_card_4412001"},
-        )
-    ])
-    backend = _ScriptedBackend([
-        {
-            "tool_name": "return_delivered_order_items",
-            "arguments": {"order_id": "#W2002", "item_ids": ["item_401_white"], "payment_method_id": "gift_card_4412001"},
-            "usage": {"prompt_tokens": 50, "completion_tokens": 10},
-        }
-    ])
+    resolver = _ScriptedResolver(
+        [
+            ResolveResult(
+                hit=True,
+                tool_name="return_delivered_order_items",
+                payload={
+                    "order_id": "#W2002",
+                    "item_ids": ["item_401_white"],
+                    "payment_method_id": "gift_card_4412001",
+                },
+            )
+        ]
+    )
+    backend = _ScriptedBackend(
+        [
+            {
+                "tool_name": "return_delivered_order_items",
+                "arguments": {
+                    "order_id": "#W2002",
+                    "item_ids": ["item_401_white"],
+                    "payment_method_id": "gift_card_4412001",
+                },
+                "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+            }
+        ]
+    )
     router = ToolCallRouter(resolver=resolver, llm_backend=backend, mode=RouterMode.ROUTER_SCHEMA)  # type: ignore[arg-type]
     res, step = router.route_turn("Return item_401_white", [], tools)
     assert res["spancall"] is False
@@ -99,16 +107,24 @@ def test_router_schema_delegates_array_tool_to_llm() -> None:
 
 def test_router_risk_tier_gate_delegates_high_risk_write_tool() -> None:
     tools = make_tau_retail_tools()
-    resolver = _ScriptedResolver([
-        ResolveResult(
-            hit=True,
-            tool_name="cancel_pending_order",
-            payload={"order_id": "#W1001", "reason": "ordered by mistake"},
-        )
-    ])
-    backend = _ScriptedBackend([
-        {"tool_name": None, "arguments": None, "text": "Please confirm you want to cancel #W1001."}
-    ])
+    resolver = _ScriptedResolver(
+        [
+            ResolveResult(
+                hit=True,
+                tool_name="cancel_pending_order",
+                payload={"order_id": "#W1001", "reason": "ordered by mistake"},
+            )
+        ]
+    )
+    backend = _ScriptedBackend(
+        [
+            {
+                "tool_name": None,
+                "arguments": None,
+                "text": "Please confirm you want to cancel #W1001.",
+            }
+        ]
+    )
     router = ToolCallRouter(
         resolver=resolver,  # type: ignore[arg-type]
         llm_backend=backend,
@@ -123,16 +139,16 @@ def test_router_risk_tier_gate_delegates_high_risk_write_tool() -> None:
 
 
 def test_router_duplicate_call_guard_prevents_loop() -> None:
-    tools = make_tau_retail_tools()
+    make_tau_retail_tools()
     dup_hit = ResolveResult(
         hit=True,
         tool_name="get_order_details",
         payload={"order_id": "#W1001"},
     )
     resolver = _ScriptedResolver([dup_hit, dup_hit])
-    backend = _ScriptedBackend([
-        {"tool_name": None, "arguments": None, "text": "Order #W1001 is pending."}
-    ])
+    backend = _ScriptedBackend(
+        [{"tool_name": None, "arguments": None, "text": "Order #W1001 is pending."}]
+    )
     router = ToolCallRouter(
         resolver=resolver,  # type: ignore[arg-type]
         llm_backend=backend,
@@ -162,12 +178,12 @@ def test_router_duplicate_call_guard_prevents_loop() -> None:
 
 def test_shadow_mode_flags_false_hit_on_prose() -> None:
     tools = make_tau_retail_tools()
-    resolver = _ScriptedResolver([
-        ResolveResult(hit=True, tool_name="get_order_details", payload={"order_id": "#W1001"})
-    ])
-    backend = _ScriptedBackend([
-        {"tool_name": None, "arguments": None, "text": "Your order is pending."}
-    ])
+    resolver = _ScriptedResolver(
+        [ResolveResult(hit=True, tool_name="get_order_details", payload={"order_id": "#W1001"})]
+    )
+    backend = _ScriptedBackend(
+        [{"tool_name": None, "arguments": None, "text": "Your order is pending."}]
+    )
     router = ToolCallRouter(resolver=resolver, llm_backend=backend, mode=RouterMode.SHADOW)  # type: ignore[arg-type]
     res, step = router.route_turn("Thanks!", [], tools)
     assert res["hit"] is False
@@ -223,24 +239,28 @@ def test_openai_adapter_normalizes_injected_tool_call_arguments_to_json_str() ->
 def test_hybrid_fill_schema_preserves_grounded_scalars_and_enforces_risk_tier_on_partial() -> None:
     tools = make_tau_retail_tools()
     # 1) Complex tool hit: keeps grounded scalar order_id & payment_method_id, asks LLM only for item_ids
-    resolver_complex = _ScriptedResolver([
-        ResolveResult(
-            hit=True,
-            tool_name="return_delivered_order_items",
-            payload={
-                "order_id": "#W2002",
-                "item_ids": "bad_scalar",
-                "payment_method_id": "gift_card_4412001",
-            },
-        )
-    ])
-    backend_complex = _ScriptedBackend([
-        {
-            "tool_name": "return_delivered_order_items",
-            "arguments": {"item_ids": ["item_401_white"]},
-            "usage": {"prompt_tokens": 30, "completion_tokens": 10},
-        }
-    ])
+    resolver_complex = _ScriptedResolver(
+        [
+            ResolveResult(
+                hit=True,
+                tool_name="return_delivered_order_items",
+                payload={
+                    "order_id": "#W2002",
+                    "item_ids": "bad_scalar",
+                    "payment_method_id": "gift_card_4412001",
+                },
+            )
+        ]
+    )
+    backend_complex = _ScriptedBackend(
+        [
+            {
+                "tool_name": "return_delivered_order_items",
+                "arguments": {"item_ids": ["item_401_white"]},
+                "usage": {"prompt_tokens": 30, "completion_tokens": 10},
+            }
+        ]
+    )
     router_complex = ToolCallRouter(
         resolver=resolver_complex,  # type: ignore[arg-type]
         llm_backend=backend_complex,
@@ -258,17 +278,19 @@ def test_hybrid_fill_schema_preserves_grounded_scalars_and_enforces_risk_tier_on
     assert step.decision == RoutingDecision.HYBRID_FILL
 
     # 2) Partial high-risk write tool: risk_tier gate forces full LLM fallback (never hybrid-fills)
-    resolver_risk = _ScriptedResolver([
-        ResolveResult(
-            hit=False,
-            tool_name="cancel_pending_order",
-            payload_partial={"order_id": "#W1001"},
-            missing_required=["reason"],
-        )
-    ])
-    backend_risk = _ScriptedBackend([
-        {"tool_name": None, "arguments": None, "text": "Please confirm cancellation."}
-    ])
+    resolver_risk = _ScriptedResolver(
+        [
+            ResolveResult(
+                hit=False,
+                tool_name="cancel_pending_order",
+                payload_partial={"order_id": "#W1001"},
+                missing_required=["reason"],
+            )
+        ]
+    )
+    backend_risk = _ScriptedBackend(
+        [{"tool_name": None, "arguments": None, "text": "Please confirm cancellation."}]
+    )
     router_risk = ToolCallRouter(
         resolver=resolver_risk,  # type: ignore[arg-type]
         llm_backend=backend_risk,
@@ -283,16 +305,16 @@ def test_hybrid_fill_schema_preserves_grounded_scalars_and_enforces_risk_tier_on
 
 
 def test_overflow_telemetry_fires_on_context_overflow_abstain_and_seq_tokens() -> None:
-    resolver = _ScriptedResolver([
-        ResolveResult(
-            hit=False,
-            abstain_reason="context_overflow: 4200 tokens > L_max=4096",
-            features={"context_overflow_seq": True},
-        )
-    ])
-    backend = _ScriptedBackend([
-        {"tool_name": None, "arguments": None, "text": "Handled by LLM."}
-    ])
+    resolver = _ScriptedResolver(
+        [
+            ResolveResult(
+                hit=False,
+                abstain_reason="context_overflow: 4200 tokens > L_max=4096",
+                features={"context_overflow_seq": True},
+            )
+        ]
+    )
+    backend = _ScriptedBackend([{"tool_name": None, "arguments": None, "text": "Handled by LLM."}])
     router = ToolCallRouter(resolver=resolver, llm_backend=backend, mode=RouterMode.ROUTER_SCHEMA)  # type: ignore[arg-type]
     env = SimpleTauRetailEnvironment()
     loop = ReActAgentLoop(router=router, environment=env, max_turns=3)
@@ -308,8 +330,12 @@ def test_duplicate_guard_allows_reread_after_state_mutation() -> None:
         tool_name="cancel_pending_order",
         payload={"order_id": "#W1001", "reason": "ordered by mistake"},
     )
-    resolver = _ScriptedResolver([get_ord, cancel_ord, get_ord, ResolveResult(hit=False, abstain_reason="done")])
-    backend = _ScriptedBackend([{"tool_name": None, "arguments": None, "text": "Verified cancelled."}])
+    resolver = _ScriptedResolver(
+        [get_ord, cancel_ord, get_ord, ResolveResult(hit=False, abstain_reason="done")]
+    )
+    backend = _ScriptedBackend(
+        [{"tool_name": None, "arguments": None, "text": "Verified cancelled."}]
+    )
     router = ToolCallRouter(
         resolver=resolver,  # type: ignore[arg-type]
         llm_backend=backend,
@@ -320,7 +346,9 @@ def test_duplicate_guard_allows_reread_after_state_mutation() -> None:
         goal_checker=lambda db, h: db["orders"]["#W1001"]["status"] == "cancelled"
     )
     loop = ReActAgentLoop(router=router, environment=env, max_turns=6, prevent_duplicate_calls=True)
-    trace = loop.run_task("Cancel and re-check #W1001", "reread_test", user_simulator=ScriptedUserSimulator([]))
+    trace = loop.run_task(
+        "Cancel and re-check #W1001", "reread_test", user_simulator=ScriptedUserSimulator([])
+    )
     assert trace.task_success is True
     # Turn 0: get_order_details (hit), Turn 1: cancel_pending_order (hit, state_changed=True),
     # Turn 2: get_order_details AGAIN (hit, NOT blocked by duplicate_call!)
@@ -331,7 +359,11 @@ def test_duplicate_guard_allows_reread_after_state_mutation() -> None:
 
 
 def test_task_08_fails_if_cancel_is_attempted_on_delivered_order() -> None:
-    task_08 = next(t for t in build_simple_tau_retail_suite() if t.task_id == "tau_retail_08_cannot_cancel_delivered")
+    task_08 = next(
+        t
+        for t in build_simple_tau_retail_suite()
+        if t.task_id == "tau_retail_08_cannot_cancel_delivered"
+    )
     env = SimpleTauRetailEnvironment(goal_checker=task_08.goal_checker)
     env.execute("get_order_details", {"order_id": "#W1002"})
     assert env.evaluate_task_success() is True
@@ -345,22 +377,26 @@ def test_simple_tau_retail_spancall_fast_path_reduces_llm_calls() -> None:
     tasks = build_simple_tau_retail_suite()[:2]  # 2 lookup-chain tasks
     # Task 1: find_user_id_by_name_zip -> get_order_details -> abstain (LLM prose)
     # Task 2: find_user_id_by_email -> get_user_details -> abstain (LLM prose)
-    resolver = _ScriptedResolver([
-        ResolveResult(
-            hit=True,
-            tool_name="find_user_id_by_name_zip",
-            payload={"first_name": "Yusuf", "last_name": "Rossi", "zip": "10003"},
-        ),
-        ResolveResult(hit=True, tool_name="get_order_details", payload={"order_id": "#W1001"}),
-        ResolveResult(hit=False, abstain_reason="done"),
-        ResolveResult(
-            hit=True,
-            tool_name="find_user_id_by_email",
-            payload={"email": "mei.chen@example.com"},
-        ),
-        ResolveResult(hit=True, tool_name="get_user_details", payload={"user_id": "mei_chen_4412"}),
-        ResolveResult(hit=False, abstain_reason="done"),
-    ])
+    resolver = _ScriptedResolver(
+        [
+            ResolveResult(
+                hit=True,
+                tool_name="find_user_id_by_name_zip",
+                payload={"first_name": "Yusuf", "last_name": "Rossi", "zip": "10003"},
+            ),
+            ResolveResult(hit=True, tool_name="get_order_details", payload={"order_id": "#W1001"}),
+            ResolveResult(hit=False, abstain_reason="done"),
+            ResolveResult(
+                hit=True,
+                tool_name="find_user_id_by_email",
+                payload={"email": "mei.chen@example.com"},
+            ),
+            ResolveResult(
+                hit=True, tool_name="get_user_details", payload={"user_id": "mei_chen_4412"}
+            ),
+            ResolveResult(hit=False, abstain_reason="done"),
+        ]
+    )
     summaries, _ = run_simple_tau_retail(
         resolver=resolver,
         backend=DeterministicTauRetailBackend(),
@@ -376,18 +412,27 @@ def test_simple_tau_retail_spancall_fast_path_reduces_llm_calls() -> None:
 
 
 def test_eval_tau_bench_cli_writes_traces_and_summary(tmp_path: Path) -> None:
-    rc = eval_tau_main([
-        "--backend", "deterministic",
-        "--modes", "llm_only", "router_schema",
-        "--limit", "3",
-        "--skip-high-risk",
-        "--out-dir", str(tmp_path),
-    ])
+    rc = eval_tau_main(
+        [
+            "--backend",
+            "deterministic",
+            "--modes",
+            "llm_only",
+            "router_schema",
+            "--limit",
+            "3",
+            "--skip-high-risk",
+            "--out-dir",
+            str(tmp_path),
+        ]
+    )
     assert rc == 0
     summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
     assert len(summary) == 2
     assert all(row["success_rate"] == 1.0 for row in summary)
-    trace_lines = (tmp_path / "traces_router_schema.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    trace_lines = (
+        (tmp_path / "traces_router_schema.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    )
     assert len(trace_lines) == 3
 
 
@@ -432,7 +477,9 @@ def test_pre_h1_mask_excludes_high_risk_and_complex_tools_and_retries_non_dup() 
                 tool_name="find_user_id_by_name_zip",
                 payload={"first_name": "Yusuf", "last_name": "Rossi", "zip": "10003"},
             )
-        return ResolveResult(hit=True, tool_name="get_order_details", payload={"order_id": "#W1001"})
+        return ResolveResult(
+            hit=True, tool_name="get_order_details", payload={"order_id": "#W1001"}
+        )
 
     resolver = _SchemaAwareResolver(_handler)
     backend = _ScriptedBackend([])
@@ -442,7 +489,12 @@ def test_pre_h1_mask_excludes_high_risk_and_complex_tools_and_retries_non_dup() 
         mode=RouterMode.ROUTER_SCHEMA,
         skip_risk_tiers=("high",),
     )
-    executed = {('find_user_id_by_name_zip', '{"first_name": "Yusuf", "last_name": "Rossi", "zip": "10003"}')}
+    executed = {
+        (
+            "find_user_id_by_name_zip",
+            '{"first_name": "Yusuf", "last_name": "Rossi", "zip": "10003"}',
+        )
+    }
     res, step = router.route_turn("Check #W1001", [], tools, executed_calls=executed)
     assert seen_calls == 2
     assert res["hit"] is True
@@ -476,7 +528,9 @@ def test_prefetch_router_extracts_multiple_and_chains_on_tool_output() -> None:
         return ResolveResult(hit=False, abstain_reason="no_more")
 
     resolver = _SchemaAwareResolver(_handler)
-    backend = _ScriptedBackend([{"tool_name": None, "arguments": None, "text": "Here are your orders."}])
+    backend = _ScriptedBackend(
+        [{"tool_name": None, "arguments": None, "text": "Here are your orders."}]
+    )
     router = ToolCallRouter(
         resolver=resolver,  # type: ignore[arg-type]
         llm_backend=backend,
@@ -486,7 +540,9 @@ def test_prefetch_router_extracts_multiple_and_chains_on_tool_output() -> None:
     )
     env = SimpleTauRetailEnvironment(goal_checker=task.goal_checker)
     loop = ReActAgentLoop(router=router, environment=env, max_turns=6, prevent_duplicate_calls=True)
-    tr = loop.run_task(task.instruction, task.task_id, user_simulator=ScriptedUserSimulator(task.user_replies))
+    tr = loop.run_task(
+        task.instruction, task.task_id, user_simulator=ScriptedUserSimulator(task.user_replies)
+    )
     assert tr.task_success is True
     assert tr.total_spancall_calls == 2
     assert tr.total_llm_calls == 1
@@ -497,14 +553,27 @@ def test_prefetch_router_extracts_multiple_and_chains_on_tool_output() -> None:
 
 def test_virtual_routing_tools_reply_strips_schemas_and_delegate_keeps_schemas() -> None:
     tools = make_tau_retail_tools()
-    resolver = _ScriptedResolver([
-        ResolveResult(hit=True, tool_name="reply_to_user", payload={}),
-        ResolveResult(hit=True, tool_name="delegate_to_llm", payload={}),
-    ])
-    backend = _ScriptedBackend([
-        {"tool_name": None, "arguments": None, "text": "Your order #W1001 is pending.", "usage": {"prompt_tokens": 10, "completion_tokens": 5}},
-        {"tool_name": "cancel_pending_order", "arguments": {"order_id": "#W1001", "reason": "ordered by mistake"}, "usage": {"prompt_tokens": 80, "completion_tokens": 12}},
-    ])
+    resolver = _ScriptedResolver(
+        [
+            ResolveResult(hit=True, tool_name="reply_to_user", payload={}),
+            ResolveResult(hit=True, tool_name="delegate_to_llm", payload={}),
+        ]
+    )
+    backend = _ScriptedBackend(
+        [
+            {
+                "tool_name": None,
+                "arguments": None,
+                "text": "Your order #W1001 is pending.",
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            },
+            {
+                "tool_name": "cancel_pending_order",
+                "arguments": {"order_id": "#W1001", "reason": "ordered by mistake"},
+                "usage": {"prompt_tokens": 80, "completion_tokens": 12},
+            },
+        ]
+    )
     router = ToolCallRouter(
         resolver=resolver,  # type: ignore[arg-type]
         llm_backend=backend,
@@ -528,16 +597,24 @@ def test_select_recent_context_per_tool_quota_preserves_older_ids() -> None:
 
     tools = make_tau_retail_tools()
     rows = [
-        {"key": "t0_find_user_id_by_email_user_id", "value": "mei_chen_4412", "source": "tool_output"},
+        {
+            "key": "t0_find_user_id_by_email_user_id",
+            "value": "mei_chen_4412",
+            "source": "tool_output",
+        },
     ]
     # Add 25 verbose rows from a single later tool call.
     for i in range(25):
-        rows.append({
-            "key": f"t2_get_product_details_variants.{i}.note",
-            "value": f"long descriptive filler text number {i}",
-            "source": "tool_output",
-        })
-    selected, _ = select_recent_context(rows, tools, k_recent=15, context_budget_tokens=4096, max_rows_per_tool=8)
+        rows.append(
+            {
+                "key": f"t2_get_product_details_variants.{i}.note",
+                "value": f"long descriptive filler text number {i}",
+                "source": "tool_output",
+            }
+        )
+    selected, _ = select_recent_context(
+        rows, tools, k_recent=15, context_budget_tokens=4096, max_rows_per_tool=8
+    )
     keys = [r["key"] for r in selected]
     assert "t0_find_user_id_by_email_user_id" in keys
     t2_rows = [k for k in keys if k.startswith("t2_get_product_details")]
@@ -573,7 +650,9 @@ def test_prefetch_router_discards_failed_speculative_calls_without_polluting_mes
                 tool_name="get_order_details",
                 payload={"order_id": "mei.chen"},
             )
-        if "get_user_details" in names and any("mei_chen_4412" in str(r.get("value", "")) for r in (ctx or [])):
+        if "get_user_details" in names and any(
+            "mei_chen_4412" in str(r.get("value", "")) for r in (ctx or [])
+        ):
             return ResolveResult(
                 hit=True,
                 tool_name="get_user_details",
@@ -582,7 +661,9 @@ def test_prefetch_router_discards_failed_speculative_calls_without_polluting_mes
         return ResolveResult(hit=False, abstain_reason="done")
 
     resolver = _SchemaAwareResolver(_handler)
-    backend = _ScriptedBackend([{"tool_name": None, "arguments": None, "text": "Here are your orders."}])
+    backend = _ScriptedBackend(
+        [{"tool_name": None, "arguments": None, "text": "Here are your orders."}]
+    )
     router = ToolCallRouter(
         resolver=resolver,  # type: ignore[arg-type]
         llm_backend=backend,
@@ -592,12 +673,16 @@ def test_prefetch_router_discards_failed_speculative_calls_without_polluting_mes
     )
     env = SimpleTauRetailEnvironment(goal_checker=task.goal_checker)
     loop = ReActAgentLoop(router=router, environment=env, max_turns=6, prevent_duplicate_calls=True)
-    tr = loop.run_task(task.instruction, task.task_id, user_simulator=ScriptedUserSimulator(task.user_replies))
+    tr = loop.run_task(
+        task.instruction, task.task_id, user_simulator=ScriptedUserSimulator(task.user_replies)
+    )
     assert tr.task_success is True
     assert tr.metadata.get("prefetch_discarded") == 1
     # Failed speculative call must NOT appear in trace steps or LLM messages.
     assert all(s.tool_execution_success for s in tr.steps if s.selected_tool)
-    sent_tool_names = [m.get("name") for m in backend.calls[0]["messages"] if m.get("role") == "tool"]
+    sent_tool_names = [
+        m.get("name") for m in backend.calls[0]["messages"] if m.get("role") == "tool"
+    ]
     assert "get_order_details" not in sent_tool_names
     assert sent_tool_names == ["find_user_id_by_email", "get_user_details"]
 
@@ -606,10 +691,16 @@ def test_router_schema_hands_off_to_llm_after_spancall_exec_error() -> None:
     task = build_simple_tau_retail_suite()[0]
     # SpanCall returns a failing lookup on turn 0; it must hand off to the LLM
     # for the rest of that user turn instead of burning max_turns retrying bad args.
-    resolver = _ScriptedResolver([
-        ResolveResult(hit=True, tool_name="get_order_details", payload={"order_id": "W1001"}),
-        ResolveResult(hit=True, tool_name="find_user_id_by_name_zip", payload={"first_name": "Bad", "last_name": "Args", "zip": "00000"}),
-    ])
+    resolver = _ScriptedResolver(
+        [
+            ResolveResult(hit=True, tool_name="get_order_details", payload={"order_id": "W1001"}),
+            ResolveResult(
+                hit=True,
+                tool_name="find_user_id_by_name_zip",
+                payload={"first_name": "Bad", "last_name": "Args", "zip": "00000"},
+            ),
+        ]
+    )
     router = ToolCallRouter(
         resolver=resolver,  # type: ignore[arg-type]
         llm_backend=DeterministicTauRetailBackend(),
@@ -619,7 +710,9 @@ def test_router_schema_hands_off_to_llm_after_spancall_exec_error() -> None:
     )
     env = SimpleTauRetailEnvironment(goal_checker=task.goal_checker)
     loop = ReActAgentLoop(router=router, environment=env, max_turns=8, prevent_duplicate_calls=True)
-    tr = loop.run_task(task.instruction, task.task_id, user_simulator=ScriptedUserSimulator(task.user_replies))
+    tr = loop.run_task(
+        task.instruction, task.task_id, user_simulator=ScriptedUserSimulator(task.user_replies)
+    )
     assert tr.task_success is True
     assert len(resolver.calls) == 1
     assert tr.steps[1].spancall_features.get("router_gate_reason") == "prior_spancall_exec_error"

@@ -61,7 +61,9 @@ def load_resolver(
         raise KeyError("resolve_config.json has neither 'backbone_name' nor 'backbone'")
 
     eff_attn = resolve_attn_implementation(
-        attn_implementation if attn_implementation is not None else cfg.get("attn_implementation", "auto"),
+        attn_implementation
+        if attn_implementation is not None
+        else cfg.get("attn_implementation", "auto"),
         device=device,
     )
     eff_dtype = resolve_torch_dtype(

@@ -48,8 +48,9 @@ from .sanitize import (
 )
 
 _TEMPLATE_DIR = Path(__file__).resolve().parent
-_env = Environment(loader=FileSystemLoader(str(_TEMPLATE_DIR)), trim_blocks=False,
-                   lstrip_blocks=False)
+_env = Environment(
+    loader=FileSystemLoader(str(_TEMPLATE_DIR)), trim_blocks=False, lstrip_blocks=False
+)
 
 
 _WS_CTRL_RE = re.compile(r"[\r\n\t]+")
@@ -78,7 +79,7 @@ _env.filters["enum_token"] = _enum_token
 
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
 _ENUM_BAD_RE = re.compile(r"\|")  # the separator '|' is forbidden even quoted (R5/D2)
-_ENUM_WS_RE = re.compile(r"\s")   # whitespace requires quoting (D2)
+_ENUM_WS_RE = re.compile(r"\s")  # whitespace requires quoting (D2)
 
 
 # ---------------------------------------------------------------------------
@@ -90,12 +91,12 @@ _ENUM_WS_RE = re.compile(r"\s")   # whitespace requires quoting (D2)
 class Param:
     name: str
     description: str = ""
-    kind: str = "str"            # str | int | float | bool | List[str]
+    kind: str = "str"  # str | int | float | bool | List[str]
     optional: bool = False
-    required: bool = True        # explicit; optional may be required=False
-    enum: Sequence[str] = ()     # candidate values fed into <|ctx_enum|>
-    default: Any = None          # JSON Schema default applied deterministically (Q6.2)
-    has_default: bool = False    # distinguish default=None from "no default"
+    required: bool = True  # explicit; optional may be required=False
+    enum: Sequence[str] = ()  # candidate values fed into <|ctx_enum|>
+    default: Any = None  # JSON Schema default applied deterministically (Q6.2)
+    has_default: bool = False  # distinguish default=None from "no default"
 
 
 @dataclass(frozen=True)
@@ -128,8 +129,7 @@ class RecentRow:
         if check_recent_value(self.key):
             raise ValueError(f"RecentRow key {self.key!r} contains a reserved marker")
         if check_recent_value(self.value):
-            raise ValueError(
-                f"RecentRow value for {self.key!r} contains a reserved marker (R7)")
+            raise ValueError(f"RecentRow value for {self.key!r} contains a reserved marker (R7)")
 
 
 @dataclass(frozen=True)
@@ -151,8 +151,8 @@ class SpanTemplateOutput:
     utterance: str
     time_window: Sequence[TimeEntry]
     recent_context: Sequence[RecentRow]
-    norm: Optional[NormalizedText] = None   # P0 offsets (set when sanitized)
-    tools: Sequence[Tool] = ()              # multi-tool packing (P5)
+    norm: Optional[NormalizedText] = None  # P0 offsets (set when sanitized)
+    tools: Sequence[Tool] = ()  # multi-tool packing (P5)
 
     # -- legend accessors ---------------------------------------------------
     def targetable(self) -> Iterable[Entry]:
@@ -187,8 +187,10 @@ class SpanTemplateOutput:
         return self.__parse
 
     def __repr__(self) -> str:
-        return (f"SpanTemplateOutput(text_len={len(self.text)}, "
-                f"entries={len(self.entries)}, tools={[t.name for t in self.tools]})")
+        return (
+            f"SpanTemplateOutput(text_len={len(self.text)}, "
+            f"entries={len(self.entries)}, tools={[t.name for t in self.tools]})"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -240,16 +242,15 @@ def _idiom_entry(base: date, idiom: str, fmt: str) -> TimeEntry:
     if idiom == "tonight":
         return TimeEntry(idiom, base.strftime(fmt))
     raise ValueError(
-        f"Unsupported idiom token {idiom!r}; supported: "
-        "tomorrow | day_after_tomorrow | tonight")
+        f"Unsupported idiom token {idiom!r}; supported: tomorrow | day_after_tomorrow | tonight"
+    )
 
 
 def _weekday(base: date, token: str) -> date:
     prefix, _, name = token.rpartition("_")
     table = {"mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6, "sun": 7}
     if name not in table:
-        raise ValueError(f"Unsupported weekday token {token!r}; "
-                         f"supported: this_<dow> | next_<dow>")
+        raise ValueError(f"Unsupported weekday token {token!r}; supported: this_<dow> | next_<dow>")
     target = table[name]
     delta = (target - base.isoweekday()) % 7
     if prefix == "this":
@@ -281,15 +282,18 @@ def validate_enums(tools: Sequence[Tool]) -> None:
                 if not isinstance(v, str) or not v.strip():
                     raise ValueError(
                         f"tool {t.name!r} param {p.name!r}: enum value {v!r} must be "
-                        "a non-empty string (R5/D2)")
+                        "a non-empty string (R5/D2)"
+                    )
                 if v != v.strip():
                     raise ValueError(
                         f"tool {t.name!r} param {p.name!r}: enum value {v!r} has "
-                        "leading/trailing whitespace (R5/D2)")
+                        "leading/trailing whitespace (R5/D2)"
+                    )
                 if _ENUM_BAD_RE.search(v):
                     raise ValueError(
                         f"tool {t.name!r} param {p.name!r}: enum value {v!r} contains "
-                        "the '|' separator, forbidden even quoted (R5/D2)")
+                        "the '|' separator, forbidden even quoted (R5/D2)"
+                    )
 
 
 # ---------------------------------------------------------------------------
@@ -335,10 +339,9 @@ def build_input(
     validate_enums([tool])
 
     if time_window is None:
-        time_window = build_time_window(now,
-                                        window_days=window_days,
-                                        weekdays=weekday_tokens,
-                                        idioms=idioms)
+        time_window = build_time_window(
+            now, window_days=window_days, weekdays=weekday_tokens, idioms=idioms
+        )
     enums: List[str] = []
     if include_enum:
         enums = sorted({v for p in tool.params for v in p.enum})
@@ -423,8 +426,7 @@ def _normalize(utterance: str, sanitize: bool) -> Tuple[str, Optional[Normalized
         return utterance, None
     res = sanitize_utterance(utterance)
     res.check()
-    return res.norm, NormalizedText(orig=utterance, norm=res.norm,
-                                    norm2orig=res.norm2orig)
+    return res.norm, NormalizedText(orig=utterance, norm=res.norm, norm2orig=res.norm2orig)
 
 
 def build_input_multi(
@@ -460,10 +462,9 @@ def build_input_multi(
     validate_enums(tools)
 
     if time_window is None:
-        time_window = build_time_window(now,
-                                        window_days=window_days,
-                                        weekdays=weekday_tokens,
-                                        idioms=idioms)
+        time_window = build_time_window(
+            now, window_days=window_days, weekdays=weekday_tokens, idioms=idioms
+        )
     enums: List[str] = []
     if include_enum:
         enums = sorted({v for t in tools for p in t.params for v in p.enum})
@@ -581,17 +582,23 @@ def tokenize_offset_mapping(
 class GateResult:
     __slots__ = ("hit", "payload", "missing_required", "abstained")
 
-    def __init__(self, hit: bool, payload: Dict[str, Any],
-                 missing_required: Sequence[str] = (),
-                 abstained: bool = True):
+    def __init__(
+        self,
+        hit: bool,
+        payload: Dict[str, Any],
+        missing_required: Sequence[str] = (),
+        abstained: bool = True,
+    ):
         self.hit = hit
         self.payload = payload
         self.missing_required = missing_required
         self.abstained = abstained
 
     def __repr__(self) -> str:
-        return f"GateResult(hit={self.hit}, payload={self.payload}, " \
-               f"missing_required={list(self.missing_required)})"
+        return (
+            f"GateResult(hit={self.hit}, payload={self.payload}, "
+            f"missing_required={list(self.missing_required)})"
+        )
 
 
 def gate_tool_call(
@@ -635,9 +642,9 @@ def gate_tool_call(
                     missing.append(key)
                     continue
                 elif p.has_default:
-                    payload[key] = p.default      # deterministic schema default (Q6.2)
+                    payload[key] = p.default  # deterministic schema default (Q6.2)
                 else:
-                    continue                       # optional + no default -> omit
+                    continue  # optional + no default -> omit
             else:
                 payload[key] = value
     if missing:

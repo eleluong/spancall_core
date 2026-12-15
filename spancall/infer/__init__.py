@@ -2,8 +2,8 @@
 
 from spancall.infer.base import (
     BaseJointDecoder,
-    BaseResolveResult,
     BaseResolver,
+    BaseResolveResult,
     FakeTokenizer,
     NoOpResolver,
     ParameterResolution,

@@ -243,7 +243,12 @@ class PrefetchMiddleware:
                 cur_messages.extend((a_msg, t_msg))
                 injected.extend((a_msg, t_msg))
                 executed_records.append(
-                    {"id": tc["id"], "tool_name": tname, "arguments": dict(args), "output": content_str}
+                    {
+                        "id": tc["id"],
+                        "tool_name": tname,
+                        "arguments": dict(args),
+                        "output": content_str,
+                    }
                 )
                 hop_injected_any = True
                 hop_new_keys |= extract_output_keys(content_str)
@@ -361,7 +366,12 @@ class PrefetchMiddleware:
                 cur_messages.extend((a_msg, t_msg))
                 injected.extend((a_msg, t_msg))
                 executed_records.append(
-                    {"id": tc["id"], "tool_name": tname, "arguments": dict(args), "output": content_str}
+                    {
+                        "id": tc["id"],
+                        "tool_name": tname,
+                        "arguments": dict(args),
+                        "output": content_str,
+                    }
                 )
                 hop_injected_any = True
                 hop_new_keys |= extract_output_keys(content_str)

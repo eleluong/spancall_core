@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import fnmatch
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, List, Mapping, Optional, Sequence, Tuple, Union
 
 from spancall.data.schema import ParameterSchema, ToolDefinition
 
@@ -74,7 +74,9 @@ class PolicyConfig:
     def __post_init__(self) -> None:
         m = str(self.mode or "router_schema").strip().lower()
         if m not in _VALID_MODES:
-            raise ValueError(f"Unsupported policy mode {self.mode!r}; expected one of {_VALID_MODES}")
+            raise ValueError(
+                f"Unsupported policy mode {self.mode!r}; expected one of {_VALID_MODES}"
+            )
         self.mode = m
         rm = str(self.resolve_mode or "single_pass").strip().lower()
         if rm not in _VALID_RESOLVE_MODES:

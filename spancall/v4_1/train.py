@@ -16,13 +16,13 @@ import torch.nn as nn
 from tqdm.auto import tqdm
 from transformers import AutoConfig, AutoModel, AutoTokenizer
 
+from span_template.sanitize import SPECIAL_MARKER_TOKENS
 from spancall.hub import _resolve_file
 from spancall.lean.loss import compute_lean_pointer_loss, compute_lean_tool_loss
 from spancall.lean.model import LeanSpanCallModel
 from spancall.model.encoder import SpanCallTransformerEncoder
 from spancall.v4_1.encoder import ModernBertPrefixCausalEncoder
 from spancall.v4_1.tensorize import collate_prefix_causal
-from span_template.sanitize import SPECIAL_MARKER_TOKENS
 
 __all__ = [
     "load_v4_for_prefix_causal_finetune",
@@ -97,15 +97,21 @@ def load_v4_for_prefix_causal_finetune(
     attn_implementation: str = "sdpa",
 ) -> Tuple[LeanSpanCallModel, ModernBertPrefixCausalEncoder, Any, Dict[str, Any]]:
     """Load an existing v4 ModernBERT-large checkpoint for v4.1 continual finetuning."""
-    with open(_resolve_file(checkpoint_source, "resolve_config.json", token), encoding="utf-8") as fh:
+    with open(
+        _resolve_file(checkpoint_source, "resolve_config.json", token), encoding="utf-8"
+    ) as fh:
         cfg = json.load(fh)
 
     backbone_name = cfg.get("backbone_name") or cfg.get("backbone")
     trust = bool(cfg.get("trust_remote_code", False))
     try:
-        tokenizer = AutoTokenizer.from_pretrained(checkpoint_source, token=token, trust_remote_code=trust)
+        tokenizer = AutoTokenizer.from_pretrained(
+            checkpoint_source, token=token, trust_remote_code=trust
+        )
     except Exception:
-        tokenizer = AutoTokenizer.from_pretrained(backbone_name, use_fast=True, trust_remote_code=trust)
+        tokenizer = AutoTokenizer.from_pretrained(
+            backbone_name, use_fast=True, trust_remote_code=trust
+        )
 
     bb_cfg = AutoConfig.from_pretrained(backbone_name, trust_remote_code=trust)
     if hasattr(bb_cfg, "reference_compile"):
@@ -138,7 +144,9 @@ def load_v4_for_prefix_causal_finetune(
     return model, kv_encoder, tokenizer, cfg
 
 
-def _gather_token_embeddings(h: torch.Tensor, positions: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+def _gather_token_embeddings(
+    h: torch.Tensor, positions: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
     """Gather ``h[b, pos]`` safely for `-1`-padded index tensor ``(B, N)``."""
     b, seq_len, d = h.shape
     valid = (positions >= 0) & (positions < seq_len)
@@ -234,7 +242,11 @@ def evaluate_prefix_causal_dev(
     tool_tot = 0
     ptr_ok = 0
     ptr_tot = 0
-    dev_type = "cuda" if str(device).startswith("cuda") else ("mps" if str(device).startswith("mps") else "cpu")
+    dev_type = (
+        "cuda"
+        if str(device).startswith("cuda")
+        else ("mps" if str(device).startswith("mps") else "cpu")
+    )
     ctx = (
         torch.autocast(device_type=dev_type, dtype=amp_dtype)
         if amp_dtype is not None and dev_type in ("cuda", "mps")
@@ -244,7 +256,9 @@ def evaluate_prefix_causal_dev(
         rows, batch_size=batch_size, max_tokens_per_batch=max_tokens_per_batch, shuffle=False
     ):
         batch = collate_prefix_causal(chunk, pad_token_id=pad_token_id)
-        batch_dev = {k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()}
+        batch_dev = {
+            k: (v.to(device) if isinstance(v, torch.Tensor) else v) for k, v in batch.items()
+        }
         with ctx:
             h = kv_encoder(
                 input_ids=batch_dev["input_ids"],
@@ -257,7 +271,9 @@ def evaluate_prefix_causal_dev(
         if "tool_positions" in batch_dev and "tool_targets" in batch_dev:
             t_pos = batch_dev["tool_positions"]
             t_emb, t_valid = _gather_token_embeddings(h_fp32, t_pos)
-            t_logits = model.tool_head(t_emb, cls_embedding=h_fp32[:, 0, :]).masked_fill(~t_valid, -1e4)
+            t_logits = model.tool_head(t_emb, cls_embedding=h_fp32[:, 0, :]).masked_fill(
+                ~t_valid, -1e4
+            )
             l_tool = compute_lean_tool_loss(t_logits, batch_dev["tool_targets"])
             if l_tool is not None:
                 batch_losses.append(l_tool)
@@ -267,13 +283,20 @@ def evaluate_prefix_causal_dev(
             tool_ok += int((t_logits.argmax(-1)[m_t] == tt[m_t]).sum().item())
             tool_tot += int(m_t.sum().item())
 
-        if "param_positions" in batch_dev and "cand_starts" in batch_dev and "pointer_positives" in batch_dev:
+        if (
+            "param_positions" in batch_dev
+            and "cand_starts" in batch_dev
+            and "pointer_positives" in batch_dev
+        ):
             p_pos = batch_dev["param_positions"]
             p_emb, p_valid = _gather_token_embeddings(h_fp32, p_pos)
             s_logits = model.pointer_head(
                 p_emb,
                 h_fp32,
-                candidate_masks={"starts": batch_dev["cand_starts"], "ends": batch_dev["cand_ends"]},
+                candidate_masks={
+                    "starts": batch_dev["cand_starts"],
+                    "ends": batch_dev["cand_ends"],
+                },
             )["span_logits"]
             per_k = compute_lean_pointer_loss(s_logits, batch_dev["pointer_positives"])
             pos = batch_dev["pointer_positives"]
@@ -367,7 +390,9 @@ def train_v4_1_prefix_causal(
         hf_bb = getattr(model.backbone, "backbone", None)
         if hf_bb is not None and hasattr(hf_bb, "gradient_checkpointing_enable"):
             try:
-                hf_bb.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+                hf_bb.gradient_checkpointing_enable(
+                    gradient_checkpointing_kwargs={"use_reentrant": False}
+                )
             except TypeError:
                 hf_bb.gradient_checkpointing_enable()
     pad_id = int(getattr(tokenizer, "pad_token_id", 0) or orig_cfg.get("pad_token_id", 0) or 0)
@@ -539,24 +564,26 @@ def train_v4_1_prefix_causal(
                     tqdm.write(
                         f"[v4.1] ep={ep}/{epochs} opt={global_opt_step:4d}/{total_opt_steps} "
                         f"loss={avg_l:.4f} (tool={avg_t:.4f} ptr={avg_p:.4f}) "
-                        f"lr={lr_now:.2e} last={cur_bs}x{cur_len}({cur_bs*cur_len}tok){vram_str} "
+                        f"lr={lr_now:.2e} last={cur_bs}x{cur_len}({cur_bs * cur_len}tok){vram_str} "
                         f"elapsed={elapsed_s:.0f}s"
                     )
-                    _log_event({
-                        "event": "train_step",
-                        "epoch": ep,
-                        "opt_step": global_opt_step,
-                        "micro_step": global_micro_step,
-                        "loss": avg_l,
-                        "tool_loss": avg_t,
-                        "pointer_loss": avg_p,
-                        "lr": lr_now,
-                        "last_bs": cur_bs,
-                        "last_len": cur_len,
-                        "vram_gb": cur_vram_gb,
-                        "peak_vram_gb": peak_vram_gb,
-                        "elapsed_s": elapsed_s,
-                    })
+                    _log_event(
+                        {
+                            "event": "train_step",
+                            "epoch": ep,
+                            "opt_step": global_opt_step,
+                            "micro_step": global_micro_step,
+                            "loss": avg_l,
+                            "tool_loss": avg_t,
+                            "pointer_loss": avg_p,
+                            "lr": lr_now,
+                            "last_bs": cur_bs,
+                            "last_len": cur_len,
+                            "vram_gb": cur_vram_gb,
+                            "peak_vram_gb": peak_vram_gb,
+                            "elapsed_s": elapsed_s,
+                        }
+                    )
                     win_loss = win_tool = win_ptr = 0.0
                     win_n = 0
 
@@ -573,7 +600,11 @@ def train_v4_1_prefix_causal(
                         device=eff_dev,
                         amp_dtype=resolved_amp_dtype,
                     )
-                    rec = {"step": global_opt_step, "epoch": ep, **{f"dev_{k}": v for k, v in dev_m.items()}}
+                    rec = {
+                        "step": global_opt_step,
+                        "epoch": ep,
+                        **{f"dev_{k}": v for k, v in dev_m.items()},
+                    }
                     history.append(rec)
                     _log_event({"event": "dev_eval", **rec})
                     best_tag = ""
@@ -581,11 +612,18 @@ def train_v4_1_prefix_causal(
                         best_dev = dev_m["loss"]
                         _save_v4_1_checkpoint(model, tokenizer, orig_cfg, out_dir, pad_id)
                         best_tag = " [NEW BEST]"
-                        _log_event({"event": "new_best", "step": global_opt_step, "epoch": ep, "best_dev_loss": best_dev})
+                        _log_event(
+                            {
+                                "event": "new_best",
+                                "step": global_opt_step,
+                                "epoch": ep,
+                                "best_dev_loss": best_dev,
+                            }
+                        )
                     tqdm.write(
                         f"  [dev @ opt {global_opt_step}] loss={dev_m['loss']:.4f} "
                         f"(tool={dev_m['tool_loss']:.4f} ptr={dev_m['pointer_loss']:.4f}) "
-                        f"H1={dev_m['h1_acc']*100:.2f}% H3={dev_m['h3_acc']*100:.2f}% "
+                        f"H1={dev_m['h1_acc'] * 100:.2f}% H3={dev_m['h3_acc'] * 100:.2f}% "
                         f"best={best_dev:.4f}{best_tag}"
                     )
 
@@ -603,7 +641,13 @@ def train_v4_1_prefix_causal(
                 amp_dtype=resolved_amp_dtype,
             )
             if dev_rows
-            else {"loss": ep_loss / max(1, len(ep_batches)), "tool_loss": ep_tool / max(1, len(ep_batches)), "pointer_loss": ep_ptr / max(1, len(ep_batches)), "h1_acc": 0.0, "h3_acc": 0.0}
+            else {
+                "loss": ep_loss / max(1, len(ep_batches)),
+                "tool_loss": ep_tool / max(1, len(ep_batches)),
+                "pointer_loss": ep_ptr / max(1, len(ep_batches)),
+                "h1_acc": 0.0,
+                "h3_acc": 0.0,
+            }
         )
         ep_rec = {
             "epoch": ep,
@@ -623,7 +667,7 @@ def train_v4_1_prefix_causal(
         tqdm.write(
             f"[v4.1 epoch {ep}/{epochs} done] "
             f"train_loss={ep_rec['train_loss']:.4f} (tool={ep_rec['train_tool_loss']:.4f} ptr={ep_rec['train_pointer_loss']:.4f}) | "
-            f"dev_loss={dev_end['loss']:.4f} H1={dev_end['h1_acc']*100:.2f}% H3={dev_end['h3_acc']*100:.2f}% "
+            f"dev_loss={dev_end['loss']:.4f} H1={dev_end['h1_acc'] * 100:.2f}% H3={dev_end['h3_acc'] * 100:.2f}% "
             f"best={best_dev:.4f}{best_tag}"
         )
 

@@ -4,23 +4,13 @@ import unittest
 
 
 class TestBoilerplateIntegrity(unittest.TestCase):
-
     def test_imports_data_subpackage(self):
         from spancall.data import (
-            BaseAligner,
-            BaseAugmenter,
-            BaseDatasetLoader,
-            DataAugmenter,
-            DatasetMixer,
-            GroundTruthCall,
-            ParameterSchema,
-            ReverseAligner,
-            SpanTarget,
             Split,
             Stratum,
-            ToolDefinition,
             UnifiedSample,
         )
+
         sample = UnifiedSample(
             sample_id="test_001",
             source_dataset="synthetic",
@@ -34,15 +24,15 @@ class TestBoilerplateIntegrity(unittest.TestCase):
         self.assertEqual(sample.split, Split.TRAIN)
 
     def test_imports_model_subpackage(self):
+        from types import SimpleNamespace
+
+        import torch.nn as nn
+
         from spancall.model import (
-            BaseEncoder,
             BaseHead,
-            CandidateMaskBuilder,
             SpanCallTransformerEncoder,
             ToolHead,
         )
-        from types import SimpleNamespace
-        import torch.nn as nn
 
         class _DummyBackbone(nn.Module):
             config = SimpleNamespace(hidden_size=16)
@@ -52,15 +42,13 @@ class TestBoilerplateIntegrity(unittest.TestCase):
         self.assertTrue(issubclass(ToolHead, BaseHead))
 
     def test_imports_lean_subpackage(self):
+        from spancall.infer import BaseJointDecoder, BaseResolver
         from spancall.lean import (
             LeanJointDecoder,
             LeanLossContainer,
-            LeanPointerHead,
             LeanResolver,
-            LeanSpanCallModel,
             LeanTrainer,
         )
-        from spancall.infer import BaseJointDecoder, BaseResolver
         from spancall.train import BaseTrainer
 
         self.assertTrue(issubclass(LeanJointDecoder, BaseJointDecoder))
@@ -72,19 +60,16 @@ class TestBoilerplateIntegrity(unittest.TestCase):
 
     def test_imports_train_subpackage(self):
         from spancall.train import (
-            BaseCalibrator,
-            BaseTrainer,
-            CosineWarmupSchedule,
-            ModelConfig,
-            OptimizationConfig,
             TrainingConfig,
         )
+
         config = TrainingConfig()
         self.assertEqual(config.optimization.batch_size, 64)
         self.assertEqual(config.optimization.num_epochs, 4)
 
     def test_training_config_from_yaml_roundtrip(self):
         from spancall.train import TrainingConfig
+
         cfg = TrainingConfig.from_yaml("configs/default.yaml")
         self.assertEqual(cfg.model.backbone_name, "answerdotai/ModernBERT-large")
         self.assertEqual(cfg.optimization.learning_rate_encoder, 3e-5)
@@ -99,19 +84,11 @@ class TestBoilerplateIntegrity(unittest.TestCase):
 
     def test_imports_infer_subpackage(self):
         from spancall.infer import (
-            BaseExporter,
-            BaseJointDecoder,
             BaseResolveResult,
-            BaseResolver,
-            BaseTypeCaster,
-            FakeTokenizer,
             NoOpResolver,
-            ParameterResolution,
             ResolveResult,
-            SchemaValidator,
-            ScriptedResolver,
-            StrictTypeCaster,
         )
+
         res = ResolveResult(hit=False, abstain_reason="test")
         self.assertFalse(res.hit)
         self.assertIsInstance(res, BaseResolveResult)
@@ -119,28 +96,18 @@ class TestBoilerplateIntegrity(unittest.TestCase):
 
     def test_imports_agent_subpackage(self):
         from spancall.agent import (
-            BaseAgentLoop,
-            ExecutionTrace,
-            IntegrationVariant,
             RouterMode,
             RoutingDecision,
-            StepTrace,
-            ToolCallRouter,
         )
+
         self.assertEqual(RouterMode.ROUTER, "router")
         self.assertEqual(RoutingDecision.SPANCALL_HIT, "spancall_hit")
 
     def test_imports_eval_subpackage(self):
         from spancall.eval import (
-            AgentMetrics,
-            BaseAgentEvaluator,
-            BaseToolCallEvaluator,
-            ComparativeEvaluator,
-            ComparativeStudyResult,
-            CostMetrics,
             CostModel,
-            ToolCallMetrics,
         )
+
         cm = CostModel(cost_spancall_call=0.07, cost_llm_call=1.0)
         break_even_h = cm.compute_break_even_hit_rate(precision_at_hit=0.95)
         self.assertAlmostEqual(break_even_h, 0.07 / (1.0 - 0.05 * 2.0), delta=0.01)
@@ -148,22 +115,23 @@ class TestBoilerplateIntegrity(unittest.TestCase):
     def test_imports_data_sources(self):
         from spancall.data.sources import (
             BFCLLoader,
-            GlaiveLoader,
+            HermesAgentTracesLoader,
             HermesLoader,
-            TauBenchLoader,
-            ToolBenchLoader,
             XLAMLoader,
         )
+
         xlam = XLAMLoader("dummy/path")
         self.assertEqual(xlam.data_path_or_hub_id, "dummy/path")
-        tau = TauBenchLoader(domain="airline")
-        self.assertEqual(tau.domain, "airline")
+        self.assertIsNotNone(HermesLoader)
+        self.assertIsNotNone(HermesAgentTracesLoader)
+        self.assertIsNotNone(BFCLLoader)
 
     def test_router_defaults(self):
-        from spancall.agent.router import ToolCallRouter, RouterMode, IntegrationVariant
-        from spancall.infer import BaseResolver
-        from spancall.agent.backends.base import BaseLLMBackend
         from unittest.mock import MagicMock
+
+        from spancall.agent.backends.base import BaseLLMBackend
+        from spancall.agent.router import IntegrationVariant, RouterMode, ToolCallRouter
+        from spancall.infer import BaseResolver
 
         router = ToolCallRouter(
             resolver=MagicMock(spec=BaseResolver),

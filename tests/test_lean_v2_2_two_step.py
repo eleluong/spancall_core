@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import torch
 import pytest
+import torch
 
 from spancall.data.schema import (
     GroundTruthCall,
@@ -14,12 +14,12 @@ from spancall.data.schema import (
     UnifiedSample,
 )
 from spancall.eval.toolcall.evaluator import ToolCallEvaluator
+from spancall.infer.base import FakeTokenizer
 from spancall.lean.model import LeanSpanCallModel
 from spancall.lean.resolver import LeanResolver
 from spancall.lean.tensorize import tensorize_sample_lean
 from spancall.lean.trainer import LeanTrainer
 from spancall.model.masks import CandidateMaskBuilder, _RowCtx, classify_parity_miss
-from spancall.infer.base import FakeTokenizer
 
 
 class _FakeEncoder(torch.nn.Module):
@@ -73,8 +73,12 @@ def _weather_schema() -> ToolDefinition:
         name="get_weather",
         description="Get weather for a city",
         parameters=[
-            ParameterSchema(name="city", param_type="string", description="City name", required=True),
-            ParameterSchema(name="country", param_type="string", description="Country name", required=True),
+            ParameterSchema(
+                name="city", param_type="string", description="City name", required=True
+            ),
+            ParameterSchema(
+                name="country", param_type="string", description="Country name", required=True
+            ),
         ],
     )
 
@@ -84,7 +88,9 @@ def _search_schema() -> ToolDefinition:
         name="search_docs",
         description="Search documents",
         parameters=[
-            ParameterSchema(name="city", param_type="string", description="City name", required=True),
+            ParameterSchema(
+                name="city", param_type="string", description="City name", required=True
+            ),
         ],
     )
 
@@ -115,9 +121,7 @@ def test_resolver_defaults_to_two_step_not_the_retired_arm() -> None:
     assert r_old.resolve_mode == "single_pass"
 
     # An empty value must fall back to the protocol, not to the retired arm.
-    assert LeanResolver(
-        model=_model(), max_seq_len=512, resolve_mode=""
-    ).resolve_mode == "two_step"
+    assert LeanResolver(model=_model(), max_seq_len=512, resolve_mode="").resolve_mode == "two_step"
 
 
 def test_unpinned_resolver_resolves_in_two_step() -> None:
@@ -133,9 +137,7 @@ def test_unpinned_resolver_resolves_in_two_step() -> None:
         utterance="weather in Tokyo Japan",
     )
     assert res.features["resolve_mode"] == "two_step"
-    assert res.features["step1_render_T"] == 2, (
-        "an unpinned resolver ran the one-pass protocol"
-    )
+    assert res.features["step1_render_T"] == 2, "an unpinned resolver ran the one-pass protocol"
 
 
 def test_two_step_mode_rerenders_t1_and_preserves_step_clocks() -> None:
@@ -259,7 +261,9 @@ def test_evaluator_reports_collapse_hit_rate_on_utterance_collapse() -> None:
         source_dataset="test",
         utterance="USA",
         tools=[schema],
-        ground_truth_calls=[GroundTruthCall(tool_name="get_weather", arguments={"city": "NYC", "country": "USA"})],
+        ground_truth_calls=[
+            GroundTruthCall(tool_name="get_weather", arguments={"city": "NYC", "country": "USA"})
+        ],
     )
     pred = {
         "sample_id": "s_col",
@@ -317,9 +321,13 @@ def test_classify_parity_miss_reasons() -> None:
     p_str = ParameterSchema(name="loc", param_type="string", description="Location")
     p_int = ParameterSchema(name="count", param_type="integer", description="Count")
 
-    assert classify_parity_miss(p_str, 999, 1005, ctx, max_span_width=8) == "never_generated_entrysnap"
+    assert (
+        classify_parity_miss(p_str, 999, 1005, ctx, max_span_width=8) == "never_generated_entrysnap"
+    )
     assert classify_parity_miss(p_int, 0, 7, ctx, max_span_width=8) == "never_generated_typefilter"
-    assert classify_parity_miss(p_str, 0, len(text), ctx, max_span_width=2) == "never_generated_width"
+    assert (
+        classify_parity_miss(p_str, 0, len(text), ctx, max_span_width=2) == "never_generated_width"
+    )
     assert classify_parity_miss(p_str, 0, 7, ctx, max_span_width=8) == "truncated"
 
 
@@ -337,15 +345,37 @@ def test_tensorize_force_single_tool_renders_t1() -> None:
         source_dataset="test",
         utterance="weather in Tokyo Japan",
         tools=[t2, t1],
-        ground_truth_calls=[GroundTruthCall(tool_name="get_weather", arguments={"city": "Tokyo", "country": "Japan"})],
+        ground_truth_calls=[
+            GroundTruthCall(
+                tool_name="get_weather", arguments={"city": "Tokyo", "country": "Japan"}
+            )
+        ],
         target_spans={
-            "city": [SpanTarget(param_name="city", target_type="utterance_span", canonical_value="Tokyo", utt_rel_start=11, utt_rel_end=16)],
-            "country": [SpanTarget(param_name="country", target_type="utterance_span", canonical_value="Japan", utt_rel_start=17, utt_rel_end=22)],
+            "city": [
+                SpanTarget(
+                    param_name="city",
+                    target_type="utterance_span",
+                    canonical_value="Tokyo",
+                    utt_rel_start=11,
+                    utt_rel_end=16,
+                )
+            ],
+            "country": [
+                SpanTarget(
+                    param_name="country",
+                    target_type="utterance_span",
+                    canonical_value="Japan",
+                    utt_rel_start=17,
+                    utt_rel_end=22,
+                )
+            ],
         },
     )
     tok = FakeTokenizer()
     mb = CandidateMaskBuilder(max_seq_len=512, max_span_width=8)
-    row = tensorize_sample_lean(sample, tok, mb, max_seq_len=512, pack_tools=3, force_single_tool=True)
+    row = tensorize_sample_lean(
+        sample, tok, mb, max_seq_len=512, pack_tools=3, force_single_tool=True
+    )
     assert row is not None
     assert int(row["tool_positions"].numel()) == 1
     assert int(row["tool_targets"].item()) == 0

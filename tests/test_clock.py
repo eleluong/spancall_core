@@ -14,7 +14,7 @@ All expected dates/offsets below were verified against zoneinfo at authoring tim
 """
 
 import unittest
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from zoneinfo import ZoneInfoNotFoundError
 
 from spancall.infer.clock import local_today, tz_offset_minutes
@@ -34,10 +34,14 @@ class LocalTodayTest(unittest.TestCase):
         # of the ±14h/±12h extreme offsets. A caller that ignores the timezone
         # emits the wrong `today` with high confidence at day boundaries (P4).
         utc_now = _utc(2026, 10, 27, 10, 0, 0)
-        self.assertEqual(local_today("Pacific/Kiritimati", utc_now), date(2026, 10, 28))  # UTC+14: already tomorrow
+        self.assertEqual(
+            local_today("Pacific/Kiritimati", utc_now), date(2026, 10, 28)
+        )  # UTC+14: already tomorrow
         self.assertEqual(local_today("UTC", utc_now), date(2026, 10, 27))
         self.assertEqual(local_today("Asia/Saigon", utc_now), date(2026, 10, 27))  # UTC+7
-        self.assertEqual(local_today("Etc/GMT+12", utc_now), date(2026, 10, 26))  # UTC-12: still yesterday
+        self.assertEqual(
+            local_today("Etc/GMT+12", utc_now), date(2026, 10, 26)
+        )  # UTC-12: still yesterday
 
     def test_negative_offset_zone_name_convention(self):
         # IANA fixed-offset zones are inverted: Etc/GMT+12 == UTC-12, Etc/GMT-14 ==

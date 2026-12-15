@@ -1,17 +1,25 @@
 """Unit and parity tests for SpanCall Lean v3.1 upgrades."""
+
 from __future__ import annotations
 
 from datetime import date
 
 import torch
-from datetime import date
-
 import torch.nn as nn
 
-from span_template.template import build_input_multi, tokenize_offset_mapping
-from spancall.data.align import ReverseAligner, _infer_schema_from_arguments, tooldef_to_template_tool
-from spancall.data.flatten import iter_balanced_spans, safe_parse_literal
-from spancall.data.schema import GroundTruthCall, ParameterSchema, Stratum, ToolDefinition, UnifiedSample
+from span_template.template import build_input_multi
+from spancall.data.align import (
+    ReverseAligner,
+    _infer_schema_from_arguments,
+    tooldef_to_template_tool,
+)
+from spancall.data.schema import (
+    GroundTruthCall,
+    ParameterSchema,
+    Stratum,
+    ToolDefinition,
+    UnifiedSample,
+)
 from spancall.infer.cast import StrictTypeCaster
 from spancall.lean.decode import LeanJointDecoder
 from spancall.lean.loss import LeanLossContainer
@@ -20,18 +28,30 @@ from spancall.lean.resolver import LeanResolver
 from spancall.model.masks import CandidateMaskBuilder
 from spancall.train.config import OptimizationConfig
 
-
 # ---------------------------------------------------------------------------
 # 1. Array Mechanism Upgrades
 # ---------------------------------------------------------------------------
+
 
 def test_array_mask_emits_bracket_and_numeric_candidates() -> None:
     tool = ToolDefinition(
         name="matrix_multiply",
         description="Multiply matrices",
         parameters=[
-            ParameterSchema(name="matrix_a", description="", param_type="array", required=True, items_type="number"),
-            ParameterSchema(name="numbers", description="", param_type="array", required=False, items_type="number"),
+            ParameterSchema(
+                name="matrix_a",
+                description="",
+                param_type="array",
+                required=True,
+                items_type="number",
+            ),
+            ParameterSchema(
+                name="numbers",
+                description="",
+                param_type="array",
+                required=False,
+                items_type="number",
+            ),
         ],
     )
     utt = "Multiply [[1, 2], [3, 4]] and numbers [2.1, 3.4, 4.6]."
@@ -56,8 +76,16 @@ def test_array_align_nested_and_empty_lists() -> None:
         name="matrix_multiply",
         description="Multiply matrices",
         parameters=[
-            ParameterSchema(name="matrix_a", description="", param_type="array", required=True, items_type="number"),
-            ParameterSchema(name="tags", description="", param_type="array", required=False, items_type="string"),
+            ParameterSchema(
+                name="matrix_a",
+                description="",
+                param_type="array",
+                required=True,
+                items_type="number",
+            ),
+            ParameterSchema(
+                name="tags", description="", param_type="array", required=False, items_type="string"
+            ),
         ],
     )
     sample = UnifiedSample(
@@ -65,7 +93,11 @@ def test_array_align_nested_and_empty_lists() -> None:
         source_dataset="xlam-60k",
         utterance="Multiply [[1, 2], [3, 4]].",
         tools=[tool],
-        ground_truth_calls=[GroundTruthCall(tool_name="matrix_multiply", arguments={"matrix_a": [[1, 2], [3, 4]], "tags": []})],
+        ground_truth_calls=[
+            GroundTruthCall(
+                tool_name="matrix_multiply", arguments={"matrix_a": [[1, 2], [3, 4]], "tags": []}
+            )
+        ],
     )
     aligned = ReverseAligner().align(sample)
     assert aligned.stratum == Stratum.F
@@ -80,13 +112,26 @@ def test_select_list_choices_doc_order_and_no_container_leak() -> None:
     decoder = LeanJointDecoder(normalize_scores=False)
 
     def _cand(val, cs, ce):
-        return type("C", (), {"canon_value": val, "char_start": cs, "char_end": ce, "region": "utterance", "entry_index": -1})()
+        return type(
+            "C",
+            (),
+            {
+                "canon_value": val,
+                "char_start": cs,
+                "char_end": ce,
+                "region": "utterance",
+                "entry_index": -1,
+            },
+        )()
 
     # broccoli has higher score than chicken, but chicken appears earlier in utterance
     entries = [
         (_cand("broccoli", 20, 28), 0.35),
         (_cand("chicken", 10, 17), 0.30),
-        (_cand("Chicken Tomato Garlic", 10, 38), 0.28),  # overlaps chicken & broccoli -> must be pruned
+        (
+            _cand("Chicken Tomato Garlic", 10, 38),
+            0.28,
+        ),  # overlaps chicken & broccoli -> must be pruned
         (_cand("cheese", 30, 36), 0.25),
     ]
     sel = decoder.select_list_choices(entries)
@@ -121,6 +166,7 @@ def test_cast_array_nested_and_quoted_literals() -> None:
 # 2. Object Mechanism Upgrades
 # ---------------------------------------------------------------------------
 
+
 def test_json_mode_infers_dotted_object_leaves() -> None:
     gt = GroundTruthCall(
         tool_name="json_output",
@@ -149,7 +195,12 @@ def test_literal_object_align_mask_and_cast() -> None:
         source_dataset="xlam-60k",
         utterance=utt,
         tools=[tool],
-        ground_truth_calls=[GroundTruthCall(tool_name="merge_dictionaries", arguments={"dict1": {"a": 1, "b": 2}, "dict2": {"b": 3, "c": 4}})],
+        ground_truth_calls=[
+            GroundTruthCall(
+                tool_name="merge_dictionaries",
+                arguments={"dict1": {"a": 1, "b": 2}, "dict2": {"b": 3, "c": 4}},
+            )
+        ],
     )
     aligned = ReverseAligner().align(sample)
     assert aligned.stratum == Stratum.F
@@ -170,19 +221,25 @@ def test_literal_object_align_mask_and_cast() -> None:
 
 
 def test_upgrade_opaque_object_schemas_legacy_split() -> None:
-    from scripts.realign_v2 import _upgrade_opaque_object_schemas
+    from archive.scripts.realign_v2 import _upgrade_opaque_object_schemas
 
     tool = ToolDefinition(
         name="calc_loan",
         description="",
-        parameters=[ParameterSchema(name="terms", description="", param_type="object", required=True)],
+        parameters=[
+            ParameterSchema(name="terms", description="", param_type="object", required=True)
+        ],
     )
     s1 = UnifiedSample(
         sample_id="h1",
         source_dataset="hermes",
         utterance="Loan 500000 for 30 years.",
         tools=[tool],
-        ground_truth_calls=[GroundTruthCall(tool_name="calc_loan", arguments={"terms": {"amount": 500000, "years": 30}})],
+        ground_truth_calls=[
+            GroundTruthCall(
+                tool_name="calc_loan", arguments={"terms": {"amount": 500000, "years": 30}}
+            )
+        ],
     )
     n_upg = _upgrade_opaque_object_schemas([s1])
     assert n_upg == 1
@@ -195,6 +252,7 @@ def test_upgrade_opaque_object_schemas_legacy_split() -> None:
 # 3. Loss Re-Weighting
 # ---------------------------------------------------------------------------
 
+
 def test_loss_defaults_and_focal_multi_pos_weighting() -> None:
     opt = OptimizationConfig()
     assert opt.lambda_pointer == 2.0
@@ -202,7 +260,9 @@ def test_loss_defaults_and_focal_multi_pos_weighting() -> None:
     assert opt.pointer_focal_gamma == 1.0
     assert opt.multi_pos_slot_weight == 1.5
 
-    logits = torch.tensor([[[5.0, 0.0, 0.0], [0.1, 0.0, 0.0]]])  # slot 0 easy, slot 1 hard + multi-pos
+    logits = torch.tensor(
+        [[[5.0, 0.0, 0.0], [0.1, 0.0, 0.0]]]
+    )  # slot 0 easy, slot 1 hard + multi-pos
     pos = torch.tensor([[[0, -1], [0, 1]]])
     base_loss = LeanLossContainer(lambda_pointer=1.0, lambda_tool=1.0)
     v31_loss = LeanLossContainer(
@@ -223,10 +283,13 @@ def test_loss_defaults_and_focal_multi_pos_weighting() -> None:
 # 4. Batched / Parallel Evaluation Parity
 # ---------------------------------------------------------------------------
 
+
 class _TinyTokenizer:
     pad_token_id = 0
 
-    def __call__(self, text: str, return_offsets_mapping: bool = False, add_special_tokens: bool = False):
+    def __call__(
+        self, text: str, return_offsets_mapping: bool = False, add_special_tokens: bool = False
+    ):
         ids = [ord(ch) % 127 + 1 for ch in text]
         out = {"input_ids": ids}
         if return_offsets_mapping:
@@ -251,10 +314,29 @@ def test_batched_eval_matches_sequential_resolver() -> None:
     enc = _TinyEncoder(hidden_dim=16)
     model = LeanSpanCallModel(encoder=enc, head_dim=8, max_span_width=8, hidden_dim=16)
     tok = _TinyTokenizer()
-    resolver = LeanResolver(model=model, encoder=enc, tokenizer=tok, max_seq_len=512, max_span_width=8, resolve_mode="two_step")
+    resolver = LeanResolver(
+        model=model,
+        encoder=enc,
+        tokenizer=tok,
+        max_seq_len=512,
+        max_span_width=8,
+        resolve_mode="two_step",
+    )
 
-    t1 = ToolDefinition(name="get_weather", description="Weather", parameters=[ParameterSchema(name="city", description="", param_type="string", required=True)])
-    t2 = ToolDefinition(name="book_flight", description="Flight", parameters=[ParameterSchema(name="dest", description="", param_type="string", required=True)])
+    t1 = ToolDefinition(
+        name="get_weather",
+        description="Weather",
+        parameters=[
+            ParameterSchema(name="city", description="", param_type="string", required=True)
+        ],
+    )
+    t2 = ToolDefinition(
+        name="book_flight",
+        description="Flight",
+        parameters=[
+            ParameterSchema(name="dest", description="", param_type="string", required=True)
+        ],
+    )
 
     samples = [
         ([t1, t2], "Check weather in Tokyo please", None, None),
@@ -280,10 +362,25 @@ def test_batched_eval_matches_sequential_resolver() -> None:
         assert sr.hit == br.hit
 
     oracle_items = [
-        {"schema": t1, "utterance": "Weather in London", "recent_context": None, "now": None, "context_schemas": [t1]},
-        {"schema": t2, "utterance": "Flight to Paris", "recent_context": None, "now": None, "context_schemas": [t2]},
+        {
+            "schema": t1,
+            "utterance": "Weather in London",
+            "recent_context": None,
+            "now": None,
+            "context_schemas": [t1],
+        },
+        {
+            "schema": t2,
+            "utterance": "Flight to Paris",
+            "recent_context": None,
+            "now": None,
+            "context_schemas": [t2],
+        },
     ]
-    seq_or = [resolver.try_resolve(it["schema"], it["utterance"], context_schemas=it["context_schemas"]) for it in oracle_items]
+    seq_or = [
+        resolver.try_resolve(it["schema"], it["utterance"], context_schemas=it["context_schemas"])
+        for it in oracle_items
+    ]
     bat_or = resolver.resolve_oracle_batch(oracle_items, batch_size=2, num_workers=2)
     for so, bo in zip(seq_or, bat_or):
         assert so.tool_name == bo.tool_name

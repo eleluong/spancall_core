@@ -88,7 +88,11 @@ class SpanCallChatModel:
         self._bound_tools: List[ToolLike] = list(tools or ())
 
     def bind_tools(self, tools: Sequence[ToolLike], **kwargs: Any) -> "SpanCallChatModel":
-        bound = self._model.bind_tools(tools, **kwargs) if hasattr(self._model, "bind_tools") else self._model
+        bound = (
+            self._model.bind_tools(tools, **kwargs)
+            if hasattr(self._model, "bind_tools")
+            else self._model
+        )
         return SpanCallChatModel(
             bound,
             engine=self._router.engine,
@@ -116,7 +120,9 @@ class SpanCallChatModel:
     async def ainvoke(self, messages: Sequence[Any], **kwargs: Any) -> Any:
         norm = [_normalize_langchain_message(m) for m in messages]
 
-        async def _llm_async(msgs: Sequence[Mapping[str, Any]], call_tools: Optional[Sequence[Any]]) -> Any:
+        async def _llm_async(
+            msgs: Sequence[Mapping[str, Any]], call_tools: Optional[Sequence[Any]]
+        ) -> Any:
             del call_tools
             return await self._model.ainvoke(list(msgs), **kwargs)
 

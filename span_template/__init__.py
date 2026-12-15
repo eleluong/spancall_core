@@ -36,8 +36,8 @@ from .sanitize import (
     SPECIAL_MARKER_TOKENS,
     SanitizeError,
     SanitizeResult,
-    sanitize_utterance,
     check_recent_value,
+    sanitize_utterance,
 )
 from .template import (
     GateResult,

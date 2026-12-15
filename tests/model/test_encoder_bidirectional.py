@@ -13,9 +13,10 @@ no HF download and no dependence on HF attention-implementation internals.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import torch
 import torch.nn as nn
-from types import SimpleNamespace
 
 from spancall.model.encoder import BaseEncoder, SpanCallTransformerEncoder
 from spancall.train.config import ModelConfig
@@ -144,10 +145,13 @@ def test_default_backbone_is_modernbert_large_and_window_is_4k() -> None:
     assert enc.__init__.__defaults__ is not None
     assert enc.__init__.__defaults__[0] == "answerdotai/ModernBERT-large"
 
+
 def test_encoder_syncs_tokenizer_model_max_length() -> None:
     """Tokenizer window is forced to the backbone window (no 1e30 sentinel / stale 512)."""
-    import torch.nn as nn
     from types import SimpleNamespace
+
+    import torch.nn as nn
+
     from spancall.model.encoder import SpanCallTransformerEncoder
 
     class _BB(nn.Module):

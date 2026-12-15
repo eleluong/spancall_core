@@ -126,9 +126,7 @@ def build_modernbert_ct2_spec(
     _set_no_bias_layer_norm(spec.encoder.layernorm_embedding, hf_backbone.embeddings.norm)
     _set_no_bias_layer_norm(spec.encoder.layer_norm, hf_backbone.final_norm)
 
-    for layer_idx, (layer_spec, layer) in enumerate(
-        zip(spec.encoder.layer, hf_backbone.layers)
-    ):
+    for layer_idx, (layer_spec, layer) in enumerate(zip(spec.encoder.layer, hf_backbone.layers)):
         uses_local = ModernBertLoader._layer_uses_local_attention(config, layer_idx)
         layer_spec.self_attention.rotary_base = np.dtype("float32").type(
             local_theta if uses_local else global_theta
@@ -204,7 +202,9 @@ def build_ultrabert_ct2_spec(
         layernorm_embedding=has_emb_norm,
         ffn_glu=True,
         rms_norm=True,
-        num_heads_kv=int(num_kv_heads) if num_kv_heads is not None and int(num_kv_heads) != num_heads else None,
+        num_heads_kv=int(num_kv_heads)
+        if num_kv_heads is not None and int(num_kv_heads) != num_heads
+        else None,
         head_dim=int(head_dim) if head_dim is not None else None,
         rotary_dim=0,
         rotary_interleave=False,
@@ -306,7 +306,9 @@ def export_ct2_bundle(
 
     out_dir = Path(output_dir)
     if out_dir.exists() and not force:
-        raise FileExistsError(f"Output directory already exists: {out_dir} (pass force=True to overwrite)")
+        raise FileExistsError(
+            f"Output directory already exists: {out_dir} (pass force=True to overwrite)"
+        )
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if hasattr(tokenizer, "add_special_tokens"):
@@ -318,7 +320,9 @@ def export_ct2_bundle(
     encoder_wrapper = getattr(model, "backbone", None)
     hf_backbone = getattr(encoder_wrapper, "backbone", encoder_wrapper)
     if hf_backbone is None or not hasattr(hf_backbone, "config"):
-        raise ValueError("Model must expose backbone.config (SpanCallTransformerEncoder -> AutoModel).")
+        raise ValueError(
+            "Model must expose backbone.config (SpanCallTransformerEncoder -> AutoModel)."
+        )
 
     cfg_dict = (
         hf_backbone.config.to_dict()
@@ -332,7 +336,9 @@ def export_ct2_bundle(
         or getattr(encoder_wrapper, "model_name_or_path", "")
         or cfg_dict.get("_name_or_path", "")
     )
-    eff_bb_type = backbone_type or rc.get("backbone_type") or infer_backbone_type(backbone_name, cfg_dict)
+    eff_bb_type = (
+        backbone_type or rc.get("backbone_type") or infer_backbone_type(backbone_name, cfg_dict)
+    )
 
     if eff_bb_type == "modernbert":
         spec = build_modernbert_ct2_spec(hf_backbone, tokenizer)
@@ -447,7 +453,9 @@ class CTranslate2BundleExporter:
         from spancall.lean.model import LeanSpanCallModel
         from spancall.model.encoder import SpanCallTransformerEncoder
 
-        with open(_resolve_file(path_or_repo, "resolve_config.json", token), encoding="utf-8") as fh:
+        with open(
+            _resolve_file(path_or_repo, "resolve_config.json", token), encoding="utf-8"
+        ) as fh:
             rc = json.load(fh)
 
         backbone_name = rc.get("backbone_name") or rc.get("backbone")
@@ -506,7 +514,9 @@ def _cli() -> None:
     parser = argparse.ArgumentParser(
         description="Convert a SpanCall checkpoint to a CTranslate2 inference bundle."
     )
-    parser.add_argument("--source", required=True, help="Local checkpoint directory or HuggingFace repo id")
+    parser.add_argument(
+        "--source", required=True, help="Local checkpoint directory or HuggingFace repo id"
+    )
     parser.add_argument("--out", required=True, help="Destination CTranslate2 bundle directory")
     parser.add_argument(
         "--quantization",
@@ -515,7 +525,9 @@ def _cli() -> None:
         help="CTranslate2 weight quantization (default: float32)",
     )
     parser.add_argument("--token", default=None, help="Optional HF Hub token")
-    parser.add_argument("--force", action="store_true", default=True, help="Overwrite existing output dir")
+    parser.add_argument(
+        "--force", action="store_true", default=True, help="Overwrite existing output dir"
+    )
     args = parser.parse_args()
     summary = CTranslate2BundleExporter.from_hub_or_dir(
         args.source,

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
 import json
+from dataclasses import asdict
 from pathlib import Path
 
 from spancall.data.schema import (
@@ -29,11 +29,17 @@ def _tool(name: str, param: str = "city") -> ToolDefinition:
     return ToolDefinition(
         name=name,
         description=f"Run {name}",
-        parameters=[ParameterSchema(name=param, description=f"{param} arg", param_type="string", required=True)],
+        parameters=[
+            ParameterSchema(
+                name=param, description=f"{param} arg", param_type="string", required=True
+            )
+        ],
     )
 
 
-def _sample(sid: str, tools: list[ToolDefinition], gt_name: str, stratum: Stratum = Stratum.F) -> UnifiedSample:
+def _sample(
+    sid: str, tools: list[ToolDefinition], gt_name: str, stratum: Stratum = Stratum.F
+) -> UnifiedSample:
     return UnifiedSample(
         sample_id=sid,
         source_dataset="hermes_eval",
@@ -57,7 +63,9 @@ def _sample(sid: str, tools: list[ToolDefinition], gt_name: str, stratum: Stratu
     )
 
 
-def _sample_dict(sid: str, tools: list[ToolDefinition], gt_name: str, stratum: Stratum = Stratum.F) -> dict:
+def _sample_dict(
+    sid: str, tools: list[ToolDefinition], gt_name: str, stratum: Stratum = Stratum.F
+) -> dict:
     d = asdict(_sample(sid, tools, gt_name, stratum))
     d["stratum"] = stratum.value
     d["split"] = d["split"].value if hasattr(d["split"], "value") else d["split"]
@@ -98,7 +106,11 @@ def test_build_stratified_eval_subset_excludes_missing_schema(tmp_path: Path) ->
     rows = []
     # 10 F_func rows
     for i in range(10):
-        rows.append(_sample_dict(f"func-{i}", [_tool("get_weather"), _tool("get_time")], "get_weather", Stratum.F))
+        rows.append(
+            _sample_dict(
+                f"func-{i}", [_tool("get_weather"), _tool("get_time")], "get_weather", Stratum.F
+            )
+        )
     # 5 F_json rows
     for i in range(5):
         rows.append(_sample_dict(f"json-{i}", [_tool("json_output")], "json_output", Stratum.F))
@@ -110,15 +122,21 @@ def test_build_stratified_eval_subset_excludes_missing_schema(tmp_path: Path) ->
         rows.append(_sample_dict(f"aadv-{i}::r7", [_tool("get_weather")], "get_weather", Stratum.A))
     # 6 A_missing_gt_schema rows (must be excluded)
     for i in range(6):
-        rows.append(_sample_dict(f"miss-{i}", [_tool("ExpertQAExtractor")], "json_output", Stratum.A))
+        rows.append(
+            _sample_dict(f"miss-{i}", [_tool("ExpertQAExtractor")], "json_output", Stratum.A)
+        )
 
     src.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
 
-    summary = build_stratified_eval_subset("hermes_eval", str(tmp_path), str(out), limit=20, seed=42)
+    summary = build_stratified_eval_subset(
+        "hermes_eval", str(tmp_path), str(out), limit=20, seed=42
+    )
     assert summary["available_by_cohort"]["A_missing_gt_schema"] == 6
     assert summary["sampled_total"] == 20
 
-    sampled = [json.loads(l) for l in out.read_text(encoding="utf-8").splitlines() if l.strip()]
+    sampled = [
+        json.loads(line) for line in out.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
     cohorts = {classify_eval_cohort(r) for r in sampled}
     assert "A_missing_gt_schema" not in cohorts
     assert {"F_func", "F_json", "A_clean", "A_adv"}.issubset(cohorts)
@@ -147,12 +165,20 @@ def test_eval_param_extraction_context_mode_single_vs_all(tmp_path: Path) -> Non
 
     res = _DummyCtxResolver()
     m_single = eval_param_extraction_lean(
-        str(src), resolver=res, data_dir=str(tmp_path),
-        context_mode="single", exclude_tools=["json_output"], quiet=True,
+        str(src),
+        resolver=res,
+        data_dir=str(tmp_path),
+        context_mode="single",
+        exclude_tools=["json_output"],
+        quiet=True,
     )
     m_all = eval_param_extraction_lean(
-        str(src), resolver=res, data_dir=str(tmp_path),
-        context_mode="all", exclude_tools=["json_output"], quiet=True,
+        str(src),
+        resolver=res,
+        data_dir=str(tmp_path),
+        context_mode="all",
+        exclude_tools=["json_output"],
+        quiet=True,
     )
     assert m_single["n"] == 1
     assert m_single["render_T_hist"] == {"1": 1}

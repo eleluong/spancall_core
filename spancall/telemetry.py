@@ -117,9 +117,7 @@ class ShadowAggregator:
     def summary(self) -> Dict[str, Any]:
         with self._lock:
             hit_rate = self.spancall_hits / self.total if self.total else 0.0
-            shadow_agr = (
-                self.shadow_matched / self.shadow_total if self.shadow_total else 0.0
-            )
+            shadow_agr = self.shadow_matched / self.shadow_total if self.shadow_total else 0.0
             prose_fpr = (
                 self.shadow_false_hit_on_prose / self.shadow_total if self.shadow_total else 0.0
             )

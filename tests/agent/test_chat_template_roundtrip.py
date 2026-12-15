@@ -93,10 +93,10 @@ def test_q9_1_s_inject_history_renders_to_golden_bytes() -> None:
         "Book flight F001"
         "<turn|>\n"
         "<|turn>model\n"
-        "<|tool_call>call:book_flight{flight_id:<|\"|>F001<|\"|>}<tool_call|>"
-        "<|tool_response>response:book_flight{value:<|\"|>"
+        '<|tool_call>call:book_flight{flight_id:<|"|>F001<|"|>}<tool_call|>'
+        '<|tool_response>response:book_flight{value:<|"|>'
         '{"booking_ref": "BR-1001"}'
-        "<|\"|>}<tool_response|>"
+        '<|"|>}<tool_response|>'
     )
 
 
@@ -108,8 +108,8 @@ def test_q9_1_native_and_s_inject_history_render_byte_identical() -> None:
     injected = _render(_injected_history(payload, output))
     assert native == injected
     # Both carry the native tool-call / tool-response markers.
-    assert "<|tool_call>call:book_flight{flight_id:<|\"|>F001<|\"|>}<tool_call|>" in injected
-    assert "<|tool_response>response:book_flight{value:<|\"|>" in injected
+    assert '<|tool_call>call:book_flight{flight_id:<|"|>F001<|"|>}<tool_call|>' in injected
+    assert '<|tool_response>response:book_flight{value:<|"|>' in injected
 
 
 def test_q9_1_round_trip_with_multi_key_nested_arguments() -> None:
@@ -126,14 +126,16 @@ def test_q9_1_round_trip_with_multi_key_nested_arguments() -> None:
     # Jinja ``dictsort`` orders keys alphabetically at every nesting level, so
     # ``price_range`` renders max-before-min; sequences keep insertion order.
     assert "price_range:{max:250,min:100}" in injected
-    assert "tags:[<|\"|>direct<|\"|>,<|\"|>night<|\"|>]" in injected
+    assert 'tags:[<|"|>direct<|"|>,<|"|>night<|"|>]' in injected
 
 
 def test_q9_1_tool_response_with_mapping_output() -> None:
     """Even a dict-typed tool response stringifies consistently on both sides."""
     router = ToolCallRouter(resolver=None, llm_backend=None)  # type: ignore[arg-type]
     # synthesize_tool_response JSON-stringifies non-str outputs.
-    injected = router.synthesize_tool_response("book_flight", {"booking_ref": "BR-1002"}, "call_spancall_0")
+    injected = router.synthesize_tool_response(
+        "book_flight", {"booking_ref": "BR-1002"}, "call_spancall_0"
+    )
     native = {
         "role": "tool",
         "tool_call_id": "call_native_9",
@@ -208,5 +210,5 @@ def test_q9_1_loop_s_inject_history_round_trips_through_template() -> None:
     # The tool executed: output should be the booking ref JSON.
     assert trace.steps[0].tool_output == '{"booking_ref": "BR-1001"}'
     rendered = _render(messages)
-    assert "<|tool_call>call:book_flight{flight_id:<|\"|>F001<|\"|>}<tool_call|>" in rendered
+    assert '<|tool_call>call:book_flight{flight_id:<|"|>F001<|"|>}<tool_call|>' in rendered
     assert 'response:book_flight{value:<|"|>{"booking_ref": "BR-1001"}<|"|>}' in rendered

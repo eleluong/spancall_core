@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
-from spancall.infer.base import BaseResolveResult, BaseResolver
+from spancall.infer.base import BaseResolver, BaseResolveResult
 from spancall.integrations import (
     MCPToolAdapter,
     SpanCallChatModel,
@@ -28,9 +27,13 @@ class _ChainResolver(BaseResolver):
         self.fail_on_second = fail_on_second
 
     def try_resolve(self, schema, utterance, recent_context=None, now=None, **kwargs):
-        return self.try_resolve_candidates([schema], utterance, recent_context=recent_context, now=now, **kwargs)
+        return self.try_resolve_candidates(
+            [schema], utterance, recent_context=recent_context, now=now, **kwargs
+        )
 
-    def try_resolve_candidates(self, candidate_schemas, utterance, recent_context=None, now=None, **kwargs):
+    def try_resolve_candidates(
+        self, candidate_schemas, utterance, recent_context=None, now=None, **kwargs
+    ):
         names = [t.name for t in candidate_schemas]
         ctx_map = {str(r.get("key")): str(r.get("value")) for r in (recent_context or ())}
         self.calls.append({"names": names, "ctx": ctx_map})
@@ -177,6 +180,8 @@ def test_mcp_langgraph_and_agents_integrations() -> None:
     assert out["tool_calls"][0]["function"]["name"] == "get_user"
 
     # OpenAI Agents SDK helper wraps client cleanly
-    dummy_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kw: None)))
+    dummy_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kw: None))
+    )
     wrapped = create_spancall_openai_client(engine, openai_client=dummy_client, is_async=False)
     assert hasattr(wrapped, "spancall_router")

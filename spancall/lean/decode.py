@@ -88,8 +88,12 @@ class _Cand:
 
 def _coerce_entry(entry: Any) -> _Cand:
     """Turn one (candidate, score) entry into a normalized _Cand."""
-    if not (isinstance(entry, (tuple, list)) and len(entry) == 2 and isinstance(entry[1], (int, float))):
-        raise TypeError(f"candidate entries must be (candidate, score) pairs, got {type(entry).__name__}")
+    if not (
+        isinstance(entry, (tuple, list)) and len(entry) == 2 and isinstance(entry[1], (int, float))
+    ):
+        raise TypeError(
+            f"candidate entries must be (candidate, score) pairs, got {type(entry).__name__}"
+        )
     obj, score = entry
     score = float(score)
 
@@ -469,4 +473,3 @@ class LeanJointDecoder(BaseJointDecoder):
         s1, e1 = span1
         s2, e2 = span2
         return (s1 < s2 and e2 < e1) or (s2 < s1 and e1 < e2)
-

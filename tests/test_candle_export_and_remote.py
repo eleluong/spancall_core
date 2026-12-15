@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Mapping, Optional
 import torch
 from safetensors.torch import load_file
 
-from scripts.export_parity_fixtures import _build_synthetic_resolver, export_parity_fixtures
+from scripts.runtime.export_parity_fixtures import _build_synthetic_resolver, export_parity_fixtures
 from span_template.sanitize import SPECIAL_MARKER_TOKENS
 from span_template.stamp import template_fingerprint
 from spancall.agent.backends.base import BaseLLMBackend
@@ -229,7 +229,9 @@ def test_remote_clients_and_router_integration() -> None:
     weather = ToolDefinition(
         name="get_weather",
         description="Get weather",
-        parameters=[ParameterSchema(name="city", description="City", param_type="string", required=True)],
+        parameters=[
+            ParameterSchema(name="city", description="City", param_type="string", required=True)
+        ],
     )
     batch_tool = ToolDefinition(
         name="batch_lookup",
@@ -283,7 +285,9 @@ def test_remote_clients_and_router_integration() -> None:
     # Verify decoder/search options flow into /v1/resolve payloads.
     captured: List[Mapping[str, Any]] = []
 
-    def _capture_request(method: str, path: str, body: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    def _capture_request(
+        method: str, path: str, body: Optional[Mapping[str, Any]] = None
+    ) -> Dict[str, Any]:
         if path == "/v1/resolve" and body is not None:
             captured.append(json.loads(json.dumps(body)))
         return _mock_request_json(method, path, body)

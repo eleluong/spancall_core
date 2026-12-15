@@ -25,15 +25,14 @@ from spancall.lean.loss import LeanLossContainer, compute_lean_pointer_loss
 from spancall.lean.model import LeanPointerHead, LeanSpanCallModel
 from spancall.lean.resolver import (
     LeanParameterResolution,
-    LeanResolveResult,
     LeanResolver,
+    LeanResolveResult,
 )
 from spancall.lean.tensorize import (
     LeanBatchCollate,
     has_positive_targets,
     tensorize_sample_lean,
 )
-from spancall.lean.tpu_trainer import LeanTPUTrainer, TPUBatchCollate
 from spancall.lean.trainer import LeanTrainer, build_lean_optimizer_groups
 
 __all__ = [
@@ -49,9 +48,7 @@ __all__ = [
     "has_positive_targets",
     "tensorize_sample_lean",
     "LeanBatchCollate",
-    "TPUBatchCollate",
     "LeanTrainer",
-    "LeanTPUTrainer",
     "build_lean_optimizer_groups",
     "eval_param_extraction_lean",
     "param_is_groundable",
@@ -61,4 +58,3 @@ __all__ = [
     "EXTRACTABLE_TARGET_TYPES",
     "NON_EXTRACTABLE_TARGET_TYPES",
 ]
-

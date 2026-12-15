@@ -138,7 +138,9 @@ def _coerce_tool(t: ToolLike) -> ToolDefinition:
                     required=name in required,
                     enum=list(spec["enum"]) if spec.get("enum") is not None else None,
                     default=spec.get("default"),
-                    items_type=_json_type(items) if isinstance(items, Mapping) and "type" in items else None,
+                    items_type=_json_type(items)
+                    if isinstance(items, Mapping) and "type" in items
+                    else None,
                 )
             )
     else:  # SpanCall-native list of param dicts
@@ -177,7 +179,9 @@ def make_openai_client(base_url: Optional[str] = None, api_key: Optional[str] = 
 # Orchestrator
 # --------------------------------------------------------------------------- #
 def _lean_row(res: Any, sid: str) -> Dict[str, Any]:
-    calls = [c.as_dict() if hasattr(c, "as_dict") else c for c in (getattr(res, "calls", None) or [])]
+    calls = [
+        c.as_dict() if hasattr(c, "as_dict") else c for c in (getattr(res, "calls", None) or [])
+    ]
     hit = bool(getattr(res, "hit", False))
     return {
         "sample_id": sid,
@@ -315,9 +319,7 @@ class SpanCallLLM:
             return self._full_llm(sample, pol, lean)
 
         # hybrid_fill / hybrid_fill_schema
-        plan = plan_hybrid_fill(
-            sample, lean, mode=pol.value, fill_optional=self.fill_optional
-        )
+        plan = plan_hybrid_fill(sample, lean, mode=pol.value, fill_optional=self.fill_optional)
         if plan.action == "spancall_hit":
             return self._outcome(lean, pol, "spancall", lean)
         if plan.action == "full_fallback":
@@ -335,12 +337,16 @@ class SpanCallLLM:
             reasoning_effort=self.reasoning_effort,
         )
         row = finalize_hybrid_fill_row(plan, lean, resp, None, model=self.model)
-        return self._outcome(row, pol, "spancall+llm_fill" if row.get("hit") else "none", lean, llm=True)
+        return self._outcome(
+            row, pol, "spancall+llm_fill" if row.get("hit") else "none", lean, llm=True
+        )
 
     # ------------------------------------------------------------------ #
     def _client(self) -> Any:
         if self.llm is None:
-            raise ValueError("this policy needs an LLM: pass `llm=` (OpenAI client) or use from_pretrained(base_url=...)")
+            raise ValueError(
+                "this policy needs an LLM: pass `llm=` (OpenAI client) or use from_pretrained(base_url=...)"
+            )
         return self.llm
 
     def _model(self) -> str:

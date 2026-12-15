@@ -51,12 +51,32 @@ _MULTIPLIER = {"k": 1_000, "m": 1_000_000, "b": 1_000_000_000}
 # trailing 'm' (meters) or 'K' (Kelvin) is a unit suffix, not a 10^6 / 10^3
 # numeric multiplier.
 _SI_METER_KEYWORDS = (
-    "meter", "metre", "height", "base", "length", "width", "depth",
-    "distance", "altitude", "elevation", "sea_level", "sea level",
-    "radius", "diameter", "perimeter", "displacement", "position",
+    "meter",
+    "metre",
+    "height",
+    "base",
+    "length",
+    "width",
+    "depth",
+    "distance",
+    "altitude",
+    "elevation",
+    "sea_level",
+    "sea level",
+    "radius",
+    "diameter",
+    "perimeter",
+    "displacement",
+    "position",
 )
 _SI_KELVIN_KEYWORDS = (
-    "kelvin", "temp", "thermal", "heat", "boil", "melt", "entropy",
+    "kelvin",
+    "temp",
+    "thermal",
+    "heat",
+    "boil",
+    "melt",
+    "entropy",
 )
 
 
@@ -70,6 +90,7 @@ def _is_si_unit_suffix(raw_suffix: str, ps: Optional[ParameterSchema]) -> bool:
     if raw_suffix in ("k", "K") and any(kw in hay for kw in _SI_KELVIN_KEYWORDS):
         return True
     return False
+
 
 # Q4 boundary punctuation to trim from extracted utterance text.
 _START_TRIM_RE = re.compile(r"^[\s,.;:!?)(\"']+")
@@ -151,9 +172,7 @@ class StrictTypeCaster(BaseTypeCaster):
     def _utterance_start(rendered_entries: Sequence[Any]) -> Optional[int]:
         """Absolute offset of the utterance line within the rendered text."""
         starts = [
-            e.char_start
-            for e in rendered_entries
-            if getattr(e, "segment", None) == "utterance"
+            e.char_start for e in rendered_entries if getattr(e, "segment", None) == "utterance"
         ]
         return min(starts) if starts else None
 
@@ -192,9 +211,7 @@ class StrictTypeCaster(BaseTypeCaster):
         return True, _trim(text), None
 
     @staticmethod
-    def _snap_word_boundaries(
-        orig: str, s: int, e: int, text: str
-    ) -> Tuple[str, Optional[str]]:
+    def _snap_word_boundaries(orig: str, s: int, e: int, text: str) -> Tuple[str, Optional[str]]:
         """Q4.2: expand to word boundary when the partial piece is <= 1 char."""
         if not orig:
             return text, None
@@ -252,7 +269,11 @@ class StrictTypeCaster(BaseTypeCaster):
         """
         region = getattr(choice, "region", "value")
         span = getattr(choice, "span", None)
-        if span is None and getattr(choice, "char_start", None) is not None and getattr(choice, "char_end", None) is not None:
+        if (
+            span is None
+            and getattr(choice, "char_start", None) is not None
+            and getattr(choice, "char_end", None) is not None
+        ):
             span = (getattr(choice, "char_start"), getattr(choice, "char_end"))
         if region == "utterance" and output is not None and span is not None:
             ok, raw, reason = self.extract_original(
@@ -409,7 +430,11 @@ class StrictTypeCaster(BaseTypeCaster):
                     return True, parsed
                 raw_it = ps.items_type
                 if isinstance(raw_it, (list, tuple)):
-                    non_null = [str(x).strip().lower() for x in raw_it if x is not None and str(x).strip().lower() != "null"]
+                    non_null = [
+                        str(x).strip().lower()
+                        for x in raw_it
+                        if x is not None and str(x).strip().lower() != "null"
+                    ]
                     items_type = non_null[0] if non_null else "string"
                 else:
                     items_type = str(raw_it or "string").strip().lower()
@@ -436,7 +461,11 @@ class StrictTypeCaster(BaseTypeCaster):
             return False, None
         raw_it = ps.items_type
         if isinstance(raw_it, (list, tuple)):
-            non_null = [str(x).strip().lower() for x in raw_it if x is not None and str(x).strip().lower() != "null"]
+            non_null = [
+                str(x).strip().lower()
+                for x in raw_it
+                if x is not None and str(x).strip().lower() != "null"
+            ]
             items_type = non_null[0] if non_null else "string"
         else:
             items_type = str(raw_it or "string").strip().lower()
@@ -501,9 +530,7 @@ class SchemaValidator:
             ``(valid, reason)``; reason is None when valid.
         """
         payload = self.apply_defaults(payload, tool_schema)
-        missing = [
-            p.name for p in tool_schema.parameters if p.required and p.name not in payload
-        ]
+        missing = [p.name for p in tool_schema.parameters if p.required and p.name not in payload]
         if missing:
             return False, f"missing_required:{','.join(missing)}"
         for p in tool_schema.parameters:
@@ -561,7 +588,9 @@ class SchemaValidator:
             return False
         properties: Dict[str, Any] = {}
         for p in tool_schema.parameters:
-            prop: Dict[str, Any] = {"type": _JSON_TYPE.get((p.param_type or "string").lower(), "string")}
+            prop: Dict[str, Any] = {
+                "type": _JSON_TYPE.get((p.param_type or "string").lower(), "string")
+            }
             if p.enum is not None:
                 prop["enum"] = list(p.enum)
             if p.default is not None:

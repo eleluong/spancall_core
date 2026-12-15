@@ -54,9 +54,7 @@ class CTranslate2SpanCallEncoder(BaseEncoder, nn.Module):
         )
         # Anchor parameter so callers doing `next(backbone.parameters()).device`
         # (such as LeanResolver._encode) get CPU cleanly.
-        self._device_anchor = nn.Parameter(
-            torch.empty(0, dtype=torch.float32), requires_grad=False
-        )
+        self._device_anchor = nn.Parameter(torch.empty(0, dtype=torch.float32), requires_grad=False)
 
     def forward(
         self,

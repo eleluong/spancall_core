@@ -37,11 +37,11 @@ class LeanPointerHead(BaseHead, nn.Module):
         self.max_span_width = max_span_width
 
         self.query_norm = nn.LayerNorm(hidden_dim)
-        self.query_proj = nn.Linear(hidden_dim, head_dim)      # W_q: d -> d_h
-        self.start_proj = nn.Linear(hidden_dim, head_dim)      # W_s: d -> d_h
-        self.end_proj = nn.Linear(hidden_dim, head_dim)        # W_e: d -> d_h
+        self.query_proj = nn.Linear(hidden_dim, head_dim)  # W_q: d -> d_h
+        self.start_proj = nn.Linear(hidden_dim, head_dim)  # W_s: d -> d_h
+        self.end_proj = nn.Linear(hidden_dim, head_dim)  # W_e: d -> d_h
         self.width_bias = nn.Embedding(max_span_width + 1, 1)  # r(j-i), bin'd
-        self.scale = head_dim ** 0.5
+        self.scale = head_dim**0.5
 
     def forward(
         self,
@@ -141,4 +141,3 @@ class LeanSpanCallModel(nn.Module):
         self.pointer_head = LeanPointerHead(
             self.hidden_dim, head_dim=head_dim, max_span_width=max_span_width
         )
-

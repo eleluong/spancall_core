@@ -1,4 +1,4 @@
-"""Tests for scripts/run_spancall_llm_suite.py."""
+"""Tests for scripts/eval/run_spancall_llm_suite.py."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.run_spancall_llm_suite import format_macro_summary_markdown, main
+from scripts.eval.run_spancall_llm_suite import format_macro_summary_markdown, main
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -50,7 +50,11 @@ def test_format_macro_summary_markdown() -> None:
                     "false_hit_on_A": 0.60,
                     "by_complexity": {"normal": {"exact_F": 0.80}, "complex": {"exact_F": 0.40}},
                     "latency_ms": {"mean": 70.0},
-                    "tokens": {"prompt_tokens_mean": 0.0, "completion_tokens_mean": 0.0, "n_llm_calls": 0},
+                    "tokens": {
+                        "prompt_tokens_mean": 0.0,
+                        "completion_tokens_mean": 0.0,
+                        "n_llm_calls": 0,
+                    },
                 },
                 "LLM-only": {
                     "n": 100,
@@ -59,7 +63,11 @@ def test_format_macro_summary_markdown() -> None:
                     "false_hit_on_A": 0.90,
                     "by_complexity": {"normal": {"exact_F": 0.65}, "complex": {"exact_F": 0.90}},
                     "latency_ms": {"mean": 1000.0},
-                    "tokens": {"prompt_tokens_mean": 400.0, "completion_tokens_mean": 100.0, "n_llm_calls": 100},
+                    "tokens": {
+                        "prompt_tokens_mean": 400.0,
+                        "completion_tokens_mean": 100.0,
+                        "n_llm_calls": 100,
+                    },
                 },
                 "Router+Schema": {
                     "n": 100,
@@ -68,7 +76,11 @@ def test_format_macro_summary_markdown() -> None:
                     "false_hit_on_A": 0.85,
                     "by_complexity": {"normal": {"exact_F": 0.83}, "complex": {"exact_F": 0.90}},
                     "latency_ms": {"mean": 300.0},
-                    "tokens": {"prompt_tokens_mean": 160.0, "completion_tokens_mean": 40.0, "n_llm_calls": 40},
+                    "tokens": {
+                        "prompt_tokens_mean": 160.0,
+                        "completion_tokens_mean": 40.0,
+                        "n_llm_calls": 40,
+                    },
                 },
             }
         },
@@ -96,7 +108,9 @@ def test_offline_e2e_smoke(tmp_path: Path) -> None:
     os.symlink(xlam_preds, res_dir / xlam_preds.name)
 
     fake_path = tmp_path / "fake_responses.jsonl"
-    fake_path.write_text(json.dumps({"sample_id": "dummy", "tool_calls": [], "text": "{}"}) + "\n", encoding="utf-8")
+    fake_path.write_text(
+        json.dumps({"sample_id": "dummy", "tool_calls": [], "text": "{}"}) + "\n", encoding="utf-8"
+    )
 
     rc = main(
         [
@@ -128,7 +142,14 @@ def test_offline_e2e_smoke(tmp_path: Path) -> None:
     hf_dir = res_dir / "hybrid_fill" / "smoke-test-llm"
     assert (hf_dir / "summary.json").is_file()
     macro_md = (hf_dir / "macro_summary.md").read_text(encoding="utf-8")
-    for sys_name in ("SpanCall", "LLM-only", "Router", "Router+Schema", "HYBRID_FILL", "HYBRID_FILL+Schema"):
+    for sys_name in (
+        "SpanCall",
+        "LLM-only",
+        "Router",
+        "Router+Schema",
+        "HYBRID_FILL",
+        "HYBRID_FILL+Schema",
+    ):
         assert f"| {sys_name} |" in macro_md
 
     export_dir = res_dir / "export"

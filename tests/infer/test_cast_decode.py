@@ -13,8 +13,6 @@ Covers (docs/pipeline_io.md Q4/Q5/Q6):
 
 from __future__ import annotations
 
-import math
-from dataclasses import dataclass
 from datetime import date
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -23,7 +21,6 @@ import pytest
 
 from spancall.data.schema import ParameterSchema, ToolDefinition
 from spancall.infer.cast import SchemaValidator, StrictTypeCaster
-
 
 # --------------------------------------------------------------------------- #
 # Q4 fixtures: duck-typed SpanTemplateOutput
@@ -42,8 +39,14 @@ class _Norm:
 class _Entry:
     """Minimal legend entry with the attributes cast.py reads."""
 
-    def __init__(self, segment: str, char_start: int, char_end: int,
-                 value: Any = None, selectable: bool = True) -> None:
+    def __init__(
+        self,
+        segment: str,
+        char_start: int,
+        char_end: int,
+        value: Any = None,
+        selectable: bool = True,
+    ) -> None:
         self.segment = segment
         self.char_start = char_start
         self.char_end = char_end
@@ -70,11 +73,23 @@ def _ident_output(utterance: str, utt_start: int = 54) -> _Output:
     return _Output([_Entry("utterance", utt_start, utt_start + len(utterance))], norm)
 
 
-def _p(name: str, ptype: str = "string", *, enum=None, required: bool = True,
-       default: Any = None, items_type: Optional[str] = None) -> ParameterSchema:
+def _p(
+    name: str,
+    ptype: str = "string",
+    *,
+    enum=None,
+    required: bool = True,
+    default: Any = None,
+    items_type: Optional[str] = None,
+) -> ParameterSchema:
     return ParameterSchema(
-        name=name, description="", param_type=ptype, required=required,
-        enum=list(enum) if enum else None, default=default, items_type=items_type,
+        name=name,
+        description="",
+        param_type=ptype,
+        required=required,
+        enum=list(enum) if enum else None,
+        default=default,
+        items_type=items_type,
     )
 
 
@@ -158,9 +173,7 @@ def test_q4_cast_choice_maps_utterance_span_then_casts(caster: StrictTypeCaster)
     # "book 42 seats": "42" occupies rel [5, 7) -> abs [59, 61).
     out = _ident_output("book 42 seats")
     choice = SimpleNamespace(value="42", region="utterance", span=(59, 61))
-    ok, value, reason = caster.cast_choice(
-        choice, _p("seats", ptype="integer"), output=out
-    )
+    ok, value, reason = caster.cast_choice(choice, _p("seats", ptype="integer"), output=out)
     assert ok and reason is None
     assert value == 42
     assert isinstance(value, int)
@@ -178,10 +191,16 @@ def test_q4_cast_choice_propagates_bad_boundary(caster: StrictTypeCaster) -> Non
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("raw,expected", [
-    ("true", True), ("TRUE", True), ("  True  ", True),
-    ("false", False), ("FALSE", False),
-])
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("true", True),
+        ("TRUE", True),
+        ("  True  ", True),
+        ("false", False),
+        ("FALSE", False),
+    ],
+)
 def test_q5_bool_accepts_exact_forms(caster: StrictTypeCaster, raw: str, expected: bool) -> None:
     ok, value = caster.cast_parameter(raw, _p("flag", ptype="boolean"))
     assert ok and value is expected
@@ -194,7 +213,9 @@ def test_q5_bool_rejects_ambiguous(caster: StrictTypeCaster, raw: str) -> None:
 
 
 def test_q5_enum_case_insensitive_returns_canonical(caster: StrictTypeCaster) -> None:
-    ok, value = caster.cast_parameter("  first ", _p("cabin", enum=["ECONOMY", "BUSINESS", "FIRST"]))
+    ok, value = caster.cast_parameter(
+        "  first ", _p("cabin", enum=["ECONOMY", "BUSINESS", "FIRST"])
+    )
     assert ok and value == "FIRST"
 
 
@@ -203,9 +224,17 @@ def test_q5_enum_rejects_out_of_pool(caster: StrictTypeCaster) -> None:
     assert not ok and value is None
 
 
-@pytest.mark.parametrize("raw,expected", [
-    ("42", 42), ("-17", -17), ("+3", 3), ("1,000", 1000), ("5k", 5000), ("2M", 2_000_000),
-])
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("42", 42),
+        ("-17", -17),
+        ("+3", 3),
+        ("1,000", 1000),
+        ("5k", 5000),
+        ("2M", 2_000_000),
+    ],
+)
 def test_q5_integer_accepts_strict_forms(caster: StrictTypeCaster, raw: str, expected: int) -> None:
     ok, value = caster.cast_parameter(raw, _p("n", ptype="integer"))
     assert ok and value == expected
@@ -218,10 +247,19 @@ def test_q5_integer_rejects_ambiguous(caster: StrictTypeCaster, raw: str) -> Non
     assert not ok and value is None
 
 
-@pytest.mark.parametrize("raw,expected", [
-    ("3.14", 3.14), ("42", 42.0), (".5", 0.5), ("1.5m", 1_500_000.0), ("2k", 2_000.0),
-])
-def test_q5_number_accepts_strict_forms(caster: StrictTypeCaster, raw: str, expected: float) -> None:
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("3.14", 3.14),
+        ("42", 42.0),
+        (".5", 0.5),
+        ("1.5m", 1_500_000.0),
+        ("2k", 2_000.0),
+    ],
+)
+def test_q5_number_accepts_strict_forms(
+    caster: StrictTypeCaster, raw: str, expected: float
+) -> None:
     ok, value = caster.cast_parameter(raw, _p("x", ptype="number"))
     assert ok and value == pytest.approx(expected)
 
@@ -232,11 +270,14 @@ def test_q5_number_rejects_ambiguous(caster: StrictTypeCaster, raw: str) -> None
     assert not ok and value is None
 
 
-@pytest.mark.parametrize("raw,expected", [
-    ("2026-10-23", date(2026, 10, 23)),
-    ("23 Oct 2026", date(2026, 10, 23)),
-    ("Oct 23, 2026", date(2026, 10, 23)),
-])
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("2026-10-23", date(2026, 10, 23)),
+        ("23 Oct 2026", date(2026, 10, 23)),
+        ("Oct 23, 2026", date(2026, 10, 23)),
+    ],
+)
 def test_q5_date_strict_formats(caster: StrictTypeCaster, raw: str, expected: date) -> None:
     ok, value = caster.cast_parameter(raw, _p("when", ptype="date"))
     assert ok and value == expected
@@ -351,4 +392,3 @@ def test_q6_bool_not_int() -> None:
     tool = _tool(_p("a", ptype="integer"))
     ok, _ = SchemaValidator().validate({"a": True}, tool)
     assert not ok  # bool is not a valid JSON integer
-

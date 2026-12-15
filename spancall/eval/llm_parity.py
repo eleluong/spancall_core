@@ -174,9 +174,15 @@ def _is_retryable_error(exc: Exception) -> bool:
     status = getattr(exc, "status_code", None)
     if status in (408, 429, 500, 502, 503, 504):
         return True
-    if any(k in name for k in ("ratelimit", "timeout", "connection", "internalserver", "serviceunavailable")):
+    if any(
+        k in name
+        for k in ("ratelimit", "timeout", "connection", "internalserver", "serviceunavailable")
+    ):
         return True
-    if any(k in msg for k in ("429", "rate limit", "timed out", "temporarily unavailable", "502", "503", "504")):
+    if any(
+        k in msg
+        for k in ("429", "rate limit", "timed out", "temporarily unavailable", "502", "503", "504")
+    ):
         return True
     return False
 
@@ -235,7 +241,7 @@ def call_openai_sdk(
                     continue
             if attempt >= max_retries or not _is_retryable_error(exc):
                 break
-            delay = base_backoff * (2 ** attempt) + random.uniform(0.0, 0.5)
+            delay = base_backoff * (2**attempt) + random.uniform(0.0, 0.5)
             sleep_fn(delay)
 
     latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -292,7 +298,10 @@ def replay_fake(fake: Dict[str, Dict[str, Any]], sample_id: str) -> LLMResponse:
             error=str(row["error"]),
         )
     calls = [
-        {"tool_name": c.get("tool_name"), "payload": dict(c.get("arguments") or c.get("payload") or {})}
+        {
+            "tool_name": c.get("tool_name"),
+            "payload": dict(c.get("arguments") or c.get("payload") or {}),
+        }
         for c in (row.get("tool_calls") or [])
         if isinstance(c, dict) and c.get("tool_name")
     ]
@@ -306,7 +315,9 @@ def replay_fake(fake: Dict[str, Dict[str, Any]], sample_id: str) -> LLMResponse:
     )
 
 
-def llm_pred_row(sample_id: str, resp: LLMResponse, *, model: Optional[str] = None) -> Dict[str, Any]:
+def llm_pred_row(
+    sample_id: str, resp: LLMResponse, *, model: Optional[str] = None
+) -> Dict[str, Any]:
     """Shape one LLM completion as a ``ToolCallEvaluator`` prediction row."""
     calls = [
         {"tool_name": c["tool_name"], "payload": c.get("payload") or {}, "status": "hit"}
@@ -387,8 +398,7 @@ def score_predictions(
         return {}
     sub_samples = [s for s, _ in sel]
     sub_preds = [
-        preds_by_id.get(sid) or {"sample_id": sid, "hit": False, "payload": None}
-        for _, sid in sel
+        preds_by_id.get(sid) or {"sample_id": sid, "hit": False, "payload": None} for _, sid in sel
     ]
     return metrics_dict(ToolCallEvaluator().evaluate(sub_samples, sub_preds))
 
@@ -414,7 +424,9 @@ def merge_with_fallback(
         row = dict(llm)
         row["routed_from"] = "lean_abstain"
         # Total latency on a fallback row is fast-path gate + LLM call
-        row["latency_ms"] = float(lean.get("latency_ms") or 0.0) + float(llm.get("latency_ms") or 0.0)
+        row["latency_ms"] = float(lean.get("latency_ms") or 0.0) + float(
+            llm.get("latency_ms") or 0.0
+        )
         merged[sid] = row
     return merged, n_fallback
 
@@ -454,7 +466,12 @@ def token_summary(
         po = int(feats.get("completion_tokens", 0) or 0)
         tok_in += pi
         tok_out += po
-        if pi > 0 or po > 0 or feats.get("llm_error") is not None or p.get("routed_from") == "lean_abstain":
+        if (
+            pi > 0
+            or po > 0
+            or feats.get("llm_error") is not None
+            or p.get("routed_from") == "lean_abstain"
+        ):
             n_llm_calls += 1
         if feats.get("llm_error"):
             n_errors += 1
@@ -527,4 +544,3 @@ __all__ = [
     "classify_eval_cohort",
     "classify_sample_complexity",
 ]
-

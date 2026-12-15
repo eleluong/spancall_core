@@ -19,6 +19,7 @@ from spancall.model.masks import CandidateMaskBuilder, TokenIndex
 @dataclass(frozen=True)
 class Ent:
     """Minimal legend entry matching the attributes masks.py requires."""
+
     kind: str
     segment: str
     value: Any
@@ -53,11 +54,21 @@ def word_tokens(text: str) -> List[Tuple[int, int]]:
     return out
 
 
-def _p(name: str, ptype: str = "string", *, enum=None, required: bool = True,
-        items_type: Optional[str] = None) -> ParameterSchema:
+def _p(
+    name: str,
+    ptype: str = "string",
+    *,
+    enum=None,
+    required: bool = True,
+    items_type: Optional[str] = None,
+) -> ParameterSchema:
     return ParameterSchema(
-        name=name, description="", param_type=ptype, required=required,
-        enum=list(enum) if enum else None, items_type=items_type,
+        name=name,
+        description="",
+        param_type=ptype,
+        required=required,
+        enum=list(enum) if enum else None,
+        items_type=items_type,
     )
 
 
@@ -70,13 +81,14 @@ def builder() -> CandidateMaskBuilder:
 # R8 entry snapping (atomic CTX entries are single full-entry spans)
 # ---------------------------------------------------------------------------
 
+
 def test_bool_param_only_true_false_entries(builder: CandidateMaskBuilder) -> None:
     text = "<|ctx_meta|> true false maybe"
     offsets = char_tokens(text)
     entries = [
-        Ent("bool", "ctx_meta", True, * _span_of(text, "true"), text="true"),
-        Ent("bool", "ctx_meta", False, * _span_of(text, "false"), text="false"),
-        Ent("string", "ctx_meta", "maybe", * _span_of(text, "maybe"), text="maybe"),
+        Ent("bool", "ctx_meta", True, *_span_of(text, "true"), text="true"),
+        Ent("bool", "ctx_meta", False, *_span_of(text, "false"), text="false"),
+        Ent("string", "ctx_meta", "maybe", *_span_of(text, "maybe"), text="maybe"),
     ]
     res = builder.build_param_masks(_p("flag", "boolean"), entries, offsets, "")
     assert [c.canon_value for c in res["candidates"]] == ["true", "false"]
@@ -91,13 +103,14 @@ def test_enum_r9_filters_other_params_values(builder: CandidateMaskBuilder) -> N
     text = "<|ctx_enum|> red | green | blue | economy"
     offsets = word_tokens(text)
     entries = [
-        Ent("enum", "ctx_enum", "red", * _span_of(text, "red")),
-        Ent("enum", "ctx_enum", "green", * _span_of(text, "green")),
-        Ent("enum", "ctx_enum", "blue", * _span_of(text, "blue")),
-        Ent("enum", "ctx_enum", "economy", * _span_of(text, "economy")),
+        Ent("enum", "ctx_enum", "red", *_span_of(text, "red")),
+        Ent("enum", "ctx_enum", "green", *_span_of(text, "green")),
+        Ent("enum", "ctx_enum", "blue", *_span_of(text, "blue")),
+        Ent("enum", "ctx_enum", "economy", *_span_of(text, "economy")),
     ]
     res = builder.build_param_masks(
-        _p("color", "string", enum=["red", "blue"]), entries, offsets, "")
+        _p("color", "string", enum=["red", "blue"]), entries, offsets, ""
+    )
     vals = [c.canon_value for c in res["candidates"]]
     assert vals == ["red", "blue"]
     assert "green" not in vals and "economy" not in vals
@@ -107,12 +120,13 @@ def test_enum_optional_appends_null(builder: CandidateMaskBuilder) -> None:
     text = "<|ctx_enum|> a b | <|ctx_meta|> NULL"
     offsets = char_tokens(text)
     entries = [
-        Ent("enum", "ctx_enum", "a", * _span_of(text, "a")),
-        Ent("enum", "ctx_enum", "b", * _span_of(text, "b")),
-        Ent("null", "ctx_meta", None, * _span_of(text, "NULL")),
+        Ent("enum", "ctx_enum", "a", *_span_of(text, "a")),
+        Ent("enum", "ctx_enum", "b", *_span_of(text, "b")),
+        Ent("null", "ctx_meta", None, *_span_of(text, "NULL")),
     ]
     res = builder.build_param_masks(
-        _p("grade", "string", enum=["a", "b"], required=False), entries, offsets, "")
+        _p("grade", "string", enum=["a", "b"], required=False), entries, offsets, ""
+    )
     assert [c.canon_value for c in res["candidates"]] == ["a", "b", None]
     assert res["candidates"][-1].region == "null"
 
@@ -121,12 +135,13 @@ def test_required_param_does_not_add_null(builder: CandidateMaskBuilder) -> None
     text = "<|ctx_enum|> a b | <|ctx_meta|> NULL"
     offsets = char_tokens(text)
     entries = [
-        Ent("enum", "ctx_enum", "a", * _span_of(text, "a")),
-        Ent("enum", "ctx_enum", "b", * _span_of(text, "b")),
-        Ent("null", "ctx_meta", None, * _span_of(text, "NULL")),
+        Ent("enum", "ctx_enum", "a", *_span_of(text, "a")),
+        Ent("enum", "ctx_enum", "b", *_span_of(text, "b")),
+        Ent("null", "ctx_meta", None, *_span_of(text, "NULL")),
     ]
     res = builder.build_param_masks(
-        _p("grade", "string", enum=["a", "b"], required=True), entries, offsets, "")
+        _p("grade", "string", enum=["a", "b"], required=True), entries, offsets, ""
+    )
     assert [c.canon_value for c in res["candidates"]] == ["a", "b"]
 
 
@@ -134,12 +149,13 @@ def test_required_param_does_not_add_null(builder: CandidateMaskBuilder) -> None
 # date / datetime
 # ---------------------------------------------------------------------------
 
+
 def test_date_param_uses_ctx_time_and_iso_regex(builder: CandidateMaskBuilder) -> None:
     text = "<|ctx_time|> 2026-10-24 tomorrow | book on 2026-11-02"
     offsets = char_tokens(text)
     entries = [
-        Ent("date", "ctx_time", "2026-10-24", * _span_of(text, "2026-10-24")),
-        Ent("date", "ctx_time", "tomorrow", * _span_of(text, "tomorrow")),
+        Ent("date", "ctx_time", "2026-10-24", *_span_of(text, "2026-10-24")),
+        Ent("date", "ctx_time", "tomorrow", *_span_of(text, "tomorrow")),
     ]
     res = builder.build_param_masks(_p("when", "date"), entries, offsets, text)
     vals = [c.canon_value for c in res["candidates"]]
@@ -164,6 +180,7 @@ def test_date_does_not_match_non_dates(builder: CandidateMaskBuilder) -> None:
 # numeric
 # ---------------------------------------------------------------------------
 
+
 def test_numeric_regex_and_recent_interiors(builder: CandidateMaskBuilder) -> None:
     text = "give me 1500 usd and 2.5k items"
     offsets = word_tokens(text)
@@ -174,14 +191,16 @@ def test_numeric_regex_and_recent_interiors(builder: CandidateMaskBuilder) -> No
     assert "1500" in vals
     assert "2.5k" in vals
     # non-numeric words are not candidates
-    assert not any(isinstance(c.canon_value, str) and "usd" in str(c.canon_value).lower()
-                   for c in res["candidates"])
+    assert not any(
+        isinstance(c.canon_value, str) and "usd" in str(c.canon_value).lower()
+        for c in res["candidates"]
+    )
 
 
 def test_numeric_recent_interior(builder: CandidateMaskBuilder) -> None:
     text = "<|ctx_recent|> balance=4250 | what is the current balance"
     offsets = char_tokens(text)
-    recent = Ent("string", "recent", "4250", * _span_of(text, "4250"), text="balance=4250")
+    recent = Ent("string", "recent", "4250", *_span_of(text, "4250"), text="balance=4250")
     res = builder.build_param_masks(_p("balance", "integer"), [recent], offsets, text)
     vals = [c.canon_value for c in res["candidates"]]
     assert "4250" in vals
@@ -191,6 +210,7 @@ def test_numeric_recent_interior(builder: CandidateMaskBuilder) -> None:
 # ---------------------------------------------------------------------------
 # free string / W_max windowing
 # ---------------------------------------------------------------------------
+
 
 def test_free_string_windowed_utterance_spans(builder: CandidateMaskBuilder) -> None:
     text = "book a flight to paris now"
@@ -206,8 +226,11 @@ def test_free_string_windowed_utterance_spans(builder: CandidateMaskBuilder) -> 
             assert c.char_start <= c.char_end
     # 'paris' must be a candidate (single word)
     paris_span = (text.index("paris"), text.index("paris") + 5)
-    assert any(c.char_start == paris_span[0] and c.char_end == paris_span[1]
-               for c in res["candidates"] if c.region == "utterance")
+    assert any(
+        c.char_start == paris_span[0] and c.char_end == paris_span[1]
+        for c in res["candidates"]
+        if c.region == "utterance"
+    )
 
 
 def test_free_string_width_cap_respected(builder: CandidateMaskBuilder) -> None:
@@ -223,7 +246,7 @@ def test_free_string_width_cap_respected(builder: CandidateMaskBuilder) -> None:
 def test_free_string_recent_interior(builder: CandidateMaskBuilder) -> None:
     text = "<|ctx_recent|> tier=gold | please set it to the value from context"
     offsets = char_tokens(text)
-    recent = Ent("string", "recent", "gold", * _span_of(text, "gold"), text="tier=gold")
+    recent = Ent("string", "recent", "gold", *_span_of(text, "gold"), text="tier=gold")
     res = builder.build_param_masks(_p("tier", "string"), [recent], offsets, text)
     assert "gold" in [c.canon_value for c in res["candidates"]]
     assert any(c.region == "recent" and c.canon_value == "gold" for c in res["candidates"])
@@ -232,6 +255,7 @@ def test_free_string_recent_interior(builder: CandidateMaskBuilder) -> None:
 # ---------------------------------------------------------------------------
 # regex cand_index packing + start/end OK masks
 # ---------------------------------------------------------------------------
+
 
 def test_cand_index_matches_char_spans(builder: CandidateMaskBuilder) -> None:
     text = "please pay 1234 now and 99 later"
@@ -290,9 +314,9 @@ def test_pack_protected_span_survives_truncation(builder: CandidateMaskBuilder) 
     """
     # NOTE: word_tokens yields CHAR offsets; candidates carry TOKEN indices.
     # With this one-token-per-word tokenizer the last word is token index n-1.
-    last = len(word_tokens(PACK_TEXT)) - 1   # "juliet" -> (9, 9)
+    last = len(word_tokens(PACK_TEXT)) - 1  # "juliet" -> (9, 9)
     target = (last, last)
-    builder.pack_fill = "head"               # would definitely drop a late span
+    builder.pack_fill = "head"  # would definitely drop a late span
     builder.pack_protected = {target}
     res = _pack_masks(builder, max_cands=3)
     kept = {(c.tok_start, c.tok_end) for c in res["candidates"]}
@@ -331,7 +355,7 @@ def test_pack_protected_span_off_word_bound_survives(
     can therefore sit off the word-bound set. Widening the budget alone left
     those spans un-materialised, i.e. protection was still a silent no-op.
     """
-    offsets = char_tokens(PACK_TEXT)          # one token per non-space char
+    offsets = char_tokens(PACK_TEXT)  # one token per non-space char
     utt = Ent("string", "utterance", None, 0, len(PACK_TEXT), text=PACK_TEXT)
     # "ravo": begins inside the word "bravo", ends on a word boundary.
     cs = PACK_TEXT.index("bravo") + 1
@@ -341,15 +365,11 @@ def test_pack_protected_span_off_word_bound_survives(
     # Control: head truncation without protection drops the span entirely.
     builder.pack_protected = None
     builder.pack_fill = "head"
-    control = builder.build_param_masks(
-        _p("q", "string"), [utt], offsets, PACK_TEXT, max_cands=3
-    )
+    control = builder.build_param_masks(_p("q", "string"), [utt], offsets, PACK_TEXT, max_cands=3)
     assert target not in {(c.tok_start, c.tok_end) for c in control["candidates"]}
 
     builder.pack_protected = {target}
-    res = builder.build_param_masks(
-        _p("q", "string"), [utt], offsets, PACK_TEXT, max_cands=3
-    )
+    res = builder.build_param_masks(_p("q", "string"), [utt], offsets, PACK_TEXT, max_cands=3)
     kept = {(c.tok_start, c.tok_end) for c in res["candidates"]}
     assert target in kept, f"off-bound protected span evicted; kept={sorted(kept)}"
     starts = [c.tok_start for c in res["candidates"]]
@@ -425,18 +445,14 @@ def test_stratified_generation_reaches_a_span_the_head_policy_cannot(
 
     builder.pack_protected = None
     builder.pack_fill = "head"
-    head = builder.build_param_masks(
-        _p("q", "string"), [utt], offsets, text, max_cands=8
-    )
+    head = builder.build_param_masks(_p("q", "string"), [utt], offsets, text, max_cands=8)
     head_starts = [c.tok_start for c in head["candidates"]]
     assert max(head_starts) < late_third, (
         f"head fill unexpectedly reached the last third: {head_starts}"
     )
 
     builder.pack_fill = "stratified"
-    strat = builder.build_param_masks(
-        _p("q", "string"), [utt], offsets, text, max_cands=8
-    )
+    strat = builder.build_param_masks(_p("q", "string"), [utt], offsets, text, max_cands=8)
     strat_starts = [c.tok_start for c in strat["candidates"]]
     assert max(strat_starts) >= late_third, (
         "the stratified policy must retain a span in the last third of the "
@@ -451,7 +467,7 @@ def test_retain_pairs_never_exceeds_the_cap_and_keeps_protected(
 ) -> None:
     """``_retain_pairs`` contract: protected first, cap respected, no duplicates."""
     pairs = [(i, i) for i in range(20)]
-    n_prot = 2                                       # first two are "protected"
+    n_prot = 2  # first two are "protected"
     for fill in ("head", "stratified"):
         builder.pack_fill = fill
         kept = builder._retain_pairs(pairs, 5, n_prot)
@@ -468,6 +484,7 @@ def test_retain_pairs_never_exceeds_the_cap_and_keeps_protected(
 # ---------------------------------------------------------------------------
 # marker registration helper (idempotent on a mock tokenizer)
 # ---------------------------------------------------------------------------
+
 
 def test_register_marker_tokens_idempotent() -> None:
     class FakeTok:
@@ -488,10 +505,23 @@ def test_register_marker_tokens_idempotent() -> None:
     # tokens for modern BPE like Qwen3): <|tool|>, <|param|>, ... plus the
     # CTX_* segments and the <|bar|>/<|eq|>/<|q|> P6 reserved delimiters
     # (long-context R8 boundary safety).
-    for expected in ("<|cls|>", "<|tool|>", "<|param|>", "<|none|>", "<|null|>",
-                     "<|unresolved|>", "<|ctx_meta|>", "<|ctx_time|>",
-                     "<|ctx_enum|>", "<|ctx_recent|>", "<|sep|>", "<|eos|>",
-                     "<|bar|>", "<|eq|>", "<|q|>"):
+    for expected in (
+        "<|cls|>",
+        "<|tool|>",
+        "<|param|>",
+        "<|none|>",
+        "<|null|>",
+        "<|unresolved|>",
+        "<|ctx_meta|>",
+        "<|ctx_time|>",
+        "<|ctx_enum|>",
+        "<|ctx_recent|>",
+        "<|sep|>",
+        "<|eos|>",
+        "<|bar|>",
+        "<|eq|>",
+        "<|q|>",
+    ):
         assert expected in first, f"missing {expected} in {first}"
 
 

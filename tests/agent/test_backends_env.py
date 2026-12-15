@@ -13,18 +13,16 @@ Covers:
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 import pytest
 
-from spancall.agent.backends.base import BaseLLMBackend
 from spancall.agent.backends.litellm_adapter import (
     UniversalAPIBackend,
     _load_dotenv_values,
     _tool_definitions_to_openai,
 )
 from spancall.agent.backends.local_adapter import LocalVLLMBackend, _parse_tool_call
-from spancall.agent.tools.base import ToolExecutionResult
 from spancall.agent.tools.mock import MockBookingEnvironment, make_booking_tools
 from spancall.data.schema import ParameterSchema, ToolDefinition
 
@@ -198,7 +196,11 @@ def test_tool_definitions_to_openai_shape() -> None:
     fn = schemas[0]["function"]
     assert fn["name"] == "book_flight"
     assert fn["parameters"]["required"] == ["flight_id"]
-    assert fn["parameters"]["properties"]["seat_class"]["enum"] == ["economy", "premium", "business"]
+    assert fn["parameters"]["properties"]["seat_class"]["enum"] == [
+        "economy",
+        "premium",
+        "business",
+    ]
 
 
 def test_universal_backend_import_error_without_litellm(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -290,15 +292,14 @@ def test_load_dotenv_values_missing_file_returns_empty(tmp_path) -> None:
     assert _load_dotenv_values(tmp_path / "nope.env") == {}
 
 
-def test_universal_backend_constructor_env_fallback(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_universal_backend_constructor_env_fallback(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Constructor args win over .env, which wins over process env."""
-    import os
 
     env_file = tmp_path / ".env"
     env_file.write_text(
-        "BASE_URL=https://env.example.com/v1\n"
-        "API_KEY=env-key\n"
-        "BASE_LLM_MODEL=env-model\n",
+        "BASE_URL=https://env.example.com/v1\nAPI_KEY=env-key\nBASE_LLM_MODEL=env-model\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("BASE_URL", "process-url")
@@ -321,7 +322,10 @@ def test_universal_backend_constructor_env_fallback(tmp_path, monkeypatch: pytes
 
     # Explicit constructor args always win.
     backend3 = UniversalAPIBackend(
-        model_id="explicit", api_base="https://explicit/v1", api_key="explicitkey", env_path=env_file
+        model_id="explicit",
+        api_base="https://explicit/v1",
+        api_key="explicitkey",
+        env_path=env_file,
     )
     assert backend3.model_id == "explicit"
 
@@ -345,7 +349,7 @@ def test_universal_backend_from_env_classmethod(tmp_path) -> None:
 # LocalVLLMBackend — native Gemma-4 tool-call parsing
 # --------------------------------------------------------------------------- #
 def test_parse_tool_call_simple() -> None:
-    text = "<|tool_call>call:book_flight{flight_id:<|\"|>F001<|\"|>}<tool_call|>"
+    text = '<|tool_call>call:book_flight{flight_id:<|"|>F001<|"|>}<tool_call|>'
     name, args = _parse_tool_call(text)
     assert name == "book_flight"
     assert args == {"flight_id": "F001"}
@@ -353,8 +357,8 @@ def test_parse_tool_call_simple() -> None:
 
 def test_parse_tool_call_multiple_args_and_types() -> None:
     text = (
-        "<|tool_call>call:search_flights{origin:<|\"|>SFO<|\"|>,"
-        "destination:<|\"|>JFK<|\"|>,max_price:100.0}<tool_call|>"
+        '<|tool_call>call:search_flights{origin:<|"|>SFO<|"|>,'
+        'destination:<|"|>JFK<|"|>,max_price:100.0}<tool_call|>'
     )
     name, args = _parse_tool_call(text)
     assert name == "search_flights"
@@ -364,7 +368,7 @@ def test_parse_tool_call_multiple_args_and_types() -> None:
 def test_parse_tool_call_nested_object_and_array() -> None:
     text = (
         "<|tool_call>call:complex{obj:{a:true,b:false,c:null},"
-        "list:[1,2,<|\"|>three<|\"|>]}<tool_call|>"
+        'list:[1,2,<|"|>three<|"|>]}<tool_call|>'
     )
     name, args = _parse_tool_call(text)
     assert name == "complex"
@@ -406,7 +410,11 @@ def test_local_backend_generate_tool_call_roundtrip(monkeypatch: pytest.MonkeyPa
             self.kw = kw
 
         def generate(self, prompt: str, params: Any) -> List[FakeRequestOutput]:
-            return [FakeRequestOutput('<|tool_call>call:book_flight{flight_id:<|"|>F001<|"|>}<tool_call|>')]
+            return [
+                FakeRequestOutput(
+                    '<|tool_call>call:book_flight{flight_id:<|"|>F001<|"|>}<tool_call|>'
+                )
+            ]
 
     class FakeSamplingParams:
         def __init__(self, **kw: Any) -> None:

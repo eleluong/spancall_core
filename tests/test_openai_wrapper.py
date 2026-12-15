@@ -8,8 +8,8 @@ import time
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
-from spancall.infer.base import BaseResolveResult, BaseResolver
-from spancall.policy import PolicyConfig, ToolRule
+from spancall.infer.base import BaseResolver, BaseResolveResult
+from spancall.policy import PolicyConfig
 from spancall.runtime import SpanCallEngine
 from spancall.sdk.openai_wrapper import wrap_openai
 from spancall.telemetry import ShadowAggregator
@@ -21,10 +21,16 @@ class _StubResolver(BaseResolver):
         self.calls: List[Dict[str, Any]] = []
 
     def try_resolve(self, schema, utterance, recent_context=None, now=None, **kwargs):
-        return self.try_resolve_candidates([schema], utterance, recent_context=recent_context, now=now, **kwargs)
+        return self.try_resolve_candidates(
+            [schema], utterance, recent_context=recent_context, now=now, **kwargs
+        )
 
-    def try_resolve_candidates(self, candidate_schemas, utterance, recent_context=None, now=None, **kwargs):
-        self.calls.append({"tools": [t.name for t in candidate_schemas], "utterance": utterance, "kwargs": kwargs})
+    def try_resolve_candidates(
+        self, candidate_schemas, utterance, recent_context=None, now=None, **kwargs
+    ):
+        self.calls.append(
+            {"tools": [t.name for t in candidate_schemas], "utterance": utterance, "kwargs": kwargs}
+        )
         return self._fn(candidate_schemas, utterance, recent_context, now, kwargs)
 
 
@@ -222,19 +228,33 @@ def test_wrap_openai_async_hybrid_fill_and_circuit_breakers() -> None:
 
     # Circuit breaker: prior call_spancall_* error forces LLM fallback
     sync_llm = _SyncOpenAIStub(lambda kw: _mk_llm_completion(content="Recovered via LLM"))
-    sync_stub = _StubResolver(lambda *a: BaseResolveResult(hit=True, tool_name="get_weather", payload={"location": "Paris"}))
-    sync_client = wrap_openai(sync_llm, engine=SpanCallEngine(sync_stub), policy=PolicyConfig(mode="router_schema"))
+    sync_stub = _StubResolver(
+        lambda *a: BaseResolveResult(
+            hit=True, tool_name="get_weather", payload={"location": "Paris"}
+        )
+    )
+    sync_client = wrap_openai(
+        sync_llm, engine=SpanCallEngine(sync_stub), policy=PolicyConfig(mode="router_schema")
+    )
 
     msgs_with_err = [
         {"role": "user", "content": "Weather in Paris"},
         {
             "role": "assistant",
             "content": None,
-            "tool_calls": [{"id": "call_spancall_123", "type": "function", "function": {"name": "get_weather", "arguments": '{"location":"Paris"}'}}],
+            "tool_calls": [
+                {
+                    "id": "call_spancall_123",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"location":"Paris"}'},
+                }
+            ],
         },
         {"role": "tool", "tool_call_id": "call_spancall_123", "content": '{"error": "timeout"}'},
     ]
-    r_err = sync_client.chat.completions.create(model="gpt-4o-mini", messages=msgs_with_err, tools=TOOLS)
+    r_err = sync_client.chat.completions.create(
+        model="gpt-4o-mini", messages=msgs_with_err, tools=TOOLS
+    )
     assert r_err.spancall.source == "llm"
     assert r_err.spancall.abstain_reason == "prior_spancall_error"
     assert len(sync_stub.calls) == 0
@@ -245,7 +265,13 @@ def test_wrap_openai_async_hybrid_fill_and_circuit_breakers() -> None:
         {
             "role": "assistant",
             "content": None,
-            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": '{"location":"Paris"}'}}],
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"location":"Paris"}'},
+                }
+            ],
         },
         {"role": "tool", "tool_call_id": "call_1", "content": '{"temp": 20}'},
     ]
@@ -261,7 +287,9 @@ def test_shadow_mode_and_timeout_fail_open() -> None:
             hit=True, tool_name="get_weather", payload={"location": "Hanoi"}, joint_margin=0.5
         )
     )
-    llm_stub = _SyncOpenAIStub(lambda kw: _mk_llm_completion(content="Here is a joke about compilers."))
+    llm_stub = _SyncOpenAIStub(
+        lambda kw: _mk_llm_completion(content="Here is a joke about compilers.")
+    )
     client = wrap_openai(
         llm_stub,
         engine=SpanCallEngine(stub),

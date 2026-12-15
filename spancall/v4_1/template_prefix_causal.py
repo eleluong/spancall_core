@@ -15,9 +15,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import date
-from typing import Any, Iterable, List, Optional, Sequence
+from typing import Iterable, List, Optional, Sequence
 
 from span_template.parser import (
+    _ENUM_QUOTED_RE,
     ENUM_BODY_RE,
     META_BODY_RE,
     NONE_RE,
@@ -27,12 +28,10 @@ from span_template.parser import (
     TOOL_RE,
     Entry,
     ParseResult,
-    _ENUM_QUOTED_RE,
     _unescape,
 )
 from span_template.template import (
     NormalizedText,
-    Param,
     RecentRow,
     TimeEntry,
     Tool,
@@ -104,16 +103,13 @@ def _render_suffix(
 ) -> str:
     lines: List[str] = []
     if time_window:
-        lines.append(
-            "<|ctx_time|> " + _SEP.join(f"{tw.key}={tw.iso}" for tw in time_window)
-        )
+        lines.append("<|ctx_time|> " + _SEP.join(f"{tw.key}={tw.iso}" for tw in time_window))
         lines.append("<|sep|>")
     lines.append(norm_utt)
     if recent_context:
         lines.append("<|sep|>")
         lines.append(
-            "<|ctx_recent|> "
-            + _SEP.join(f"{r.key}={quote_value(r.value)}" for r in recent_context)
+            "<|ctx_recent|> " + _SEP.join(f"{r.key}={quote_value(r.value)}" for r in recent_context)
         )
     lines.append("<|sep|>")
     # Suffix-side readout anchors (every <|tool|>, <|param|>, <|none|> lies after utterance).
@@ -187,20 +183,44 @@ def parse_prefix_causal(text: str, prefix_char_end: Optional[int] = None) -> Par
         m_tool = TOOL_RE.search(line)
         if m_tool:
             current_tool = m_tool.group(1)
-            add(m_tool.start(1), m_tool.group(1), m_tool.group(1), "schema", False, kind="bridge_text", tool=current_tool)
+            add(
+                m_tool.start(1),
+                m_tool.group(1),
+                m_tool.group(1),
+                "schema",
+                False,
+                kind="bridge_text",
+                tool=current_tool,
+            )
             line_offset += line_len + 1
             continue
 
         if NONE_RE.search(line):
             current_tool = None
             for m in NONE_RE.finditer(line):
-                add(m.start(), m.group(0), "<|none|>", "schema", False, kind="param_anchor", tool=None)
+                add(
+                    m.start(),
+                    m.group(0),
+                    "<|none|>",
+                    "schema",
+                    False,
+                    kind="param_anchor",
+                    tool=None,
+                )
             line_offset += line_len + 1
             continue
 
         if PARAM_RE.search(line):
             for m in PARAM_RE.finditer(line):
-                add(m.start(1), m.group(1), m.group(1), "schema", False, kind="param_anchor", tool=current_tool)
+                add(
+                    m.start(1),
+                    m.group(1),
+                    m.group(1),
+                    "schema",
+                    False,
+                    kind="param_anchor",
+                    tool=current_tool,
+                )
             line_offset += line_len + 1
             continue
 
@@ -271,7 +291,16 @@ def parse_prefix_causal(text: str, prefix_char_end: Optional[int] = None) -> Par
                 if idx < 0:
                     continue
                 add(idx, k_str, k_str, "ctx_time", False, key=k_str, kind="key", tool=None)
-                add(idx + len(k_str) + 1, v_str, v_str, "ctx_time", True, key=k_str, kind="date", tool=None)
+                add(
+                    idx + len(k_str) + 1,
+                    v_str,
+                    v_str,
+                    "ctx_time",
+                    True,
+                    key=k_str,
+                    kind="date",
+                    tool=None,
+                )
             line_offset += line_len + 1
             continue
 
@@ -287,7 +316,16 @@ def parse_prefix_causal(text: str, prefix_char_end: Optional[int] = None) -> Par
                 add(idx, k_str, k_str, "recent", False, key=k_str, kind="key", tool=None)
                 interior_start = idx + len(k_str) + 2
                 raw = quoted[1:-1]
-                add(interior_start, raw, _unescape(quoted), "recent", True, key=k_str, kind="string", tool=None)
+                add(
+                    interior_start,
+                    raw,
+                    _unescape(quoted),
+                    "recent",
+                    True,
+                    key=k_str,
+                    kind="string",
+                    tool=None,
+                )
             line_offset += line_len + 1
             continue
 

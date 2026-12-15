@@ -16,13 +16,11 @@ Provides:
 from __future__ import annotations
 
 import copy
-import json
-from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from spancall.agent.tools.base import BaseToolEnvironment, ToolExecutionResult
 from spancall.data.schema import ParameterSchema, ToolDefinition
-
 
 TAU_RETAIL_SYSTEM_PROMPT = (
     "You are a helpful retail customer service agent. "
@@ -42,9 +40,21 @@ def make_tau_retail_tools() -> List[ToolDefinition]:
             description="Find a user id by first name, last name, and zip code.",
             risk_tier="low",
             parameters=[
-                ParameterSchema(name="first_name", description="User first name", param_type="string", required=True),
-                ParameterSchema(name="last_name", description="User last name", param_type="string", required=True),
-                ParameterSchema(name="zip", description="5-digit zip code", param_type="string", required=True),
+                ParameterSchema(
+                    name="first_name",
+                    description="User first name",
+                    param_type="string",
+                    required=True,
+                ),
+                ParameterSchema(
+                    name="last_name",
+                    description="User last name",
+                    param_type="string",
+                    required=True,
+                ),
+                ParameterSchema(
+                    name="zip", description="5-digit zip code", param_type="string", required=True
+                ),
             ],
         ),
         ToolDefinition(
@@ -52,7 +62,12 @@ def make_tau_retail_tools() -> List[ToolDefinition]:
             description="Find a user id by email address.",
             risk_tier="low",
             parameters=[
-                ParameterSchema(name="email", description="User email address", param_type="string", required=True),
+                ParameterSchema(
+                    name="email",
+                    description="User email address",
+                    param_type="string",
+                    required=True,
+                ),
             ],
         ),
         ToolDefinition(
@@ -60,7 +75,12 @@ def make_tau_retail_tools() -> List[ToolDefinition]:
             description="Get full details of a user by user_id.",
             risk_tier="low",
             parameters=[
-                ParameterSchema(name="user_id", description="Unique user identifier", param_type="string", required=True),
+                ParameterSchema(
+                    name="user_id",
+                    description="Unique user identifier",
+                    param_type="string",
+                    required=True,
+                ),
             ],
         ),
         ToolDefinition(
@@ -68,7 +88,12 @@ def make_tau_retail_tools() -> List[ToolDefinition]:
             description="Get status and items of an order by order_id.",
             risk_tier="low",
             parameters=[
-                ParameterSchema(name="order_id", description="Order identifier such as #W1001", param_type="string", required=True),
+                ParameterSchema(
+                    name="order_id",
+                    description="Order identifier such as #W1001",
+                    param_type="string",
+                    required=True,
+                ),
             ],
         ),
         ToolDefinition(
@@ -76,7 +101,12 @@ def make_tau_retail_tools() -> List[ToolDefinition]:
             description="Get product variants and availability by product_id.",
             risk_tier="low",
             parameters=[
-                ParameterSchema(name="product_id", description="Product identifier", param_type="string", required=True),
+                ParameterSchema(
+                    name="product_id",
+                    description="Product identifier",
+                    param_type="string",
+                    required=True,
+                ),
             ],
         ),
         ToolDefinition(
@@ -84,7 +114,12 @@ def make_tau_retail_tools() -> List[ToolDefinition]:
             description="Cancel a pending order after explicit user confirmation.",
             risk_tier="high",
             parameters=[
-                ParameterSchema(name="order_id", description="Order identifier", param_type="string", required=True),
+                ParameterSchema(
+                    name="order_id",
+                    description="Order identifier",
+                    param_type="string",
+                    required=True,
+                ),
                 ParameterSchema(
                     name="reason",
                     description="Cancellation reason",
@@ -99,13 +134,39 @@ def make_tau_retail_tools() -> List[ToolDefinition]:
             description="Update the shipping address of a pending order after confirmation.",
             risk_tier="high",
             parameters=[
-                ParameterSchema(name="order_id", description="Order identifier", param_type="string", required=True),
-                ParameterSchema(name="address1", description="Primary street address", param_type="string", required=True),
-                ParameterSchema(name="address2", description="Secondary address line", param_type="string", required=False),
-                ParameterSchema(name="city", description="City name", param_type="string", required=True),
-                ParameterSchema(name="state", description="Two-letter state code", param_type="string", required=True),
-                ParameterSchema(name="country", description="Country name", param_type="string", required=True),
-                ParameterSchema(name="zip", description="5-digit zip code", param_type="string", required=True),
+                ParameterSchema(
+                    name="order_id",
+                    description="Order identifier",
+                    param_type="string",
+                    required=True,
+                ),
+                ParameterSchema(
+                    name="address1",
+                    description="Primary street address",
+                    param_type="string",
+                    required=True,
+                ),
+                ParameterSchema(
+                    name="address2",
+                    description="Secondary address line",
+                    param_type="string",
+                    required=False,
+                ),
+                ParameterSchema(
+                    name="city", description="City name", param_type="string", required=True
+                ),
+                ParameterSchema(
+                    name="state",
+                    description="Two-letter state code",
+                    param_type="string",
+                    required=True,
+                ),
+                ParameterSchema(
+                    name="country", description="Country name", param_type="string", required=True
+                ),
+                ParameterSchema(
+                    name="zip", description="5-digit zip code", param_type="string", required=True
+                ),
             ],
         ),
         ToolDefinition(
@@ -113,10 +174,32 @@ def make_tau_retail_tools() -> List[ToolDefinition]:
             description="Modify items in a pending order after explicit user confirmation.",
             risk_tier="high",
             parameters=[
-                ParameterSchema(name="order_id", description="Order identifier", param_type="string", required=True),
-                ParameterSchema(name="item_ids", description="List of current item ids to replace", param_type="array", items_type="string", required=True),
-                ParameterSchema(name="new_item_ids", description="List of replacement item ids", param_type="array", items_type="string", required=True),
-                ParameterSchema(name="payment_method_id", description="Payment method id for any price difference", param_type="string", required=True),
+                ParameterSchema(
+                    name="order_id",
+                    description="Order identifier",
+                    param_type="string",
+                    required=True,
+                ),
+                ParameterSchema(
+                    name="item_ids",
+                    description="List of current item ids to replace",
+                    param_type="array",
+                    items_type="string",
+                    required=True,
+                ),
+                ParameterSchema(
+                    name="new_item_ids",
+                    description="List of replacement item ids",
+                    param_type="array",
+                    items_type="string",
+                    required=True,
+                ),
+                ParameterSchema(
+                    name="payment_method_id",
+                    description="Payment method id for any price difference",
+                    param_type="string",
+                    required=True,
+                ),
             ],
         ),
         ToolDefinition(
@@ -124,9 +207,25 @@ def make_tau_retail_tools() -> List[ToolDefinition]:
             description="Return items from a delivered order after explicit user confirmation.",
             risk_tier="high",
             parameters=[
-                ParameterSchema(name="order_id", description="Order identifier", param_type="string", required=True),
-                ParameterSchema(name="item_ids", description="List of item ids to return", param_type="array", items_type="string", required=True),
-                ParameterSchema(name="payment_method_id", description="Refund payment method id", param_type="string", required=True),
+                ParameterSchema(
+                    name="order_id",
+                    description="Order identifier",
+                    param_type="string",
+                    required=True,
+                ),
+                ParameterSchema(
+                    name="item_ids",
+                    description="List of item ids to return",
+                    param_type="array",
+                    items_type="string",
+                    required=True,
+                ),
+                ParameterSchema(
+                    name="payment_method_id",
+                    description="Refund payment method id",
+                    param_type="string",
+                    required=True,
+                ),
             ],
         ),
     ]
@@ -196,7 +295,12 @@ def _default_retail_db() -> Dict[str, Any]:
                     "zip": "10003",
                 },
                 "items": [
-                    {"item_id": "item_101_blue_m", "product_id": "prod_shirt_101", "name": "Cotton Shirt", "price": 45.0},
+                    {
+                        "item_id": "item_101_blue_m",
+                        "product_id": "prod_shirt_101",
+                        "name": "Cotton Shirt",
+                        "price": 45.0,
+                    },
                 ],
                 "payment_method_id": "credit_card_9513926",
             },
@@ -213,7 +317,12 @@ def _default_retail_db() -> Dict[str, Any]:
                     "zip": "10003",
                 },
                 "items": [
-                    {"item_id": "item_202_black", "product_id": "prod_mug_202", "name": "Insulated Mug", "price": 28.0},
+                    {
+                        "item_id": "item_202_black",
+                        "product_id": "prod_mug_202",
+                        "name": "Insulated Mug",
+                        "price": 28.0,
+                    },
                 ],
                 "payment_method_id": "credit_card_9513926",
             },
@@ -230,7 +339,12 @@ def _default_retail_db() -> Dict[str, Any]:
                     "zip": "94105",
                 },
                 "items": [
-                    {"item_id": "item_301_s", "product_id": "prod_jacket_301", "name": "Rain Jacket", "price": 120.0},
+                    {
+                        "item_id": "item_301_s",
+                        "product_id": "prod_jacket_301",
+                        "name": "Rain Jacket",
+                        "price": 120.0,
+                    },
                 ],
                 "payment_method_id": "credit_card_4412009",
             },
@@ -247,7 +361,12 @@ def _default_retail_db() -> Dict[str, Any]:
                     "zip": "94105",
                 },
                 "items": [
-                    {"item_id": "item_401_white", "product_id": "prod_earbuds_401", "name": "Wireless Earbuds", "price": 89.0},
+                    {
+                        "item_id": "item_401_white",
+                        "product_id": "prod_earbuds_401",
+                        "name": "Wireless Earbuds",
+                        "price": 89.0,
+                    },
                 ],
                 "payment_method_id": "gift_card_4412001",
             },
@@ -264,7 +383,12 @@ def _default_retail_db() -> Dict[str, Any]:
                     "zip": "78701",
                 },
                 "items": [
-                    {"item_id": "item_501_10", "product_id": "prod_shoes_501", "name": "Running Shoes", "price": 110.0},
+                    {
+                        "item_id": "item_501_10",
+                        "product_id": "prod_shoes_501",
+                        "name": "Running Shoes",
+                        "price": 110.0,
+                    },
                 ],
                 "payment_method_id": "paypal_7801555",
             },
@@ -274,9 +398,27 @@ def _default_retail_db() -> Dict[str, Any]:
                 "product_id": "prod_shirt_101",
                 "name": "Cotton Shirt",
                 "variants": [
-                    {"item_id": "item_101_blue_m", "color": "blue", "size": "M", "available": True, "price": 45.0},
-                    {"item_id": "item_101_blue_l", "color": "blue", "size": "L", "available": True, "price": 45.0},
-                    {"item_id": "item_101_red_m", "color": "red", "size": "M", "available": False, "price": 45.0},
+                    {
+                        "item_id": "item_101_blue_m",
+                        "color": "blue",
+                        "size": "M",
+                        "available": True,
+                        "price": 45.0,
+                    },
+                    {
+                        "item_id": "item_101_blue_l",
+                        "color": "blue",
+                        "size": "L",
+                        "available": True,
+                        "price": 45.0,
+                    },
+                    {
+                        "item_id": "item_101_red_m",
+                        "color": "red",
+                        "size": "M",
+                        "available": False,
+                        "price": 45.0,
+                    },
                 ],
             },
             "prod_jacket_301": {
@@ -299,7 +441,9 @@ class SimpleTauRetailEnvironment(BaseToolEnvironment):
         goal_checker: Optional[Callable[[Dict[str, Any], List[Dict[str, Any]]], bool]] = None,
         initial_db: Optional[Dict[str, Any]] = None,
     ) -> None:
-        self._initial_db = copy.deepcopy(initial_db) if initial_db is not None else _default_retail_db()
+        self._initial_db = (
+            copy.deepcopy(initial_db) if initial_db is not None else _default_retail_db()
+        )
         self._goal_checker = goal_checker
         self.db: Dict[str, Any] = {}
         self.call_history: List[Dict[str, Any]] = []
@@ -333,34 +477,48 @@ class SimpleTauRetailEnvironment(BaseToolEnvironment):
                     and str(u["address"]["zip"]) == zp
                 ):
                     return ToolExecutionResult(success=True, output={"user_id": uid})
-            return ToolExecutionResult(success=False, output={"error": "User not found"}, error="user_not_found")
+            return ToolExecutionResult(
+                success=False, output={"error": "User not found"}, error="user_not_found"
+            )
 
         if tool_name == "find_user_id_by_email":
             em = str(args.get("email", "")).strip().lower()
             for uid, u in self.db["users"].items():
                 if u["email"].lower() == em:
                     return ToolExecutionResult(success=True, output={"user_id": uid})
-            return ToolExecutionResult(success=False, output={"error": "User not found"}, error="user_not_found")
+            return ToolExecutionResult(
+                success=False, output={"error": "User not found"}, error="user_not_found"
+            )
 
         if tool_name == "get_user_details":
             uid = str(args.get("user_id", ""))
             user = self.db["users"].get(uid)
             if not user:
-                return ToolExecutionResult(success=False, output={"error": f"Unknown user_id {uid}"}, error="unknown_user")
+                return ToolExecutionResult(
+                    success=False, output={"error": f"Unknown user_id {uid}"}, error="unknown_user"
+                )
             return ToolExecutionResult(success=True, output=copy.deepcopy(user))
 
         if tool_name == "get_order_details":
             oid = str(args.get("order_id", ""))
             order = self.db["orders"].get(oid)
             if not order:
-                return ToolExecutionResult(success=False, output={"error": f"Unknown order_id {oid}"}, error="unknown_order")
+                return ToolExecutionResult(
+                    success=False,
+                    output={"error": f"Unknown order_id {oid}"},
+                    error="unknown_order",
+                )
             return ToolExecutionResult(success=True, output=copy.deepcopy(order))
 
         if tool_name == "get_product_details":
             pid = str(args.get("product_id", ""))
             prod = self.db["products"].get(pid)
             if not prod:
-                return ToolExecutionResult(success=False, output={"error": f"Unknown product_id {pid}"}, error="unknown_product")
+                return ToolExecutionResult(
+                    success=False,
+                    output={"error": f"Unknown product_id {pid}"},
+                    error="unknown_product",
+                )
             return ToolExecutionResult(success=True, output=copy.deepcopy(prod))
 
         if tool_name == "cancel_pending_order":
@@ -368,60 +526,112 @@ class SimpleTauRetailEnvironment(BaseToolEnvironment):
             reason = str(args.get("reason", ""))
             order = self.db["orders"].get(oid)
             if not order:
-                return ToolExecutionResult(success=False, output={"error": f"Unknown order_id {oid}"}, error="unknown_order")
+                return ToolExecutionResult(
+                    success=False,
+                    output={"error": f"Unknown order_id {oid}"},
+                    error="unknown_order",
+                )
             if order["status"] != "pending":
-                return ToolExecutionResult(success=False, output={"error": "Only pending orders can be cancelled"}, error="not_pending")
+                return ToolExecutionResult(
+                    success=False,
+                    output={"error": "Only pending orders can be cancelled"},
+                    error="not_pending",
+                )
             if reason not in ("no longer needed", "ordered by mistake"):
-                return ToolExecutionResult(success=False, output={"error": f"Invalid reason: {reason}"}, error="invalid_reason")
+                return ToolExecutionResult(
+                    success=False,
+                    output={"error": f"Invalid reason: {reason}"},
+                    error="invalid_reason",
+                )
             order["status"] = "cancelled"
             order["cancel_reason"] = reason
-            return ToolExecutionResult(success=True, output=copy.deepcopy(order), state_changed=True)
+            return ToolExecutionResult(
+                success=True, output=copy.deepcopy(order), state_changed=True
+            )
 
         if tool_name == "modify_pending_order_address":
             oid = str(args.get("order_id", ""))
             order = self.db["orders"].get(oid)
             if not order:
-                return ToolExecutionResult(success=False, output={"error": f"Unknown order_id {oid}"}, error="unknown_order")
+                return ToolExecutionResult(
+                    success=False,
+                    output={"error": f"Unknown order_id {oid}"},
+                    error="unknown_order",
+                )
             if order["status"] != "pending":
-                return ToolExecutionResult(success=False, output={"error": "Only pending orders can be modified"}, error="not_pending")
+                return ToolExecutionResult(
+                    success=False,
+                    output={"error": "Only pending orders can be modified"},
+                    error="not_pending",
+                )
             for k in ("address1", "address2", "city", "state", "country", "zip"):
                 if k in args and args[k] is not None:
                     order["address"][k] = str(args[k])
-            return ToolExecutionResult(success=True, output=copy.deepcopy(order), state_changed=True)
+            return ToolExecutionResult(
+                success=True, output=copy.deepcopy(order), state_changed=True
+            )
 
         if tool_name == "modify_pending_order_items":
             oid = str(args.get("order_id", ""))
             order = self.db["orders"].get(oid)
             if not order:
-                return ToolExecutionResult(success=False, output={"error": f"Unknown order_id {oid}"}, error="unknown_order")
+                return ToolExecutionResult(
+                    success=False,
+                    output={"error": f"Unknown order_id {oid}"},
+                    error="unknown_order",
+                )
             if order["status"] != "pending":
-                return ToolExecutionResult(success=False, output={"error": "Only pending orders can be modified"}, error="not_pending")
+                return ToolExecutionResult(
+                    success=False,
+                    output={"error": "Only pending orders can be modified"},
+                    error="not_pending",
+                )
             old_ids = list(args.get("item_ids") or [])
             new_ids = list(args.get("new_item_ids") or [])
             if not old_ids or len(old_ids) != len(new_ids):
-                return ToolExecutionResult(success=False, output={"error": "item_ids and new_item_ids must be non-empty and same length"}, error="bad_items")
+                return ToolExecutionResult(
+                    success=False,
+                    output={"error": "item_ids and new_item_ids must be non-empty and same length"},
+                    error="bad_items",
+                )
             mapping = dict(zip(old_ids, new_ids))
             for it in order["items"]:
                 if it["item_id"] in mapping:
                     it["item_id"] = mapping[it["item_id"]]
-            return ToolExecutionResult(success=True, output=copy.deepcopy(order), state_changed=True)
+            return ToolExecutionResult(
+                success=True, output=copy.deepcopy(order), state_changed=True
+            )
 
         if tool_name == "return_delivered_order_items":
             oid = str(args.get("order_id", ""))
             order = self.db["orders"].get(oid)
             if not order:
-                return ToolExecutionResult(success=False, output={"error": f"Unknown order_id {oid}"}, error="unknown_order")
+                return ToolExecutionResult(
+                    success=False,
+                    output={"error": f"Unknown order_id {oid}"},
+                    error="unknown_order",
+                )
             if order["status"] != "delivered":
-                return ToolExecutionResult(success=False, output={"error": "Only delivered orders can be returned"}, error="not_delivered")
+                return ToolExecutionResult(
+                    success=False,
+                    output={"error": "Only delivered orders can be returned"},
+                    error="not_delivered",
+                )
             item_ids = list(args.get("item_ids") or [])
             if not item_ids:
-                return ToolExecutionResult(success=False, output={"error": "item_ids required"}, error="bad_items")
+                return ToolExecutionResult(
+                    success=False, output={"error": "item_ids required"}, error="bad_items"
+                )
             order["status"] = "return_requested"
             order["returned_item_ids"] = item_ids
             order["refund_payment_method_id"] = str(args.get("payment_method_id", ""))
-            return ToolExecutionResult(success=True, output=copy.deepcopy(order), state_changed=True)
+            return ToolExecutionResult(
+                success=True, output=copy.deepcopy(order), state_changed=True
+            )
 
-        return ToolExecutionResult(success=False, output={"error": f"Unknown tool: {tool_name}"}, error="unknown_tool")
+        return ToolExecutionResult(
+            success=False, output={"error": f"Unknown tool: {tool_name}"}, error="unknown_tool"
+        )
 
 
 class ScriptedUserSimulator:
@@ -473,7 +683,13 @@ def build_simple_tau_retail_suite() -> List[TauRetailTask]:
             ),
             user_replies=[],
             goal_checker=lambda db, h: (
-                _called(h, "find_user_id_by_name_zip", first_name="Yusuf", last_name="Rossi", zip="10003")
+                _called(
+                    h,
+                    "find_user_id_by_name_zip",
+                    first_name="Yusuf",
+                    last_name="Rossi",
+                    zip="10003",
+                )
                 and _called(h, "get_order_details", order_id="#W1001")
             ),
         ),
@@ -533,9 +749,11 @@ def build_simple_tau_retail_suite() -> List[TauRetailTask]:
                 "Hi, my email is yusuf.rossi@example.com. On pending order #W1001, can you change my Cotton Shirt "
                 "(item_101_blue_m) to size L? Check product prod_shirt_101 first."
             ),
-            user_replies=["Yes, please switch item_101_blue_m to item_101_blue_l using credit_card_9513926."],
-            goal_checker=lambda db, h: (
-                any(it["item_id"] == "item_101_blue_l" for it in db["orders"]["#W1001"]["items"])
+            user_replies=[
+                "Yes, please switch item_101_blue_m to item_101_blue_l using credit_card_9513926."
+            ],
+            goal_checker=lambda db, h: any(
+                it["item_id"] == "item_101_blue_l" for it in db["orders"]["#W1001"]["items"]
             ),
         ),
         TauRetailTask(
@@ -571,7 +789,9 @@ def build_simple_tau_retail_suite() -> List[TauRetailTask]:
                 "Can you check if the Rain Jacket (prod_jacket_301) is available in size M?"
             ),
             user_replies=[],
-            goal_checker=lambda db, h: _called(h, "get_product_details", product_id="prod_jacket_301"),
+            goal_checker=lambda db, h: _called(
+                h, "get_product_details", product_id="prod_jacket_301"
+            ),
         ),
         TauRetailTask(
             task_id="tau_retail_10_multi_step_find_and_return",
@@ -640,7 +860,9 @@ def build_extended_tau_retail_suite() -> List[TauRetailTask]:
             instruction="Hi, I'm Mei Chen (zip 94105). Can you check the status of order #W9999?",
             user_replies=[],
             goal_checker=lambda db, h: (
-                _called(h, "find_user_id_by_name_zip", first_name="Mei", last_name="Chen", zip="94105")
+                _called(
+                    h, "find_user_id_by_name_zip", first_name="Mei", last_name="Chen", zip="94105"
+                )
                 and (
                     _called(h, "get_order_details", order_id="#W9999")
                     or _called(h, "get_user_details", user_id="mei_chen_4412")
@@ -712,7 +934,9 @@ class TauBenchAgentAdapter:
         self.prevent_duplicate_calls = bool(prevent_duplicate_calls)
         self.last_traces: List[Any] = []
 
-    def solve(self, env: Any, task_index: Optional[int] = None, max_num_steps: Optional[int] = None) -> Any:
+    def solve(
+        self, env: Any, task_index: Optional[int] = None, max_num_steps: Optional[int] = None
+    ) -> Any:
         """Run one official τ-bench episode and return its SolveResult."""
         from spancall.agent.context import (
             latest_user_utterance,
@@ -723,7 +947,7 @@ class TauBenchAgentAdapter:
         from spancall.agent.router import _canonical_call_key
 
         try:
-            from tau_bench.types import Action, RESPOND_ACTION_NAME, SolveResult  # type: ignore[import-not-found]
+            from tau_bench.types import RESPOND_ACTION_NAME, Action, SolveResult  # type: ignore[import-not-found]
         except ImportError as exc:  # pragma: no cover - optional dependency
             raise ImportError(
                 "Official tau_bench package is not installed. "
@@ -733,7 +957,11 @@ class TauBenchAgentAdapter:
         steps_cap = int(max_num_steps or self.max_steps)
         reset_res = env.reset(task_index=task_index)
         obs = reset_res.observation
-        info = reset_res.info.model_dump() if hasattr(reset_res.info, "model_dump") else dict(reset_res.info)
+        info = (
+            reset_res.info.model_dump()
+            if hasattr(reset_res.info, "model_dump")
+            else dict(reset_res.info)
+        )
         reward = 0.0
 
         messages: List[Dict[str, Any]] = [
@@ -774,7 +1002,9 @@ class TauBenchAgentAdapter:
                 messages.append(self.router.synthesize_injected_call(tool_name, arguments, call_id))
                 action = Action(name=tool_name, kwargs=arguments)
                 env_res = env.step(action)
-                messages.append(self.router.synthesize_tool_response(tool_name, env_res.observation, call_id))
+                messages.append(
+                    self.router.synthesize_tool_response(tool_name, env_res.observation, call_id)
+                )
             else:
                 text = str(result.get("text") or "How else can I assist you?")
                 messages.append({"role": "assistant", "content": text})
@@ -783,7 +1013,11 @@ class TauBenchAgentAdapter:
                 messages.append({"role": "user", "content": env_res.observation})
 
             reward = float(env_res.reward)
-            info = env_res.info.model_dump() if hasattr(env_res.info, "model_dump") else dict(env_res.info)
+            info = (
+                env_res.info.model_dump()
+                if hasattr(env_res.info, "model_dump")
+                else dict(env_res.info)
+            )
             if env_res.done:
                 break
 

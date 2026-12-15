@@ -9,15 +9,12 @@ runs do not require ``litellm``.
 from __future__ import annotations
 
 import json
-import os
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from spancall.agent.backends.base import BaseLLMBackend
 from spancall.agent.backends.litellm_adapter import (
-    DEFAULT_LLM_BASE_URL,
-    DEFAULT_LLM_MODEL,
     _load_dotenv_values,
     _tool_definitions_to_openai,
     resolve_api_key,
@@ -47,7 +44,9 @@ def _normalize_openai_messages(messages: List[Dict[str, Any]]) -> List[Dict[str,
                     fn_copy = dict(fn)
                     args = fn_copy.get("arguments")
                     if not isinstance(args, str):
-                        fn_copy["arguments"] = json.dumps(args or {}, ensure_ascii=False, sort_keys=True)
+                        fn_copy["arguments"] = json.dumps(
+                            args or {}, ensure_ascii=False, sort_keys=True
+                        )
                     tc_copy["function"] = fn_copy
                 norm_tcs.append(tc_copy)
             msg["tool_calls"] = norm_tcs

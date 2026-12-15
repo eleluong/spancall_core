@@ -50,7 +50,9 @@ class FakeResolver:
 
     def try_resolve_candidates(self, schemas, utterance, recent_context=None, now=None, **_):
         self.calls += 1
-        return SimpleNamespace(**{"calls": [], "latency_ms": 5.0, "abstain_reason": None, **self.kw})
+        return SimpleNamespace(
+            **{"calls": [], "latency_ms": 5.0, "abstain_reason": None, **self.kw}
+        )
 
 
 class FakeClient:
@@ -75,10 +77,17 @@ class FakeClient:
 
 
 HIT = dict(hit=True, status="hit", tool_name="mortgage", payload={"rate": 3.5, "term": 30})
-HIT_COMPLEX = dict(hit=True, status="hit", tool_name="filter_items", payload={"cat": "x", "tags": ["a"]})
+HIT_COMPLEX = dict(
+    hit=True, status="hit", tool_name="filter_items", payload={"cat": "x", "tags": ["a"]}
+)
 ABSTAIN = dict(
-    hit=False, status="abstain", tool_name="mortgage", payload=None,
-    payload_partial={"rate": 3.5}, missing_required=["term"], abstain_reason="low_margin",
+    hit=False,
+    status="abstain",
+    tool_name="mortgage",
+    payload=None,
+    payload_partial={"rate": 3.5},
+    missing_required=["term"],
+    abstain_reason="low_margin",
 )
 
 

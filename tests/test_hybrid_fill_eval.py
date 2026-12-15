@@ -23,17 +23,25 @@ def _make_sample() -> UnifiedSample:
         name="calculate_mortgage",
         description="Compute monthly payment",
         parameters=[
-            ParameterSchema(name="interest_rate", param_type="number", description="APR", required=True),
+            ParameterSchema(
+                name="interest_rate", param_type="number", description="APR", required=True
+            ),
             ParameterSchema(name="term", param_type="integer", description="Years", required=True),
-            ParameterSchema(name="loan_amount", param_type="number", description="Principal", required=True),
+            ParameterSchema(
+                name="loan_amount", param_type="number", description="Principal", required=True
+            ),
         ],
     )
     complex_tool = ToolDefinition(
         name="filter_products",
         description="Filter catalog items",
         parameters=[
-            ParameterSchema(name="category", param_type="string", description="Category", required=True),
-            ParameterSchema(name="tags", param_type="array", description="Filter tags", required=True),
+            ParameterSchema(
+                name="category", param_type="string", description="Category", required=True
+            ),
+            ParameterSchema(
+                name="tags", param_type="array", description="Filter tags", required=True
+            ),
         ],
     )
     return UnifiedSample(
@@ -183,8 +191,12 @@ def test_finalize_flattens_nested_json_when_missing_uses_dotted_keys() -> None:
         name="analyze_site",
         description="Analyze site",
         parameters=[
-            ParameterSchema(name="ctx.species", param_type="string", description="Species", required=True),
-            ParameterSchema(name="ctx.note", param_type="string", description="Note", required=True),
+            ParameterSchema(
+                name="ctx.species", param_type="string", description="Species", required=True
+            ),
+            ParameterSchema(
+                name="ctx.note", param_type="string", description="Note", required=True
+            ),
         ],
     )
     sample = UnifiedSample(
