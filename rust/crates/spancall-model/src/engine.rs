@@ -725,19 +725,17 @@ impl SpanCallEngine {
         Ok((span_logits, heads_ms))
     }
 
-    /// v4.1 Prefix-Causal prefill (ModernBERT only): encodes `prefix_ids` `(P)` and returns `(H_prefix, PrefixKvCache)`.
+    /// v4.1 Prefix-Causal prefill: encodes `prefix_ids` `(P)` and returns `(H_prefix, PrefixKvCache)`.
     pub fn encode_prefix_modernbert(&self, prefix_ids: &[u32]) -> Result<(Tensor, PrefixKvCache)> {
         let mut hook = NoopHook;
         let ids_t = Tensor::from_vec(prefix_ids.to_vec(), (1, prefix_ids.len()), &self.device)?;
         match &self.encoder {
             BackboneEncoder::ModernBert(enc) => enc.forward_prefix_with_hook(&ids_t, "prefill", &mut hook),
-            BackboneEncoder::UltraBert(_) => {
-                candle_core::bail!("v4.1 PrefixKvCache is only implemented for ModernBertEncoder")
-            }
+            BackboneEncoder::UltraBert(enc) => enc.forward_prefix_with_hook(&ids_t, "prefill", &mut hook),
         }
     }
 
-    /// v4.1 Prefix-Causal cached suffix pass (ModernBERT only): encodes `suffix_ids` `(S)` attending to `kv`.
+    /// v4.1 Prefix-Causal cached suffix pass: encodes `suffix_ids` `(S)` attending to `kv`.
     pub fn encode_suffix_with_kv_modernbert(
         &self,
         suffix_ids: &[u32],
@@ -749,13 +747,13 @@ impl SpanCallEngine {
             BackboneEncoder::ModernBert(enc) => {
                 enc.forward_suffix_with_kv_hook(&ids_t, kv, "kv_suffix", &mut hook)
             }
-            BackboneEncoder::UltraBert(_) => {
-                candle_core::bail!("v4.1 PrefixKvCache is only implemented for ModernBertEncoder")
+            BackboneEncoder::UltraBert(enc) => {
+                enc.forward_suffix_with_kv_hook(&ids_t, kv, "kv_suffix", &mut hook)
             }
         }
     }
 
-    /// v4.1 Prefix-Causal uncached block-causal reference pass (ModernBERT only) over `full_ids` `(P+S)`.
+    /// v4.1 Prefix-Causal uncached block-causal reference pass over `full_ids` `(P+S)`.
     pub fn encode_block_causal_modernbert(
         &self,
         full_ids: &[u32],
@@ -767,8 +765,8 @@ impl SpanCallEngine {
             BackboneEncoder::ModernBert(enc) => {
                 enc.forward_block_causal_with_hook(&ids_t, prefix_len, "block_causal", &mut hook)
             }
-            BackboneEncoder::UltraBert(_) => {
-                candle_core::bail!("v4.1 PrefixKvCache is only implemented for ModernBertEncoder")
+            BackboneEncoder::UltraBert(enc) => {
+                enc.forward_block_causal_with_hook(&ids_t, prefix_len, "block_causal", &mut hook)
             }
         }
     }
@@ -923,6 +921,71 @@ mod tests {
         assert!(
             max_abs < 1e-4,
             "PrefixKvPool output drifted from block-causal ref: max_abs={max_abs}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_engine_prefix_kv_pool_round_trip_ultrabert() -> anyhow::Result<()> {
+        let dev = Device::Cpu;
+        let cfg_json = r#"{
+            "vocab_size": 128,
+            "hidden_size": 32,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "head_dim": 8,
+            "intermediate_size": 64,
+            "max_position_embeddings": 128,
+            "attention_windows": [8, 8, null],
+            "rope_theta": [10000.0, 10000.0, 2560000.0]
+        }"#;
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &dev);
+        let enc = UltraBertEncoder::load(vb.clone(), cfg_json)?;
+        let tool_head = ToolHead::load(vb.pp("tool_head"), 32)?;
+        let pointer_head = LeanPointerHead::load(vb.pp("pointer_head"), 32, 16, 8)?;
+        let resolve_cfg: ResolveConfig = serde_json::from_str("{}")?;
+        let engine = SpanCallEngine::from_parts(
+            resolve_cfg,
+            dev,
+            DType::F32,
+            BackboneEncoder::UltraBert(enc),
+            tool_head,
+            pointer_head,
+        );
+
+        let prefix: Vec<u32> = (1..=20u32).collect();
+        let suffix: Vec<u32> = (40..50u32).collect();
+        let mut full = prefix.clone();
+        full.extend_from_slice(&suffix);
+
+        let ref_h = engine
+            .encode_block_causal_modernbert(&full, prefix.len())?
+            .to_vec3::<f32>()?;
+
+        let (miss_h, hit1) = engine.encode_with_prefix_cache_modernbert(0xCAFE, &prefix, &suffix)?;
+        assert!(!hit1);
+        let (hit_h, hit2) = engine.encode_with_prefix_cache_modernbert(0xCAFE, &prefix, &suffix)?;
+        assert!(hit2);
+
+        let (hits, misses, evictions, used_bytes) = engine.kv_pool.stats();
+        assert_eq!((hits, misses, evictions), (1, 1, 0));
+        assert!(used_bytes > 0);
+
+        let miss_v = miss_h.to_vec3::<f32>()?;
+        let hit_v = hit_h.to_vec3::<f32>()?;
+        let mut max_abs = 0.0_f32;
+        for ti in 0..full.len() {
+            for di in 0..32 {
+                max_abs = max_abs
+                    .max((miss_v[0][ti][di] - ref_h[0][ti][di]).abs())
+                    .max((hit_v[0][ti][di] - ref_h[0][ti][di]).abs());
+            }
+        }
+        assert!(
+            max_abs < 1e-4,
+            "UltraBERT PrefixKvPool output drifted from block-causal ref: max_abs={max_abs}"
         );
         Ok(())
     }

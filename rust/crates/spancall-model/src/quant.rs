@@ -627,4 +627,77 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn test_ultrabert_int8_safetensors_bundle_and_fp16_layers() -> anyhow::Result<()> {
+        use crate::hooks::ParityTapCollector;
+        use crate::ultrabert::UltraBertEncoder;
+        use candle_nn::VarMap;
+
+        let dev = Device::Cpu;
+        let cfg = r#"{
+            "vocab_size": 32,
+            "hidden_size": 32,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "head_dim": 8,
+            "intermediate_size": 64,
+            "max_position_embeddings": 64,
+            "attention_windows": [8, null],
+            "rope_theta": [10000.0, 2560000.0]
+        }"#;
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &dev);
+        let _ = UltraBertEncoder::load(vb.clone(), cfg)?;
+
+        let mut raw_tensors: HashMap<String, (StDtype, Vec<usize>, Vec<u8>)> = HashMap::new();
+        for (name, var) in varmap.data().lock().unwrap().iter() {
+            let n = var.elem_count();
+            let vals: Vec<f32> = (0..n)
+                .map(|i| (((i * 17 + name.len() * 11) % 31) as f32 - 15.0) * 0.03)
+                .collect();
+            var.set(&Tensor::from_vec(vals.clone(), var.shape(), &dev)?)?;
+            let dims = var.dims().to_vec();
+            let full_key = name.clone();
+            let is_quantizable = dims.len() == 2
+                && (full_key.contains(".attn.")
+                    || full_key.contains(".self_attn.")
+                    || full_key.contains(".mlp.")
+                    || full_key.contains("tok_embeddings")
+                    || full_key.contains("embed_tokens"));
+            if is_quantizable {
+                let qw = Int8Weight::from_f32_slice(&vals, dims[0], dims[1]);
+                let i8_bytes: Vec<u8> = qw.data.iter().map(|&v| v as u8).collect();
+                let sc_bytes: Vec<u8> = qw.scales.iter().flat_map(|f| f.to_le_bytes()).collect();
+                raw_tensors.insert(full_key.clone(), (StDtype::I8, dims, i8_bytes));
+                raw_tensors.insert(format!("{full_key}_scale"), (StDtype::F32, vec![qw.out_features], sc_bytes));
+            } else {
+                let f_bytes: Vec<u8> = vals.iter().flat_map(|f| f.to_le_bytes()).collect();
+                raw_tensors.insert(full_key, (StDtype::F32, dims, f_bytes));
+            }
+        }
+        let st_bytes = serialize_test_int8_safetensors(raw_tensors)?;
+        let fp32_enc = UltraBertEncoder::load(vb, cfg)?;
+
+        let qctx = QuantBundleContext::from_bytes(st_bytes, ComputeType::Int8Float32, &[0], dev.clone());
+        assert!(qctx.bundle_has_int8()?);
+        let vb_st = VarBuilder::from_buffered_safetensors(qctx.raw_bytes.clone(), DType::F32, &dev)?;
+        let int8_enc = UltraBertEncoder::load_with_quant(vb_st, cfg, Some(&qctx))?;
+
+        let ids = Tensor::new(&[[1u32, 2, 3, 4, 5, 6]], &dev)?;
+        let mask = Tensor::ones((1, 6), DType::U32, &dev)?;
+        let mut ref_tap = ParityTapCollector::layers_and_final();
+        let mut q_tap = ParityTapCollector::layers_and_final();
+        let _ = fp32_enc.forward_with_hook(&ids, &mask, false, "step1", &mut ref_tap)?;
+        let _ = int8_enc.forward_with_hook(&ids, &mask, false, "step1", &mut q_tap)?;
+
+        let diffs = ref_tap.compare(&q_tap);
+        assert_eq!(diffs.len(), 3); // 2 layers + final_norm
+        assert!(diffs[0].cosine_sim > 0.998, "ultrabert layer 0 cosine_sim={}", diffs[0].cosine_sim);
+        for d in &diffs {
+            assert!(d.cosine_sim > 0.99, "ultrabert cosine_sim too low on {:?}: {}", d.layer_idx, d.cosine_sim);
+        }
+        Ok(())
+    }
 }

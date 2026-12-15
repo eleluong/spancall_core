@@ -2,16 +2,20 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use candle_core::{DType, Device, Module, Result, Tensor};
+use candle_core::{DType, Device, Module, Result, Tensor, D};
 use candle_nn::{
     embedding, linear_b,
     ops::{sdpa, softmax_last_dim},
-    rms_norm, RmsNorm, VarBuilder,
+    Linear, RmsNorm, VarBuilder,
 };
 use serde::Deserialize;
 
 use crate::engine::SpanCallEncoder;
 use crate::hooks::{trace_tensor_op, ModelHook, NoopHook, OpKind};
+use crate::kv_cache::{
+    build_block_causal_global_mask, build_block_causal_local_mask, build_rectangular_local_mask,
+    LayerKv, PrefixKvCache,
+};
 use crate::quant::{EmbeddingLayer, LinearLayer, QuantBundleContext};
 
 #[inline]
@@ -20,6 +24,31 @@ fn ensure_contiguous(t: &Tensor) -> Result<(Tensor, bool)> {
         Ok((t.clone(), true))
     } else {
         Ok((t.contiguous()?, false))
+    }
+}
+
+/// Optional fused CUDA kernel parameters passed from encoder forward passes.
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+struct FusedCudaCfg<'a> {
+    radius: usize,
+    block_p: usize,
+    key_pad: Option<&'a Tensor>,
+}
+
+#[inline]
+fn fused_cuda_enabled(dev: &Device, dtype: DType, head_dim: usize) -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        if !dev.is_cuda() || dtype != DType::F16 || head_dim > 128 || head_dim % 32 != 0 {
+            return false;
+        }
+        std::env::var("SPANCALL_DISABLE_CUDA_FUSED").map(|v| v != "1").unwrap_or(true)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (dev, dtype, head_dim);
+        false
     }
 }
 
@@ -199,17 +228,53 @@ impl RotaryCache {
         Ok((cos, sin))
     }
 
-    fn apply(&self, x: &Tensor, seq_len: usize, theta: f64) -> Result<Tensor> {
-        let orig_dtype = x.dtype();
+    #[allow(dead_code)]
+    fn slice(&self, seq_len: usize, theta: f64) -> Result<(Tensor, Tensor)> {
+        self.slice_range(0, seq_len, theta)
+    }
+
+    fn slice_range(&self, start: usize, len: usize, theta: f64) -> Result<(Tensor, Tensor)> {
         let (cos, sin) = self
             .tables
             .get(&theta.to_bits())
             .ok_or_else(|| candle_core::Error::Msg(format!("missing RoPE table for theta={theta}")))?;
-        let cos = cos.narrow(0, 0, seq_len)?.contiguous()?;
-        let sin = sin.narrow(0, 0, seq_len)?.contiguous()?;
-        // x is [B, H, L, D]; rotary_emb expects [L, D/2]
-        let x_f32 = x.to_dtype(DType::F32)?.contiguous()?;
-        candle_nn::rotary_emb::rope(&x_f32, &cos, &sin)?.to_dtype(orig_dtype)
+        Ok((
+            cos.narrow(0, start, len)?.contiguous()?,
+            sin.narrow(0, start, len)?.contiguous()?,
+        ))
+    }
+
+    /// Applies RoPE using pre-sliced `(cos, sin)`.
+    /// Runs natively in F16 on GPU/Metal when `(cos, sin)` are F16 and `q/k` are F16
+    /// (avoiding F16->F32->F16 round-trips); otherwise runs in F32 for precision.
+    fn apply_rotary_emb_qkv_f32(
+        q: &Tensor,
+        k: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        if q.dtype() == DType::F16 && cos.dtype() == DType::F16 && !q.device().is_cpu() {
+            let (q_c, _) = ensure_contiguous(q)?;
+            let (k_c, _) = ensure_contiguous(k)?;
+            let q_embed = candle_nn::rotary_emb::rope(&q_c, cos, sin)?;
+            let k_embed = candle_nn::rotary_emb::rope(&k_c, cos, sin)?;
+            return Ok((q_embed, k_embed));
+        }
+        let q_f32 = q.to_dtype(DType::F32)?.contiguous()?;
+        let k_f32 = k.to_dtype(DType::F32)?.contiguous()?;
+        let cos_f32 = if cos.dtype() == DType::F32 {
+            cos.clone()
+        } else {
+            cos.to_dtype(DType::F32)?
+        };
+        let sin_f32 = if sin.dtype() == DType::F32 {
+            sin.clone()
+        } else {
+            sin.to_dtype(DType::F32)?
+        };
+        let q_embed = candle_nn::rotary_emb::rope(&q_f32, &cos_f32, &sin_f32)?;
+        let k_embed = candle_nn::rotary_emb::rope(&k_f32, &cos_f32, &sin_f32)?;
+        Ok((q_embed, k_embed))
     }
 }
 
@@ -267,11 +332,32 @@ impl UltraBertAttention {
             } else {
                 "out_proj"
             };
-            AttnProj::Split {
-                q: load_lin(d, q_out, "q_proj")?,
-                k: load_lin(d, kv_out, "k_proj")?,
-                v: load_lin(d, kv_out, "v_proj")?,
-                o: load_lin(q_out, d, o_name)?,
+            let q = load_lin(d, q_out, "q_proj")?;
+            let k = load_lin(d, kv_out, "k_proj")?;
+            let v = load_lin(d, kv_out, "v_proj")?;
+            let o = load_lin(q_out, d, o_name)?;
+            // Fuse dense q_proj + k_proj + v_proj into a single Wqkv GEMM at load time
+            // when MHA (q_out == kv_out == d), unlocking fused Metal/CUDA QKV+RoPE kernels!
+            if q_out == kv_out && q_out == d {
+                match (q, k, v) {
+                    (LinearLayer::Dense(ql), LinearLayer::Dense(kl), LinearLayer::Dense(vl)) => {
+                        let fused_w =
+                            Tensor::cat(&[ql.weight(), kl.weight(), vl.weight()], 0)?.contiguous()?;
+                        let fused_b = match (ql.bias(), kl.bias(), vl.bias()) {
+                            (Some(qb), Some(kb), Some(vb_t)) => {
+                                Some(Tensor::cat(&[qb, kb, vb_t], 0)?.contiguous()?)
+                            }
+                            _ => None,
+                        };
+                        AttnProj::Fused {
+                            wqkv: LinearLayer::Dense(Linear::new(fused_w, fused_b)),
+                            wo: o,
+                        }
+                    }
+                    (q, k, v) => AttnProj::Split { q, k, v, o },
+                }
+            } else {
+                AttnProj::Split { q, k, v, o }
             }
         };
         Ok(Self {
@@ -284,23 +370,283 @@ impl UltraBertAttention {
         })
     }
 
+    fn project_qkv(&self, xs_c: &Tensor, b: usize, l: usize) -> Result<(Tensor, Tensor, Tensor)> {
+        match &self.proj {
+            AttnProj::Fused { wqkv, .. } => {
+                let qkv = wqkv.forward(xs_c)?;
+                let qkv = qkv
+                    .reshape((b, l, 3, self.num_heads, self.head_dim))?
+                    .permute((2, 0, 3, 1, 4))?;
+                Ok((qkv.get(0)?, qkv.get(1)?, qkv.get(2)?))
+            }
+            AttnProj::Split { q, k, v, .. } => {
+                let q = q.forward(xs_c)?.reshape((b, l, self.num_heads, self.head_dim))?.transpose(1, 2)?;
+                let k = k.forward(xs_c)?.reshape((b, l, self.num_heads, self.head_dim))?.transpose(1, 2)?;
+                let v = v.forward(xs_c)?.reshape((b, l, self.num_heads, self.head_dim))?.transpose(1, 2)?;
+                Ok((q, k, v))
+            }
+        }
+    }
+
+    fn project_out(&self, merged_c: &Tensor) -> Result<Tensor> {
+        match &self.proj {
+            AttnProj::Fused { wo, .. } => wo.forward(merged_c),
+            AttnProj::Split { o, .. } => o.forward(merged_c),
+        }
+    }
+
+    fn attend_qkv(
+        &self,
+        q_embed: &Tensor,
+        k_embed: &Tensor,
+        v: &Tensor,
+        attention_mask: Option<&Tensor>,
+        use_metal_sdpa: bool,
+        orig_dtype: DType,
+        b: usize,
+        q_len: usize,
+        k_len: usize,
+    ) -> Result<Tensor> {
+        let dev = v.device();
+        if use_metal_sdpa {
+            let q_dt = if q_embed.dtype() == orig_dtype {
+                q_embed.clone()
+            } else {
+                q_embed.to_dtype(orig_dtype)?
+            };
+            let k_dt = if k_embed.dtype() == orig_dtype {
+                k_embed.clone()
+            } else {
+                k_embed.to_dtype(orig_dtype)?
+            };
+            let sdpa_mask = match attention_mask {
+                Some(mask) => Some(mask.broadcast_as((b, self.num_heads, q_len, k_len))?),
+                None => None,
+            };
+            sdpa(&q_dt, &k_dt, v, sdpa_mask.as_ref(), false, self.scale as f32, 1.0)
+        } else if matches!(orig_dtype, DType::F16 | DType::BF16) && !dev.is_cpu() {
+            // Execute heavy QK^T and PV matmuls in native F16/BF16 Tensor Cores,
+            // keeping softmax + mask addition in F32 for numerical stability.
+            let q_dt = if q_embed.dtype() == orig_dtype {
+                q_embed.clone()
+            } else {
+                q_embed.to_dtype(orig_dtype)?
+            };
+            let k_dt_base = if k_embed.dtype() == orig_dtype {
+                k_embed.clone()
+            } else {
+                k_embed.to_dtype(orig_dtype)?
+            };
+            let k_dt = k_dt_base.transpose(D::Minus2, D::Minus1)?.contiguous()?;
+            let mut att = (q_dt.matmul(&k_dt)?.to_dtype(DType::F32)? * self.scale)?;
+            if let Some(mask) = attention_mask {
+                att = att.broadcast_add(mask)?;
+            }
+            let att = softmax_last_dim(&att)?.to_dtype(orig_dtype)?;
+            att.matmul(v)
+        } else {
+            let q_f32 = q_embed.to_dtype(DType::F32)?;
+            let k_f32 = k_embed.to_dtype(DType::F32)?;
+            let mut att = (q_f32.matmul(&k_f32.transpose(D::Minus2, D::Minus1)?.contiguous()?)? * self.scale)?;
+            if let Some(mask) = attention_mask {
+                att = att.broadcast_add(mask)?;
+            }
+            let att = softmax_last_dim(&att)?.to_dtype(orig_dtype)?;
+            att.matmul(v)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn forward_with_hook<H: ModelHook>(
         &self,
         xs: &Tensor,
-        attention_bias_mask: Option<&Tensor>,
-        window_bias: Option<&Tensor>,
-        rope: &RotaryCache,
+        attention_mask: Option<&Tensor>,
+        cos: &Tensor,
+        sin: &Tensor,
         use_metal_sdpa: bool,
+        fused: FusedCudaCfg<'_>,
         layer_idx: usize,
         pass: &'static str,
         origin: Instant,
         hook: &mut H,
     ) -> Result<Tensor> {
         let dev = xs.device();
+        let orig_dtype = xs.dtype();
         let is_local = self.window.is_some();
         let (b, l, d) = xs.dims3()?;
         let (xs_c, was_c) = ensure_contiguous(xs)?;
 
+        #[cfg(feature = "cuda")]
+        if fused_cuda_enabled(dev, orig_dtype, self.head_dim) {
+            if let AttnProj::Fused { wqkv, wo } = &self.proj {
+                let qkv_proj = trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::QkvProj,
+                    was_c,
+                    origin,
+                    || wqkv.forward(&xs_c),
+                )?;
+                let qkv_split = trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::RopeApply,
+                    true,
+                    origin,
+                    || {
+                        crate::cuda_fused::fused_rope_split_f16(
+                            &qkv_proj,
+                            cos,
+                            sin,
+                            b,
+                            l,
+                            self.num_heads,
+                            self.head_dim,
+                        )
+                    },
+                )?;
+                let q = qkv_split.get(0)?;
+                let k = qkv_split.get(1)?;
+                let v = qkv_split.get(2)?;
+                let merged = trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::AttnCore,
+                    true,
+                    origin,
+                    || {
+                        if is_local {
+                            crate::cuda_fused::fused_banded_attn_f16(
+                                &q,
+                                &k,
+                                &v,
+                                self.scale as f32,
+                                0,
+                                0,
+                                fused.radius,
+                                fused.block_p,
+                                fused.key_pad,
+                            )
+                        } else {
+                            let att_raw = q.matmul(&k.transpose(D::Minus2, D::Minus1)?.contiguous()?)?;
+                            let att = crate::cuda_fused::fused_scale_mask_softmax_f16(
+                                &att_raw,
+                                self.scale as f32,
+                                0,
+                                0,
+                                0,
+                                fused.block_p,
+                                fused.key_pad,
+                            )?;
+                            att.matmul(&v)?.transpose(1, 2)?.contiguous()?.reshape((b, l, d))
+                        }
+                    },
+                )?;
+                let (merged_c, proj_was_c) = ensure_contiguous(&merged)?;
+                return trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::AttnProj,
+                    proj_was_c,
+                    origin,
+                    || wo.forward(&merged_c),
+                );
+            }
+        }
+        let _ = fused;
+
+        #[cfg(target_os = "macos")]
+        if crate::metal_fused::metal_fused_enabled(dev, orig_dtype) {
+            if let AttnProj::Fused { wqkv, wo } = &self.proj {
+                let qkv_proj = trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::QkvProj,
+                    was_c,
+                    origin,
+                    || wqkv.forward(&xs_c),
+                )?;
+                let mut k_opt: Option<Tensor> = None;
+                let mut v_opt: Option<Tensor> = None;
+                let q = trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::RopeApply,
+                    true,
+                    origin,
+                    || {
+                        let (q, k, v) = crate::metal_fused::fused_rope_split_f16(
+                            &qkv_proj,
+                            cos,
+                            sin,
+                            b,
+                            l,
+                            self.num_heads,
+                            self.head_dim,
+                        )?;
+                        k_opt = Some(k);
+                        v_opt = Some(v);
+                        Ok(q)
+                    },
+                )?;
+                let k = k_opt.unwrap();
+                let v = v_opt.unwrap();
+                let merged = trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::AttnCore,
+                    true,
+                    origin,
+                    || {
+                        let attn_out = self.attend_qkv(
+                            &q,
+                            &k,
+                            &v,
+                            attention_mask,
+                            use_metal_sdpa,
+                            orig_dtype,
+                            b,
+                            l,
+                            l,
+                        )?;
+                        attn_out.transpose(1, 2)?.contiguous()?.reshape((b, l, d))
+                    },
+                )?;
+                let (merged_c, proj_was_c) = ensure_contiguous(&merged)?;
+                return trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::AttnProj,
+                    proj_was_c,
+                    origin,
+                    || wo.forward(&merged_c),
+                );
+            }
+        }
         let mut k_opt: Option<Tensor> = None;
         let mut v_opt: Option<Tensor> = None;
         let q = trace_tensor_op(
@@ -313,22 +659,7 @@ impl UltraBertAttention {
             was_c,
             origin,
             || {
-                let (q, k, v) = match &self.proj {
-                    AttnProj::Fused { wqkv, .. } => {
-                        let qkv = wqkv.forward(&xs_c)?;
-                        let qkv = qkv.reshape((b, l, 3, self.num_heads, self.head_dim))?;
-                        let q = qkv.narrow(2, 0, 1)?.squeeze(2)?.transpose(1, 2)?;
-                        let k = qkv.narrow(2, 1, 1)?.squeeze(2)?.transpose(1, 2)?;
-                        let v = qkv.narrow(2, 2, 1)?.squeeze(2)?.transpose(1, 2)?;
-                        (q, k, v)
-                    }
-                    AttnProj::Split { q, k, v, .. } => {
-                        let q = q.forward(&xs_c)?.reshape((b, l, self.num_heads, self.head_dim))?.transpose(1, 2)?;
-                        let k = k.forward(&xs_c)?.reshape((b, l, self.num_heads, self.head_dim))?.transpose(1, 2)?;
-                        let v = v.forward(&xs_c)?.reshape((b, l, self.num_heads, self.head_dim))?.transpose(1, 2)?;
-                        (q, k, v)
-                    }
-                };
+                let (q, k, v) = self.project_qkv(&xs_c, b, l)?;
                 k_opt = Some(k);
                 v_opt = Some(v);
                 Ok(q)
@@ -337,8 +668,8 @@ impl UltraBertAttention {
         let k = k_opt.expect("k");
         let (v, _) = ensure_contiguous(&v_opt.expect("v"))?;
 
-        let mut k_rope_opt: Option<Tensor> = None;
-        let q = trace_tensor_op(
+        let mut k_embed_opt: Option<Tensor> = None;
+        let q_embed = trace_tensor_op(
             hook,
             dev,
             pass,
@@ -348,13 +679,12 @@ impl UltraBertAttention {
             false,
             origin,
             || {
-                let qr = rope.apply(&q, l, self.rope_theta)?;
-                let kr = rope.apply(&k, l, self.rope_theta)?;
-                k_rope_opt = Some(kr);
-                Ok(qr)
+                let (qe, ke) = RotaryCache::apply_rotary_emb_qkv_f32(&q, &k, cos, sin)?;
+                k_embed_opt = Some(ke);
+                Ok(qe)
             },
         )?;
-        let k = k_rope_opt.expect("k_rope");
+        let k_embed = k_embed_opt.expect("k_embed");
 
         let merged = trace_tensor_op(
             hook,
@@ -366,24 +696,17 @@ impl UltraBertAttention {
             v.is_contiguous(),
             origin,
             || {
-                let attn_out = if use_metal_sdpa {
-                    let combined_mask = match (window_bias, attention_bias_mask) {
-                        (Some(wb), Some(pm)) => Some(wb.broadcast_add(pm)?),
-                        (Some(wb), None) => Some(wb.clone()),
-                        (None, Some(pm)) => Some(pm.clone()),
-                        (None, None) => None,
-                    };
-                    let sdpa_mask = match combined_mask {
-                        Some(m) => Some(
-                            m.to_dtype(v.dtype())?
-                                .broadcast_as((b, self.num_heads, l, l))?,
-                        ),
-                        None => None,
-                    };
-                    sdpa(&q, &k, &v, sdpa_mask.as_ref(), false, self.scale as f32, 1.0)?
-                } else {
-                    self.dense_sdpa(&q, &k, &v, window_bias, attention_bias_mask)?
-                };
+                let attn_out = self.attend_qkv(
+                    &q_embed,
+                    &k_embed,
+                    &v,
+                    attention_mask,
+                    use_metal_sdpa,
+                    orig_dtype,
+                    b,
+                    l,
+                    l,
+                )?;
                 attn_out.transpose(1, 2)?.contiguous()?.reshape((b, l, d))
             },
         )?;
@@ -397,39 +720,431 @@ impl UltraBertAttention {
             OpKind::AttnProj,
             proj_was_c,
             origin,
-            || match &self.proj {
-                AttnProj::Fused { wo, .. } => wo.forward(&merged_c),
-                AttnProj::Split { o, .. } => o.forward(&merged_c),
-            },
+            || self.project_out(&merged_c),
         )
     }
 
-    fn dense_sdpa(
+    /// v4.1 prefix prefill pass: attends over prefix `[0..P)` and returns `(attn_out, LayerKv)`.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_prefix_with_hook<H: ModelHook>(
         &self,
-        q: &Tensor,
-        k: &Tensor,
-        v: &Tensor,
-        window_bias: Option<&Tensor>,
-        pad_mask: Option<&Tensor>,
-    ) -> Result<Tensor> {
-        let orig_dtype = v.dtype();
-        let mut scores = if matches!(orig_dtype, DType::F16 | DType::BF16) && !v.device().is_cpu() {
-            // Native F16/BF16 Tensor Core matmul, F32 softmax for numerical stability.
-            let k_t = k.transpose(2, 3)?.contiguous()?;
-            (q.matmul(&k_t)?.to_dtype(DType::F32)? * self.scale)?
+        xs: &Tensor,
+        attention_mask: Option<&Tensor>,
+        cos: &Tensor,
+        sin: &Tensor,
+        use_metal_sdpa: bool,
+        fused: FusedCudaCfg<'_>,
+        layer_idx: usize,
+        pass: &'static str,
+        origin: Instant,
+        hook: &mut H,
+    ) -> Result<(Tensor, LayerKv)> {
+        let dev = xs.device();
+        let orig_dtype = xs.dtype();
+        let is_local = self.window.is_some();
+        let (b, l, d) = xs.dims3()?;
+        let (xs_c, was_c) = ensure_contiguous(xs)?;
+
+        #[cfg(feature = "cuda")]
+        if fused_cuda_enabled(dev, orig_dtype, self.head_dim) {
+            if let AttnProj::Fused { wqkv, wo } = &self.proj {
+                let qkv_proj = trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::QkvProj,
+                    was_c,
+                    origin,
+                    || wqkv.forward(&xs_c),
+                )?;
+                let qkv_split = trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::RopeApply,
+                    true,
+                    origin,
+                    || {
+                        crate::cuda_fused::fused_rope_split_f16(
+                            &qkv_proj,
+                            cos,
+                            sin,
+                            b,
+                            l,
+                            self.num_heads,
+                            self.head_dim,
+                        )
+                    },
+                )?;
+                let q = qkv_split.get(0)?;
+                let k = qkv_split.get(1)?;
+                let v = qkv_split.get(2)?;
+                let layer_kv = LayerKv {
+                    k: k.clone(),
+                    v: v.clone(),
+                };
+                let merged = trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::AttnCore,
+                    true,
+                    origin,
+                    || {
+                        if is_local {
+                            crate::cuda_fused::fused_banded_attn_f16(
+                                &q,
+                                &k,
+                                &v,
+                                self.scale as f32,
+                                0,
+                                0,
+                                fused.radius,
+                                0,
+                                None,
+                            )
+                        } else {
+                            let att_raw = q.matmul(&k.transpose(D::Minus2, D::Minus1)?.contiguous()?)?;
+                            let att = crate::cuda_fused::fused_scale_mask_softmax_f16(
+                                &att_raw,
+                                self.scale as f32,
+                                0,
+                                0,
+                                0,
+                                0,
+                                None,
+                            )?;
+                            att.matmul(&v)?.transpose(1, 2)?.contiguous()?.reshape((b, l, d))
+                        }
+                    },
+                )?;
+                let (merged_c, proj_was_c) = ensure_contiguous(&merged)?;
+                let out = trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::AttnProj,
+                    proj_was_c,
+                    origin,
+                    || wo.forward(&merged_c),
+                )?;
+                return Ok((out, layer_kv));
+            }
+        }
+        let _ = fused;
+
+        let mut k_opt: Option<Tensor> = None;
+        let mut v_opt: Option<Tensor> = None;
+        let q = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::QkvProj,
+            was_c,
+            origin,
+            || {
+                let (q, k, v) = self.project_qkv(&xs_c, b, l)?;
+                k_opt = Some(k);
+                v_opt = Some(v);
+                Ok(q)
+            },
+        )?;
+        let k = k_opt.expect("k");
+        let (v, _) = ensure_contiguous(&v_opt.expect("v"))?;
+
+        let mut k_embed_opt: Option<Tensor> = None;
+        let q_embed = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::RopeApply,
+            false,
+            origin,
+            || {
+                let (qe, ke) = RotaryCache::apply_rotary_emb_qkv_f32(&q, &k, cos, sin)?;
+                k_embed_opt = Some(ke);
+                Ok(qe)
+            },
+        )?;
+        let k_embed = k_embed_opt.expect("k_embed");
+
+        let k_cache = if orig_dtype != DType::F32 && !dev.is_cpu() {
+            k_embed.to_dtype(orig_dtype)?.contiguous()?
         } else {
-            let q_f32 = q.to_dtype(DType::F32)?;
-            let k_f32 = k.to_dtype(DType::F32)?;
-            (q_f32.matmul(&k_f32.transpose(2, 3)?.contiguous()?)? * self.scale)?
+            k_embed.contiguous()?
         };
-        if let Some(wb) = window_bias {
-            scores = scores.broadcast_add(wb)?;
+        let layer_kv = LayerKv {
+            k: k_cache,
+            v: v.clone(),
+        };
+
+        let merged = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::AttnCore,
+            v.is_contiguous(),
+            origin,
+            || {
+                let attn_out = self.attend_qkv(
+                    &q_embed,
+                    &k_embed,
+                    &v,
+                    attention_mask,
+                    use_metal_sdpa,
+                    orig_dtype,
+                    b,
+                    l,
+                    l,
+                )?;
+                attn_out.transpose(1, 2)?.contiguous()?.reshape((b, l, d))
+            },
+        )?;
+        let (merged_c, proj_was_c) = ensure_contiguous(&merged)?;
+        let out = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::AttnProj,
+            proj_was_c,
+            origin,
+            || self.project_out(&merged_c),
+        )?;
+        Ok((out, layer_kv))
+    }
+
+    /// v4.1 suffix pass attending to cached prefix `kv` + suffix tokens `[P..P+S)`.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_suffix_with_kv_hook<H: ModelHook>(
+        &self,
+        xs: &Tensor,
+        prefix_kv: &LayerKv,
+        attention_mask: Option<&Tensor>,
+        cos: &Tensor,
+        sin: &Tensor,
+        use_metal_sdpa: bool,
+        fused: FusedCudaCfg<'_>,
+        layer_idx: usize,
+        pass: &'static str,
+        origin: Instant,
+        hook: &mut H,
+    ) -> Result<Tensor> {
+        let dev = xs.device();
+        let orig_dtype = xs.dtype();
+        let is_local = self.window.is_some();
+        let (b, s_len, d) = xs.dims3()?;
+        let p_len = prefix_kv.k.dim(2)?;
+        let total_len = p_len + s_len;
+        let (xs_c, was_c) = ensure_contiguous(xs)?;
+
+        #[cfg(feature = "cuda")]
+        if fused_cuda_enabled(dev, orig_dtype, self.head_dim) {
+            if let AttnProj::Fused { wqkv, wo } = &self.proj {
+                let qkv_proj = trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::QkvProj,
+                    was_c,
+                    origin,
+                    || wqkv.forward(&xs_c),
+                )?;
+                let qkv_split = trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::RopeApply,
+                    true,
+                    origin,
+                    || {
+                        crate::cuda_fused::fused_rope_split_f16(
+                            &qkv_proj,
+                            cos,
+                            sin,
+                            b,
+                            s_len,
+                            self.num_heads,
+                            self.head_dim,
+                        )
+                    },
+                )?;
+                let q = qkv_split.get(0)?;
+                let k_suf = qkv_split.get(1)?;
+                let v_suf = qkv_split.get(2)?;
+                let k_pref = if prefix_kv.k.dtype() == orig_dtype {
+                    prefix_kv.k.clone()
+                } else {
+                    prefix_kv.k.to_dtype(orig_dtype)?
+                };
+                let v_pref = if prefix_kv.v.dtype() == orig_dtype {
+                    prefix_kv.v.clone()
+                } else {
+                    prefix_kv.v.to_dtype(orig_dtype)?
+                };
+                let k_total = Tensor::cat(&[&k_pref, &k_suf], 2)?.contiguous()?;
+                let v_total = Tensor::cat(&[&v_pref, &v_suf], 2)?.contiguous()?;
+                let merged = trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::AttnCore,
+                    true,
+                    origin,
+                    || {
+                        if is_local {
+                            crate::cuda_fused::fused_banded_attn_f16(
+                                &q,
+                                &k_total,
+                                &v_total,
+                                self.scale as f32,
+                                p_len,
+                                0,
+                                fused.radius,
+                                0,
+                                None,
+                            )
+                        } else {
+                            let att_raw = q.matmul(&k_total.transpose(D::Minus2, D::Minus1)?.contiguous()?)?;
+                            let att = crate::cuda_fused::fused_scale_mask_softmax_f16(
+                                &att_raw,
+                                self.scale as f32,
+                                p_len,
+                                0,
+                                0,
+                                0,
+                                None,
+                            )?;
+                            att.matmul(&v_total)?.transpose(1, 2)?.contiguous()?.reshape((b, s_len, d))
+                        }
+                    },
+                )?;
+                let (merged_c, proj_was_c) = ensure_contiguous(&merged)?;
+                return trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::AttnProj,
+                    proj_was_c,
+                    origin,
+                    || wo.forward(&merged_c),
+                );
+            }
         }
-        if let Some(pm) = pad_mask {
-            scores = scores.broadcast_add(pm)?;
-        }
-        let probs = softmax_last_dim(&scores)?.to_dtype(orig_dtype)?;
-        probs.matmul(v)
+        let _ = fused;
+
+        let mut k_opt: Option<Tensor> = None;
+        let mut v_opt: Option<Tensor> = None;
+        let q = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::QkvProj,
+            was_c,
+            origin,
+            || {
+                let (q, k, v) = self.project_qkv(&xs_c, b, s_len)?;
+                k_opt = Some(k);
+                v_opt = Some(v);
+                Ok(q)
+            },
+        )?;
+        let k_suf = k_opt.expect("k_suf");
+        let (v_suf, _) = ensure_contiguous(&v_opt.expect("v_suf"))?;
+
+        let mut k_embed_opt: Option<Tensor> = None;
+        let q_embed = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::RopeApply,
+            false,
+            origin,
+            || {
+                let (qe, ke) = RotaryCache::apply_rotary_emb_qkv_f32(&q, &k_suf, cos, sin)?;
+                k_embed_opt = Some(ke);
+                Ok(qe)
+            },
+        )?;
+        let k_suf_embed = k_embed_opt.expect("k_suf_embed");
+
+        let k_dt = k_suf_embed.dtype();
+        let k_pref = if prefix_kv.k.dtype() == k_dt {
+            prefix_kv.k.clone()
+        } else {
+            prefix_kv.k.to_dtype(k_dt)?
+        };
+        let k_total = Tensor::cat(&[&k_pref, &k_suf_embed], 2)?;
+        let v_pref = if prefix_kv.v.dtype() == orig_dtype {
+            prefix_kv.v.clone()
+        } else {
+            prefix_kv.v.to_dtype(orig_dtype)?
+        };
+        let v_total = Tensor::cat(&[&v_pref, &v_suf], 2)?.contiguous()?;
+
+        let merged = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::AttnCore,
+            v_total.is_contiguous(),
+            origin,
+            || {
+                let attn_out = self.attend_qkv(
+                    &q_embed,
+                    &k_total,
+                    &v_total,
+                    attention_mask,
+                    use_metal_sdpa,
+                    orig_dtype,
+                    b,
+                    s_len,
+                    total_len,
+                )?;
+                attn_out.transpose(1, 2)?.contiguous()?.reshape((b, s_len, d))
+            },
+        )?;
+        let (merged_c, proj_was_c) = ensure_contiguous(&merged)?;
+        trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            Some(layer_idx),
+            Some(is_local),
+            OpKind::AttnProj,
+            proj_was_c,
+            origin,
+            || self.project_out(&merged_c),
+        )
     }
 }
 
@@ -439,7 +1154,8 @@ fn build_sliding_window_bias(
     dtype: DType,
     device: &Device,
 ) -> Result<Tensor> {
-    let neg = -1e9_f32;
+    // Use -1e4 (matching ModernBertEncoder) so casting to F16 stays finite (never -inf).
+    let neg = -1e4_f32;
     let mut buf = vec![0.0_f32; l * l];
     for i in 0..l {
         for j in 0..l {
@@ -448,12 +1164,48 @@ fn build_sliding_window_bias(
             }
         }
     }
-    Tensor::from_vec(buf, (1, 1, l, l), device)?.to_dtype(dtype)
+    let t = Tensor::from_vec(buf, (1, 1, l, l), device)?;
+    if dtype != DType::F32 {
+        t.to_dtype(dtype)
+    } else {
+        Ok(t)
+    }
+}
+
+struct FusedRmsNorm {
+    inner: RmsNorm,
+    weight: Tensor,
+    eps: f64,
+}
+
+impl FusedRmsNorm {
+    fn load(size: usize, eps: f64, vb: VarBuilder) -> Result<Self> {
+        let weight = vb.get(size, "weight")?;
+        let inner = RmsNorm::new(weight.clone(), eps);
+        Ok(Self { inner, weight, eps })
+    }
+
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        #[cfg(target_os = "macos")]
+        if crate::metal_fused::metal_fused_enabled(xs.device(), xs.dtype())
+            && self.weight.dtype() == DType::F16
+        {
+            return crate::metal_fused::fused_rmsnorm_f16(xs, &self.weight, self.eps);
+        }
+        self.inner.forward(xs)
+    }
+}
+
+enum GateUpProj {
+    Fused(LinearLayer),
+    Split {
+        gate_proj: LinearLayer,
+        up_proj: LinearLayer,
+    },
 }
 
 struct UltraBertSwiGlu {
-    gate_proj: LinearLayer,
-    up_proj: LinearLayer,
+    gate_up: GateUpProj,
     down_proj: LinearLayer,
 }
 
@@ -481,11 +1233,34 @@ impl UltraBertSwiGlu {
                 None => Ok(LinearLayer::Dense(linear_b(in_d, out_d, b, vb.pp(name))?)),
             }
         };
-        Ok(Self {
-            gate_proj: load_lin(d, m, "gate_proj")?,
-            up_proj: load_lin(d, m, "up_proj")?,
-            down_proj: load_lin(m, d, "down_proj")?,
-        })
+        let gate_proj = load_lin(d, m, "gate_proj")?;
+        let up_proj = load_lin(d, m, "up_proj")?;
+        let down_proj = load_lin(m, d, "down_proj")?;
+
+        // Fuse dense gate_proj + up_proj into one [2*M, D] GEMM on Metal F16
+        // where `metal_fused::fused_swiglu_f16` avoids strided `.chunk()` overhead.
+        #[cfg(target_os = "macos")]
+        let fuse_dense = crate::metal_fused::metal_fused_enabled(vb.device(), vb.dtype());
+        #[cfg(not(target_os = "macos"))]
+        let fuse_dense = false;
+
+        let gate_up = if fuse_dense {
+            match (gate_proj, up_proj) {
+                (LinearLayer::Dense(g), LinearLayer::Dense(u)) => {
+                    let fused_w = Tensor::cat(&[g.weight(), u.weight()], 0)?.contiguous()?;
+                    let fused_b = match (g.bias(), u.bias()) {
+                        (Some(gb), Some(ub)) => Some(Tensor::cat(&[gb, ub], 0)?.contiguous()?),
+                        _ => None,
+                    };
+                    GateUpProj::Fused(LinearLayer::Dense(Linear::new(fused_w, fused_b)))
+                }
+                (gate_proj, up_proj) => GateUpProj::Split { gate_proj, up_proj },
+            }
+        } else {
+            GateUpProj::Split { gate_proj, up_proj }
+        };
+
+        Ok(Self { gate_up, down_proj })
     }
 
     fn forward_with_hook<H: ModelHook>(
@@ -499,34 +1274,69 @@ impl UltraBertSwiGlu {
     ) -> Result<Tensor> {
         let dev = xs.device();
         let (x, was_c) = ensure_contiguous(xs)?;
-        let mut up_opt: Option<Tensor> = None;
-        let gate = trace_tensor_op(
-            hook,
-            dev,
-            pass,
-            Some(layer_idx),
-            Some(is_local),
-            OpKind::MlpWi,
-            was_c,
-            origin,
-            || {
-                let g = self.gate_proj.forward(&x)?;
-                up_opt = Some(self.up_proj.forward(&x)?);
-                Ok(g)
-            },
-        )?;
-        let up = up_opt.expect("up_proj");
-        let act = trace_tensor_op(
-            hook,
-            dev,
-            pass,
-            Some(layer_idx),
-            Some(is_local),
-            OpKind::MlpAct,
-            gate.is_contiguous(),
-            origin,
-            || gate.silu()? * &up,
-        )?;
+        let act = match &self.gate_up {
+            GateUpProj::Fused(gu_lin) => {
+                let gu = trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::MlpWi,
+                    was_c,
+                    origin,
+                    || gu_lin.forward(&x),
+                )?;
+                trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::MlpAct,
+                    gu.is_contiguous(),
+                    origin,
+                    || {
+                        #[cfg(target_os = "macos")]
+                        if crate::metal_fused::metal_fused_enabled(dev, gu.dtype()) {
+                            return crate::metal_fused::fused_swiglu_f16(&gu);
+                        }
+                        let chunks = gu.chunk(2, D::Minus1)?;
+                        chunks[0].silu()? * &chunks[1]
+                    },
+                )?
+            }
+            GateUpProj::Split { gate_proj, up_proj } => {
+                let mut up_opt: Option<Tensor> = None;
+                let gate = trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::MlpWi,
+                    was_c,
+                    origin,
+                    || {
+                        let g = gate_proj.forward(&x)?;
+                        up_opt = Some(up_proj.forward(&x)?);
+                        Ok(g)
+                    },
+                )?;
+                let up = up_opt.expect("up_proj");
+                trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::MlpAct,
+                    gate.is_contiguous(),
+                    origin,
+                    || gate.silu()? * &up,
+                )?
+            }
+        };
         let (act_c, act_was_c) = ensure_contiguous(&act)?;
         trace_tensor_op(
             hook,
@@ -543,9 +1353,9 @@ impl UltraBertSwiGlu {
 }
 
 struct UltraBertLayer {
-    attn_norm: Option<RmsNorm>,
+    attn_norm: Option<FusedRmsNorm>,
     attn: UltraBertAttention,
-    mlp_norm: RmsNorm,
+    mlp_norm: FusedRmsNorm,
     mlp: UltraBertSwiGlu,
 }
 
@@ -557,9 +1367,9 @@ impl UltraBertLayer {
         qctx: Option<&QuantBundleContext>,
     ) -> anyhow::Result<Self> {
         let attn_norm = if vb.contains_tensor("attn_norm.weight") {
-            Some(rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("attn_norm"))?)
+            Some(FusedRmsNorm::load(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("attn_norm"))?)
         } else if vb.contains_tensor("input_layernorm.weight") {
-            Some(rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("input_layernorm"))?)
+            Some(FusedRmsNorm::load(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("input_layernorm"))?)
         } else {
             None
         };
@@ -583,7 +1393,7 @@ impl UltraBertLayer {
         } else {
             vb.pp("post_attention_layernorm")
         };
-        let mlp_norm = rms_norm(cfg.hidden_size, cfg.rms_norm_eps, mlp_norm_vb)?;
+        let mlp_norm = FusedRmsNorm::load(cfg.hidden_size, cfg.rms_norm_eps, mlp_norm_vb)?;
         let mlp_prefix = format!("backbone.layers.{layer_idx}.mlp");
         let mlp = UltraBertSwiGlu::load(vb.pp("mlp"), cfg, qctx, &mlp_prefix, layer_idx)?;
         Ok(Self {
@@ -594,21 +1404,113 @@ impl UltraBertLayer {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_with_hook<H: ModelHook>(
         &self,
         xs: &Tensor,
-        pad_mask: Option<&Tensor>,
-        window_bias: Option<&Tensor>,
-        rope: &RotaryCache,
+        attention_mask: Option<&Tensor>,
+        cos: &Tensor,
+        sin: &Tensor,
         use_metal_sdpa: bool,
+        fused: FusedCudaCfg<'_>,
         layer_idx: usize,
         pass: &'static str,
         origin: Instant,
         hook: &mut H,
     ) -> Result<Tensor> {
-        let dev = xs.device();
         let is_local = self.attn.window.is_some();
-        let normed = match &self.attn_norm {
+        let normed = self.apply_attn_norm(xs, layer_idx, is_local, pass, origin, hook)?;
+        let attn_out = self.attn.forward_with_hook(
+            &normed,
+            attention_mask,
+            cos,
+            sin,
+            use_metal_sdpa,
+            fused,
+            layer_idx,
+            pass,
+            origin,
+            hook,
+        )?;
+        self.finish_mlp_with_hook(xs, attn_out, layer_idx, is_local, pass, origin, hook)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_prefix_with_hook<H: ModelHook>(
+        &self,
+        xs: &Tensor,
+        attention_mask: Option<&Tensor>,
+        cos: &Tensor,
+        sin: &Tensor,
+        use_metal_sdpa: bool,
+        fused: FusedCudaCfg<'_>,
+        layer_idx: usize,
+        pass: &'static str,
+        origin: Instant,
+        hook: &mut H,
+    ) -> Result<(Tensor, LayerKv)> {
+        let is_local = self.attn.window.is_some();
+        let normed = self.apply_attn_norm(xs, layer_idx, is_local, pass, origin, hook)?;
+        let (attn_out, kv) = self.attn.forward_prefix_with_hook(
+            &normed,
+            attention_mask,
+            cos,
+            sin,
+            use_metal_sdpa,
+            fused,
+            layer_idx,
+            pass,
+            origin,
+            hook,
+        )?;
+        let out = self.finish_mlp_with_hook(xs, attn_out, layer_idx, is_local, pass, origin, hook)?;
+        Ok((out, kv))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_suffix_with_kv_hook<H: ModelHook>(
+        &self,
+        xs: &Tensor,
+        prefix_kv: &LayerKv,
+        attention_mask: Option<&Tensor>,
+        cos: &Tensor,
+        sin: &Tensor,
+        use_metal_sdpa: bool,
+        fused: FusedCudaCfg<'_>,
+        layer_idx: usize,
+        pass: &'static str,
+        origin: Instant,
+        hook: &mut H,
+    ) -> Result<Tensor> {
+        let is_local = self.attn.window.is_some();
+        let normed = self.apply_attn_norm(xs, layer_idx, is_local, pass, origin, hook)?;
+        let attn_out = self.attn.forward_suffix_with_kv_hook(
+            &normed,
+            prefix_kv,
+            attention_mask,
+            cos,
+            sin,
+            use_metal_sdpa,
+            fused,
+            layer_idx,
+            pass,
+            origin,
+            hook,
+        )?;
+        self.finish_mlp_with_hook(xs, attn_out, layer_idx, is_local, pass, origin, hook)
+    }
+
+    fn apply_attn_norm<H: ModelHook>(
+        &self,
+        xs: &Tensor,
+        layer_idx: usize,
+        is_local: bool,
+        pass: &'static str,
+        origin: Instant,
+        hook: &mut H,
+    ) -> Result<Tensor> {
+        let dev = xs.device();
+        match &self.attn_norm {
             Some(n) => trace_tensor_op(
                 hook,
                 dev,
@@ -619,20 +1521,23 @@ impl UltraBertLayer {
                 xs.is_contiguous(),
                 origin,
                 || n.forward(xs),
-            )?,
-            None => xs.clone(),
-        };
-        let attn_out = self.attn.forward_with_hook(
-            &normed,
-            pad_mask,
-            window_bias,
-            rope,
-            use_metal_sdpa,
-            layer_idx,
-            pass,
-            origin,
-            hook,
-        )?;
+            ),
+            None => Ok(xs.clone()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_mlp_with_hook<H: ModelHook>(
+        &self,
+        xs: &Tensor,
+        attn_out: Tensor,
+        layer_idx: usize,
+        is_local: bool,
+        pass: &'static str,
+        origin: Instant,
+        hook: &mut H,
+    ) -> Result<Tensor> {
+        let dev = xs.device();
         let post_attn = trace_tensor_op(
             hook,
             dev,
@@ -674,14 +1579,14 @@ impl UltraBertLayer {
 
 pub struct UltraBertEncoder {
     word_embeddings: EmbeddingLayer,
-    emb_norm: Option<RmsNorm>,
+    emb_norm: Option<FusedRmsNorm>,
     layers: Vec<UltraBertLayer>,
-    final_norm: RmsNorm,
+    final_norm: FusedRmsNorm,
     rope: RotaryCache,
     hidden_size: usize,
     max_position_embeddings: usize,
     device: Device,
-    local_mask_cache: Mutex<(HashMap<(usize, usize), Tensor>, VecDeque<(usize, usize)>)>,
+    local_mask_cache: Mutex<(HashMap<(usize, usize, DType), Tensor>, VecDeque<(usize, usize, DType)>)>,
 }
 
 impl UltraBertEncoder {
@@ -728,7 +1633,7 @@ impl UltraBertEncoder {
             }
         };
         let emb_norm = if emb_vb.contains_tensor("norm.weight") {
-            Some(rms_norm(cfg.hidden_size, cfg.rms_norm_eps, emb_vb.pp("norm"))?)
+            Some(FusedRmsNorm::load(cfg.hidden_size, cfg.rms_norm_eps, emb_vb.pp("norm"))?)
         } else {
             None
         };
@@ -744,7 +1649,7 @@ impl UltraBertEncoder {
         } else {
             root.pp("norm")
         };
-        let final_norm = rms_norm(cfg.hidden_size, cfg.rms_norm_eps, final_norm_vb)?;
+        let final_norm = FusedRmsNorm::load(cfg.hidden_size, cfg.rms_norm_eps, final_norm_vb)?;
 
         let head_dim = cfg.effective_head_dim();
         let device = root.device().clone();
@@ -771,18 +1676,18 @@ impl UltraBertEncoder {
         })
     }
 
-    fn local_window_bias(&self, seq_len: usize, window: usize) -> Result<Option<Tensor>> {
+    fn local_window_bias(&self, seq_len: usize, window: usize, dtype: DType) -> Result<Option<Tensor>> {
         // UltraBERT's `create_local_attention_mask` uses `tril(w).triu(-w)`, i.e. |i - j| <= w.
         if seq_len <= window + 1 {
             return Ok(None);
         }
-        let key = (seq_len, window);
+        let key = (seq_len, window, dtype);
         if let Ok(cache) = self.local_mask_cache.lock() {
             if let Some(t) = cache.0.get(&key) {
                 return Ok(Some(t.clone()));
             }
         }
-        let mask = build_sliding_window_bias(seq_len, window, DType::F32, &self.device)?;
+        let mask = build_sliding_window_bias(seq_len, window, dtype, &self.device)?;
         if let Ok(mut cache) = self.local_mask_cache.lock() {
             let (map, order) = &mut *cache;
             if !map.contains_key(&key) {
@@ -800,25 +1705,14 @@ impl UltraBertEncoder {
         Ok(Some(mask))
     }
 
-    pub fn hidden_size(&self) -> usize {
-        self.hidden_size
-    }
-
-    pub fn max_position_embeddings(&self) -> usize {
-        self.max_position_embeddings
-    }
-
-    pub fn forward_with_hook<H: ModelHook>(
+    fn embed_tokens<H: ModelHook>(
         &self,
         input_ids: &Tensor,
-        attention_mask: &Tensor,
-        has_padding: bool,
         pass: &'static str,
+        origin: Instant,
         hook: &mut H,
     ) -> Result<Tensor> {
-        let origin = Instant::now();
         let dev = input_ids.device();
-        let seq_len = input_ids.dim(1)?;
         let mut h = trace_tensor_op(
             hook,
             dev,
@@ -843,6 +1737,63 @@ impl UltraBertEncoder {
                 || norm.forward(&h),
             )?;
         }
+        Ok(h)
+    }
+
+    fn slice_ropes_for_range(
+        &self,
+        start: usize,
+        len: usize,
+        target_dtype: DType,
+        use_fused_cuda: bool,
+    ) -> Result<HashMap<u64, (Tensor, Tensor)>> {
+        // Use native F16 cos/sin on Metal/GPU for sequences <= 4096 when NOT using fused
+        // CUDA/Metal RoPE kernels (fused kernels take F32 cos/sin and accumulate in F32).
+        #[cfg(target_os = "macos")]
+        let use_metal_fused = crate::metal_fused::metal_fused_enabled(&self.device, target_dtype);
+        #[cfg(not(target_os = "macos"))]
+        let use_metal_fused = false;
+
+        let cast_f16 = !use_fused_cuda
+            && !use_metal_fused
+            && target_dtype == DType::F16
+            && !self.device.is_cpu()
+            && (start + len) <= 4096;
+        let mut slices = HashMap::new();
+        for layer in &self.layers {
+            let key = layer.attn.rope_theta.to_bits();
+            if !slices.contains_key(&key) {
+                let (cos, sin) = self.rope.slice_range(start, len, layer.attn.rope_theta)?;
+                if cast_f16 {
+                    slices.insert(key, (cos.to_dtype(DType::F16)?, sin.to_dtype(DType::F16)?));
+                } else {
+                    slices.insert(key, (cos, sin));
+                }
+            }
+        }
+        Ok(slices)
+    }
+
+    pub fn hidden_size(&self) -> usize {
+        self.hidden_size
+    }
+
+    pub fn max_position_embeddings(&self) -> usize {
+        self.max_position_embeddings
+    }
+
+    pub fn forward_with_hook<H: ModelHook>(
+        &self,
+        input_ids: &Tensor,
+        attention_mask: &Tensor,
+        has_padding: bool,
+        pass: &'static str,
+        hook: &mut H,
+    ) -> Result<Tensor> {
+        let origin = Instant::now();
+        let dev = input_ids.device();
+        let seq_len = input_ids.dim(1)?;
+        let mut h = self.embed_tokens(input_ids, pass, origin, hook)?;
 
         let head_dim = self
             .layers
@@ -853,8 +1804,17 @@ impl UltraBertEncoder {
             && seq_len > 8
             && matches!(head_dim, 32 | 64 | 72 | 80 | 96 | 128 | 256)
             && matches!(h.dtype(), DType::BF16 | DType::F16 | DType::F32);
+        let mask_dtype = if use_metal_sdpa { h.dtype() } else { DType::F32 };
+        let use_fused = fused_cuda_enabled(dev, h.dtype(), head_dim);
 
-        let pad_bias = if has_padding {
+        let key_pad_u32 = if use_fused && has_padding {
+            Some(attention_mask.to_dtype(DType::U32)?.contiguous()?)
+        } else {
+            None
+        };
+
+        // Pre-compute global & per-window combined masks once in the exact target dtype.
+        let pad_bias = if has_padding && !use_fused {
             Some(trace_tensor_op(
                 hook,
                 dev,
@@ -866,42 +1826,292 @@ impl UltraBertEncoder {
                 origin,
                 || {
                     let m = attention_mask.to_dtype(DType::F32)?;
-                    let ones = Tensor::ones_like(&m)?;
-                    let inv = (ones - m)?;
-                    let neg = if use_metal_sdpa && h.dtype() == DType::F16 {
-                        -1e4_f64
+                    let inv = (1.0 - m)?;
+                    let scaled = (inv * (-1e4_f64))?.unsqueeze(1)?.unsqueeze(1)?;
+                    if mask_dtype != DType::F32 {
+                        scaled.to_dtype(mask_dtype)
                     } else {
-                        -1e9_f64
-                    };
-                    let scaled = (inv * neg)?;
-                    scaled.unsqueeze(1)?.unsqueeze(1)
+                        Ok(scaled)
+                    }
                 },
             )?)
         } else {
             None
         };
 
-        // Pre-fetch cached sliding-window masks once per unique window size for this seq_len.
-        let mut win_biases: HashMap<usize, Option<Tensor>> = HashMap::new();
-        for layer in &self.layers {
-            if let Some(w) = layer.attn.window {
-                if !win_biases.contains_key(&w) {
-                    win_biases.insert(w, self.local_window_bias(seq_len, w)?);
+        let mut win_masks: HashMap<usize, Option<Tensor>> = HashMap::new();
+        if !use_fused {
+            for layer in &self.layers {
+                if let Some(w) = layer.attn.window {
+                    if !win_masks.contains_key(&w) {
+                        let wb = self.local_window_bias(seq_len, w, mask_dtype)?;
+                        let combined = match (wb, pad_bias.as_ref()) {
+                            (Some(w_t), Some(p_t)) => Some(w_t.broadcast_add(p_t)?),
+                            (Some(w_t), None) => Some(w_t),
+                            (None, Some(p_t)) => Some(p_t.clone()),
+                            (None, None) => None,
+                        };
+                        win_masks.insert(w, combined);
+                    }
                 }
             }
         }
 
+        // Hoist RoPE (cos, sin) slicing once per unique theta for this seq_len.
+        let rope_slices = self.slice_ropes_for_range(0, seq_len, h.dtype(), use_fused)?;
+
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let wb = layer
-                .attn
-                .window
-                .and_then(|w| win_biases.get(&w).and_then(|opt| opt.as_ref()));
+            let (cos, sin) = &rope_slices[&layer.attn.rope_theta.to_bits()];
+            let layer_mask = match layer.attn.window {
+                Some(w) => win_masks.get(&w).and_then(|opt| opt.as_ref()),
+                None => pad_bias.as_ref(),
+            };
+            let fused_cfg = FusedCudaCfg {
+                radius: layer.attn.window.unwrap_or(0),
+                block_p: 0,
+                key_pad: key_pad_u32.as_ref(),
+            };
             h = layer.forward_with_hook(
                 &h,
-                pad_bias.as_ref(),
-                wb,
-                &self.rope,
+                layer_mask,
+                cos,
+                sin,
                 use_metal_sdpa,
+                fused_cfg,
+                layer_idx,
+                pass,
+                origin,
+                hook,
+            )?;
+        }
+        trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            None,
+            None,
+            OpKind::FinalNorm,
+            h.is_contiguous(),
+            origin,
+            || self.final_norm.forward(&h),
+        )
+    }
+
+    /// v4.1 Prefix-Causal prefill: encodes `prefix_ids` `(1, P)` and returns `(H_prefix, PrefixKvCache)`.
+    pub fn forward_prefix_with_hook<H: ModelHook>(
+        &self,
+        prefix_ids: &Tensor,
+        pass: &'static str,
+        hook: &mut H,
+    ) -> Result<(Tensor, PrefixKvCache)> {
+        let origin = Instant::now();
+        let dev = prefix_ids.device();
+        let p_len = prefix_ids.dim(1)?;
+        let mut h = self.embed_tokens(prefix_ids, pass, origin, hook)?;
+        let dtype = h.dtype();
+
+        let head_dim = self.layers.first().map(|l| l.attn.head_dim).unwrap_or(64);
+        let use_metal_sdpa = h.device().is_metal()
+            && p_len > 8
+            && matches!(head_dim, 32 | 64 | 72 | 80 | 96 | 128 | 256)
+            && matches!(dtype, DType::BF16 | DType::F16 | DType::F32);
+        let mask_dtype = if use_metal_sdpa { dtype } else { DType::F32 };
+        let use_fused = fused_cuda_enabled(dev, dtype, head_dim);
+
+        let mut win_masks: HashMap<usize, Option<Tensor>> = HashMap::new();
+        if !use_fused {
+            for layer in &self.layers {
+                if let Some(w) = layer.attn.window {
+                    if !win_masks.contains_key(&w) {
+                        win_masks.insert(w, self.local_window_bias(p_len, w, mask_dtype)?);
+                    }
+                }
+            }
+        }
+        let rope_slices = self.slice_ropes_for_range(0, p_len, dtype, use_fused)?;
+
+        let mut layer_kvs = Vec::with_capacity(self.layers.len());
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let (cos, sin) = &rope_slices[&layer.attn.rope_theta.to_bits()];
+            let layer_mask = layer
+                .attn
+                .window
+                .and_then(|w| win_masks.get(&w).and_then(|opt| opt.as_ref()));
+            let fused_cfg = FusedCudaCfg {
+                radius: layer.attn.window.unwrap_or(0),
+                block_p: 0,
+                key_pad: None,
+            };
+            let (next_h, kv) = layer.forward_prefix_with_hook(
+                &h,
+                layer_mask,
+                cos,
+                sin,
+                use_metal_sdpa,
+                fused_cfg,
+                layer_idx,
+                pass,
+                origin,
+                hook,
+            )?;
+            h = next_h;
+            layer_kvs.push(kv);
+        }
+        let h_prefix = trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            None,
+            None,
+            OpKind::FinalNorm,
+            h.is_contiguous(),
+            origin,
+            || self.final_norm.forward(&h),
+        )?;
+        let cache = PrefixKvCache::from_layers(p_len, dtype, layer_kvs)
+            .with_h_prefix(h_prefix.clone());
+        Ok((h_prefix, cache))
+    }
+
+    /// v4.1 Prefix-Causal cached suffix pass: encodes `suffix_ids` `(1, S)` attending to `kv`.
+    pub fn forward_suffix_with_kv_hook<H: ModelHook>(
+        &self,
+        suffix_ids: &Tensor,
+        kv: &PrefixKvCache,
+        pass: &'static str,
+        hook: &mut H,
+    ) -> Result<Tensor> {
+        let origin = Instant::now();
+        let dev = suffix_ids.device();
+        let p_len = kv.prefix_len;
+        let s_len = suffix_ids.dim(1)?;
+        let mut h = self.embed_tokens(suffix_ids, pass, origin, hook)?;
+        let dtype = h.dtype();
+
+        let head_dim = self.layers.first().map(|l| l.attn.head_dim).unwrap_or(64);
+        let use_metal_sdpa = h.device().is_metal()
+            && s_len > 8
+            && matches!(head_dim, 32 | 64 | 72 | 80 | 96 | 128 | 256)
+            && matches!(dtype, DType::BF16 | DType::F16 | DType::F32);
+        let mask_dtype = if use_metal_sdpa { dtype } else { DType::F32 };
+        let use_fused = fused_cuda_enabled(dev, dtype, head_dim);
+
+        let mut rect_masks: HashMap<usize, Tensor> = HashMap::new();
+        if !use_fused {
+            for layer in &self.layers {
+                if let Some(w) = layer.attn.window {
+                    if !rect_masks.contains_key(&w) && (p_len + s_len) > w + 1 {
+                        rect_masks.insert(
+                            w,
+                            build_rectangular_local_mask(p_len, s_len, w, mask_dtype, dev)?,
+                        );
+                    }
+                }
+            }
+        }
+        let rope_slices = self.slice_ropes_for_range(p_len, s_len, dtype, use_fused)?;
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let (cos, sin) = &rope_slices[&layer.attn.rope_theta.to_bits()];
+            let layer_mask = layer.attn.window.and_then(|w| rect_masks.get(&w));
+            let fused_cfg = FusedCudaCfg {
+                radius: layer.attn.window.unwrap_or(0),
+                block_p: 0,
+                key_pad: None,
+            };
+            h = layer.forward_suffix_with_kv_hook(
+                &h,
+                &kv.layers[layer_idx],
+                layer_mask,
+                cos,
+                sin,
+                use_metal_sdpa,
+                fused_cfg,
+                layer_idx,
+                pass,
+                origin,
+                hook,
+            )?;
+        }
+        trace_tensor_op(
+            hook,
+            dev,
+            pass,
+            None,
+            None,
+            OpKind::FinalNorm,
+            h.is_contiguous(),
+            origin,
+            || self.final_norm.forward(&h),
+        )
+    }
+
+    /// v4.1 uncached block-causal reference pass over `full_ids` `(1, P + S)`.
+    pub fn forward_block_causal_with_hook<H: ModelHook>(
+        &self,
+        full_ids: &Tensor,
+        prefix_len: usize,
+        pass: &'static str,
+        hook: &mut H,
+    ) -> Result<Tensor> {
+        let origin = Instant::now();
+        let dev = full_ids.device();
+        let total_len = full_ids.dim(1)?;
+        let suffix_len = total_len.saturating_sub(prefix_len);
+        let mut h = self.embed_tokens(full_ids, pass, origin, hook)?;
+        let dtype = h.dtype();
+
+        let head_dim = self.layers.first().map(|l| l.attn.head_dim).unwrap_or(64);
+        let use_metal_sdpa = h.device().is_metal()
+            && total_len > 8
+            && matches!(head_dim, 32 | 64 | 72 | 80 | 96 | 128 | 256)
+            && matches!(dtype, DType::BF16 | DType::F16 | DType::F32);
+        let mask_dtype = if use_metal_sdpa { dtype } else { DType::F32 };
+        let use_fused = fused_cuda_enabled(dev, dtype, head_dim);
+
+        let global_mask = if !use_fused {
+            Some(build_block_causal_global_mask(
+                prefix_len,
+                suffix_len,
+                mask_dtype,
+                dev,
+            )?)
+        } else {
+            None
+        };
+        let mut local_masks: HashMap<usize, Tensor> = HashMap::new();
+        if !use_fused {
+            for layer in &self.layers {
+                if let Some(w) = layer.attn.window {
+                    if !local_masks.contains_key(&w) {
+                        local_masks.insert(
+                            w,
+                            build_block_causal_local_mask(prefix_len, suffix_len, w, mask_dtype, dev)?,
+                        );
+                    }
+                }
+            }
+        }
+        let rope_slices = self.slice_ropes_for_range(0, total_len, dtype, use_fused)?;
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let (cos, sin) = &rope_slices[&layer.attn.rope_theta.to_bits()];
+            let layer_mask = match layer.attn.window {
+                Some(w) => local_masks.get(&w),
+                None => global_mask.as_ref(),
+            };
+            let fused_cfg = FusedCudaCfg {
+                radius: layer.attn.window.unwrap_or(0),
+                block_p: prefix_len,
+                key_pad: None,
+            };
+            h = layer.forward_with_hook(
+                &h,
+                layer_mask,
+                cos,
+                sin,
+                use_metal_sdpa,
+                fused_cfg,
                 layer_idx,
                 pass,
                 origin,
@@ -971,9 +2181,15 @@ mod tests {
         let m = build_sliding_window_bias(6, 2, DType::F32, &Device::Cpu)?;
         let vals = m.squeeze(0)?.squeeze(0)?.to_vec2::<f32>()?;
         assert_eq!(vals[0][2], 0.0);
-        assert!(vals[0][3] < -1e6);
+        assert!(vals[0][3] <= -1e4 && vals[0][3].is_finite());
         assert_eq!(vals[3][1], 0.0);
-        assert!(vals[3][0] < -1e6);
+        assert!(vals[3][0] <= -1e4 && vals[3][0].is_finite());
+
+        // Verify F16 mask stays finite (never overflows to -inf on Metal SDPA).
+        let m16 = build_sliding_window_bias(6, 2, DType::F16, &Device::Cpu)?;
+        let vals16 = m16.to_dtype(DType::F32)?.squeeze(0)?.squeeze(0)?.to_vec2::<f32>()?;
+        assert_eq!(vals16[0][2], 0.0);
+        assert!(vals16[0][3] <= -1e4 && vals16[0][3].is_finite());
         Ok(())
     }
 
@@ -1033,6 +2249,40 @@ mod tests {
 
         let diff = (out_short - out_pad)?.abs()?.max_all()?.to_scalar::<f32>()?;
         assert!(diff < 1e-4, "padded output diverged from unpadded: max_diff={diff}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_ultrabert_prefix_kv_matches_block_causal_full() -> anyhow::Result<()> {
+        let dev = Device::Cpu;
+        let cfg = r#"{
+            "vocab_size": 32,
+            "hidden_size": 16,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "intermediate_size": 32,
+            "max_position_embeddings": 64,
+            "attention_windows": [2, 2, null],
+            "rope_theta": [10000.0, 10000.0, 2560000.0]
+        }"#;
+        let vm = VarMap::new();
+        let vb = VarBuilder::from_varmap(&vm, DType::F32, &dev);
+        let enc = UltraBertEncoder::load(vb, cfg)?;
+
+        let prefix = Tensor::new(&[[1u32, 2, 3, 4, 5]], &dev)?;
+        let suffix = Tensor::new(&[[6u32, 7, 8]], &dev)?;
+        let full = Tensor::new(&[[1u32, 2, 3, 4, 5, 6, 7, 8]], &dev)?;
+
+        let mut hook = NoopHook;
+        let (h_pref, kv) = enc.forward_prefix_with_hook(&prefix, "prefill", &mut hook)?;
+        let h_suf = enc.forward_suffix_with_kv_hook(&suffix, &kv, "kv_suffix", &mut hook)?;
+        let h_cat = Tensor::cat(&[&h_pref, &h_suf], 1)?;
+
+        let h_ref = enc.forward_block_causal_with_hook(&full, 5, "block_causal", &mut hook)?;
+        let diff = (h_cat - h_ref)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(diff < 1e-4, "UltraBERT PrefixKvCache diverged from block-causal ref: max_diff={diff}");
         Ok(())
     }
 }

@@ -384,6 +384,94 @@ impl ModernBertAttention {
             );
         }
         let _ = fused;
+        #[cfg(target_os = "macos")]
+        if crate::metal_fused::metal_fused_enabled(dev, orig_dtype) {
+            let qkv_proj = trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::QkvProj,
+                hs_was_contig,
+                origin,
+                || hs_c.apply(&self.qkv),
+            )?;
+            let mut k_opt: Option<Tensor> = None;
+            let mut v_opt: Option<Tensor> = None;
+            let q_dt = trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::RopeApply,
+                true,
+                origin,
+                || {
+                    let (q, k, v) = crate::metal_fused::fused_rope_split_f16(
+                        &qkv_proj,
+                        cos,
+                        sin,
+                        b,
+                        seq_len,
+                        self.num_attention_heads,
+                        self.attention_head_size,
+                    )?;
+                    k_opt = Some(k);
+                    v_opt = Some(v);
+                    Ok(q)
+                },
+            )?;
+            let k_dt = k_opt.unwrap();
+            let v = v_opt.unwrap();
+            let scale = (self.attention_head_size as f64).powf(-0.5);
+            let xs = trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::AttnCore,
+                true,
+                origin,
+                || {
+                    let raw = if use_metal_sdpa {
+                        let sdpa_mask = match attention_mask {
+                            Some(mask) => Some(mask.broadcast_as((
+                                b,
+                                self.num_attention_heads,
+                                seq_len,
+                                seq_len,
+                            ))?),
+                            None => None,
+                        };
+                        sdpa(&q_dt, &k_dt, &v, sdpa_mask.as_ref(), false, scale as f32, 1.0)?
+                    } else {
+                        let k_t = k_dt.transpose(D::Minus2, D::Minus1)?.contiguous()?;
+                        let mut att = (q_dt.matmul(&k_t)?.to_dtype(DType::F32)? * scale)?;
+                        if let Some(mask) = attention_mask {
+                            att = att.broadcast_add(mask)?;
+                        }
+                        let att = softmax_last_dim(&att)?.to_dtype(orig_dtype)?;
+                        att.matmul(&v)?
+                    };
+                    raw.transpose(1, 2)?.contiguous()?.reshape((b, seq_len, d))
+                },
+            )?;
+            let (xs_c, proj_was_contig) = ensure_contiguous(&xs)?;
+            return trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::AttnProj,
+                proj_was_contig,
+                origin,
+                || xs_c.apply(&self.proj),
+            );
+        }
         let qkv = trace_tensor_op(
             hook,
             dev,
@@ -1076,6 +1164,10 @@ impl ModernBertMLP {
                 #[cfg(feature = "cuda")]
                 if fused_cuda_enabled(dev, proj.dtype(), 64) {
                     return crate::cuda_fused::fused_geglu_f16(&proj);
+                }
+                #[cfg(target_os = "macos")]
+                if crate::metal_fused::metal_fused_enabled(dev, proj.dtype()) {
+                    return crate::metal_fused::fused_geglu_f16(&proj);
                 }
                 let chunks = proj.chunk(2, D::Minus1)?;
                 let dt = chunks[0].dtype();

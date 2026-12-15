@@ -3,6 +3,8 @@ pub mod config;
 pub mod cuda_fused;
 #[cfg(feature = "cuda")]
 pub mod cuda_int8;
+#[cfg(target_os = "macos")]
+pub mod metal_fused;
 pub mod engine;
 pub mod heads;
 pub mod hooks;

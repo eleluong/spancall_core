@@ -43,7 +43,7 @@ def load_resolver(
     ``resolver_kwargs`` override values from ``resolve_config.json``.
     """
     import torch
-    from transformers import AutoTokenizer
+    from transformers import AutoConfig, AutoModel, AutoTokenizer
 
     from span_template.sanitize import SPECIAL_MARKER_TOKENS
     from spancall.lean.model import LeanSpanCallModel
@@ -81,8 +81,29 @@ def load_resolver(
         tokenizer = AutoTokenizer.from_pretrained(
             backbone, use_fast=True, trust_remote_code=eff_trust
         )
+    # Build backbone skeleton from config only — all weights are loaded strictly
+    # from the SpanCall checkpoint's ``model.pt`` right below, avoiding a
+    # redundant multi-GB download of the base pretrained weights.
+    backbone_cfg = AutoConfig.from_pretrained(backbone, trust_remote_code=eff_trust)
+    if eff_attn is not None:
+        try:
+            backbone_cfg._attn_implementation = eff_attn
+        except Exception:
+            pass
+    from_cfg_kwargs: dict[str, Any] = {}
+    if eff_trust:
+        from_cfg_kwargs["trust_remote_code"] = True
+    if eff_attn is not None:
+        from_cfg_kwargs["attn_implementation"] = eff_attn
+    try:
+        backbone_mod = AutoModel.from_config(backbone_cfg, **from_cfg_kwargs)
+    except TypeError:
+        from_cfg_kwargs.pop("attn_implementation", None)
+        backbone_mod = AutoModel.from_config(backbone_cfg, **from_cfg_kwargs)
+
     encoder = SpanCallTransformerEncoder(
         model_name_or_path=backbone,
+        backbone=backbone_mod,
         tokenizer=tokenizer,
         attn_implementation=eff_attn,
         torch_dtype=eff_dtype,
