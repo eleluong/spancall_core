@@ -30,16 +30,24 @@ from typing import List, Optional, Tuple
 # byte-split and straddle an entry boundary (docs/pipeline_io.md P6.3,
 # long-context R8 validation gate).
 MARKER_TOKENS: Tuple[str, ...] = (
-    "CLS", "SEP", "EOS",      # structural
-    "TOOL", "PARAM", "NONE",  # schema anchors
-    "NULL", "UNRESOLVED",     # CTX meta values
-    "BAR", "EQ", "Q",         # P6 atomic delimiters (adopted in templates/parser)
+    "CLS",
+    "SEP",
+    "EOS",  # structural
+    "TOOL",
+    "PARAM",
+    "NONE",  # schema anchors
+    "NULL",
+    "UNRESOLVED",  # CTX meta values
+    "BAR",
+    "EQ",
+    "Q",  # P6 atomic delimiters (adopted in templates/parser)
 )
 
-SPECIAL_MARKER_TOKENS: Tuple[str, ...] = tuple(
-    f"<|{t.lower()}|>" for t in MARKER_TOKENS
-) + (
-    "<|ctx_meta|>", "<|ctx_time|>", "<|ctx_enum|>", "<|ctx_recent|>",
+SPECIAL_MARKER_TOKENS: Tuple[str, ...] = tuple(f"<|{t.lower()}|>" for t in MARKER_TOKENS) + (
+    "<|ctx_meta|>",
+    "<|ctx_time|>",
+    "<|ctx_enum|>",
+    "<|ctx_recent|>",
 )
 
 # Matches any reserved marker, case-insensitively, on an NFKC copy so that
@@ -83,8 +91,7 @@ class SanitizeError(ValueError):
     """
 
     def __init__(self, reason: str, detail: str = ""):
-        super().__init__(f"sanitize abstain: {reason}"
-                         + (f" ({detail})" if detail else ""))
+        super().__init__(f"sanitize abstain: {reason}" + (f" ({detail})" if detail else ""))
         self.reason = reason
 
 
@@ -119,8 +126,7 @@ def sanitize_utterance(text: str, max_chars: Optional[int] = U_MAX_DEFAULT) -> S
     nfc = unicodedata.normalize("NFKC", text)
 
     if _MARKER_RE.search(nfc):
-        return SanitizeResult(text, text, list(range(len(text))), nfc,
-                              reason="marker_injection")
+        return SanitizeResult(text, text, list(range(len(text))), nfc, reason="marker_injection")
 
     cleaned = _CONTROL_NON_KEEP.sub(" ", text)
     norm, mapping = _collapse_ws_with_map(cleaned)
@@ -166,10 +172,10 @@ def _collapse_ws_with_map(text: str) -> Tuple[str, List[int]]:
             while j < n and text[j] in _WS_CHARS:
                 j += 1
             if i == 0 or j == n:
-                i = j            # drop leading/trailing whitespace runs
+                i = j  # drop leading/trailing whitespace runs
                 continue
             out.append(" ")
-            mapping.append(i)    # first orig index of the run
+            mapping.append(i)  # first orig index of the run
             i = j
         else:
             out.append(ch)

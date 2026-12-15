@@ -49,9 +49,7 @@ def _render_prompt(
 
     template_dir = str(chat_template_path.rsplit("/", 1)[0]) or "."
     template_name = chat_template_path.rsplit("/", 1)[-1]
-    env = Environment(
-        loader=FileSystemLoader(template_dir), trim_blocks=False, lstrip_blocks=False
-    )
+    env = Environment(loader=FileSystemLoader(template_dir), trim_blocks=False, lstrip_blocks=False)
     tpl = env.get_template(template_name)
     return tpl.render(messages=messages, add_generation_prompt=True)
 
@@ -98,9 +96,11 @@ class LocalVLLMBackend(BaseLLMBackend):
         tools: List[ToolDefinition],
         temperature: float = 0.0,
     ) -> Dict[str, Any]:
-        from vllm import SamplingParams  # type: ignore[import-not-found]
-        from spancall.agent.context import ContextBudgetError, estimate_tokens
         import json
+
+        from vllm import SamplingParams  # type: ignore[import-not-found]
+
+        from spancall.agent.context import ContextBudgetError, estimate_tokens
 
         est = estimate_tokens(json.dumps(messages, default=str))
         if est > self.max_context_tokens:
@@ -150,9 +150,11 @@ class LocalVLLMBackend(BaseLLMBackend):
         messages: List[Dict[str, Any]],
         temperature: float = 0.0,
     ) -> str:
-        from vllm import SamplingParams  # type: ignore[import-not-found]
-        from spancall.agent.context import ContextBudgetError, estimate_tokens
         import json
+
+        from vllm import SamplingParams  # type: ignore[import-not-found]
+
+        from spancall.agent.context import ContextBudgetError, estimate_tokens
 
         est = estimate_tokens(json.dumps(messages, default=str))
         if est > self.max_context_tokens:
@@ -188,15 +190,15 @@ def _parse_gemma_value(text: str) -> Tuple[Any, str]:
     if text.startswith(_STR_OPEN):
         end = text.find(_STR_CLOSE, len(_STR_OPEN))
         if end < 0:
-            return text[len(_STR_OPEN):], ""
-        return text[len(_STR_OPEN):end], text[end + len(_STR_CLOSE):]
+            return text[len(_STR_OPEN) :], ""
+        return text[len(_STR_OPEN) : end], text[end + len(_STR_CLOSE) :]
     if text.startswith("{"):
         return _parse_object(text)
     if text.startswith("["):
         return _parse_array(text)
     m = re.match(r"[^,}\]\s]+", text)
     tok = m.group(0) if m else ""
-    rest = text[len(tok):]
+    rest = text[len(tok) :]
     if tok == "true":
         return True, rest
     if tok == "false":
@@ -214,12 +216,12 @@ def _parse_object(text: str) -> Tuple[Dict[str, Any], str]:
     while True:
         if rest.startswith(_STR_OPEN):
             end = rest.find(_STR_CLOSE, len(_STR_OPEN))
-            key = rest[len(_STR_OPEN):end]
-            rest = rest[end + len(_STR_CLOSE):]
+            key = rest[len(_STR_OPEN) : end]
+            rest = rest[end + len(_STR_CLOSE) :]
         else:
             m = re.match(r"[^:,}]+", rest)
-            key = (m.group(0).strip() if m else "")
-            rest = rest[len(m.group(0)):] if m else rest
+            key = m.group(0).strip() if m else ""
+            rest = rest[len(m.group(0)) :] if m else rest
         rest = rest.lstrip()
         if rest.startswith(":"):
             rest = rest[1:]
@@ -259,7 +261,7 @@ def _parse_tool_call(text: str) -> Optional[Tuple[str, Any]]:
     start = text.find(marker)
     if start < 0:
         return None
-    body = text[start + len(marker):]
+    body = text[start + len(marker) :]
     end = body.find("<tool_call|>")
     if end < 0:
         return None

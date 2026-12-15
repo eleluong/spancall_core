@@ -19,18 +19,18 @@ from spancall.agent.trace import RoutingDecision, StepTrace
 from spancall.data.schema import ToolDefinition
 
 if TYPE_CHECKING:
-    from spancall.infer.base import BaseResolver
+    from spancall.infer.base import BaseResolver, ResolveResult
 
 
 class RouterMode(str, Enum):
-    LLM_ONLY = "llm_only"                      # Baseline B0 (Normal Agent)
-    SPANCALL_ONLY = "spancall_only"            # Fast-path only (diagnostic)
-    ROUTER = "router"                          # Speculative fast path with fallback (System S)
-    ROUTER_SCHEMA = "router_schema"            # Router + post-H1 array/object schema gate
-    HYBRID_FILL = "hybrid_fill"                # SpanCall skeleton + LLM fills ONLY missing params
+    LLM_ONLY = "llm_only"  # Baseline B0 (Normal Agent)
+    SPANCALL_ONLY = "spancall_only"  # Fast-path only (diagnostic)
+    ROUTER = "router"  # Speculative fast path with fallback (System S)
+    ROUTER_SCHEMA = "router_schema"  # Router + post-H1 array/object schema gate
+    HYBRID_FILL = "hybrid_fill"  # SpanCall skeleton + LLM fills ONLY missing params
     HYBRID_FILL_SCHEMA = "hybrid_fill_schema"  # HybridFill + post-H1 array/object schema gate
-    PREFETCH_ROUTER = "prefetch_router"        # Speculative read-only prefetch + event-driven chaining
-    SHADOW = "shadow"                          # LLM answers, SpanCall runs & logs comparisons
+    PREFETCH_ROUTER = "prefetch_router"  # Speculative read-only prefetch + event-driven chaining
+    SHADOW = "shadow"  # LLM answers, SpanCall runs & logs comparisons
 
 
 VIRTUAL_REPLY_TOOL_NAME = "reply_to_user"
@@ -63,9 +63,9 @@ def make_virtual_routing_tools() -> List[ToolDefinition]:
 
 
 class IntegrationVariant(str, Enum):
-    S_SKIP = "s_skip"     # Hit completely replaces LLM call
-    S_INJECT = "s_inject" # Hit call + result injected as if LLM called it
-    S_HINT = "s_hint"     # On abstain, pass partial spans to LLM context
+    S_SKIP = "s_skip"  # Hit completely replaces LLM call
+    S_INJECT = "s_inject"  # Hit call + result injected as if LLM called it
+    S_HINT = "s_hint"  # On abstain, pass partial spans to LLM context
 
 
 def _json_dumps(value: Any) -> str:
@@ -76,7 +76,9 @@ def _json_dumps(value: Any) -> str:
         return str(value)
 
 
-def _canonical_call_key(tool_name: Optional[str], arguments: Optional[Dict[str, Any]]) -> Tuple[str, str]:
+def _canonical_call_key(
+    tool_name: Optional[str], arguments: Optional[Dict[str, Any]]
+) -> Tuple[str, str]:
     """Canonical hashable key for duplicate-call detection."""
     return (str(tool_name or ""), _json_dumps(arguments or {}))
 
@@ -171,31 +173,42 @@ class ToolCallRouter:
             )
 
         res = self.resolver.try_resolve_candidates(
-            cand_tools, utterance, recent_context=session_context)
+            cand_tools, utterance, recent_context=session_context
+        )
 
         # ---- SPANCALL_ONLY: fast path only, no fallback -------------------- #
         if mode == RouterMode.SPANCALL_ONLY:
             if not res.hit:
                 trace = self._trace(t0, utterance, RoutingDecision.SPANCALL_ABSTAIN, res)
                 return (
-                    {"hit": False, "status": getattr(res, "status", "abstain"),
-                     "abstain_reason": res.abstain_reason,
-                     "tool_name": res.tool_name, "arguments": None,
-                     "payload_partial": dict(getattr(res, "payload_partial", {}) or {}),
-                     "missing_required": list(getattr(res, "missing_required", []) or []),
-                     "confidence": float(getattr(res, "confidence", 0.0)),
-                     "spancall": False},
+                    {
+                        "hit": False,
+                        "status": getattr(res, "status", "abstain"),
+                        "abstain_reason": res.abstain_reason,
+                        "tool_name": res.tool_name,
+                        "arguments": None,
+                        "payload_partial": dict(getattr(res, "payload_partial", {}) or {}),
+                        "missing_required": list(getattr(res, "missing_required", []) or []),
+                        "confidence": float(getattr(res, "confidence", 0.0)),
+                        "spancall": False,
+                    },
                     trace,
                 )
             trace = self._trace(t0, utterance, RoutingDecision.SPANCALL_HIT, res)
             return (
-                {"hit": True, "status": "hit",
-                 "tool_name": res.tool_name, "arguments": res.payload,
-                 "payload": res.payload,
-                 "payload_partial": dict(getattr(res, "payload_partial", None) or res.payload or {}),
-                 "missing_required": [],
-                 "confidence": float(getattr(res, "confidence", 1.0)),
-                 "spancall": True},
+                {
+                    "hit": True,
+                    "status": "hit",
+                    "tool_name": res.tool_name,
+                    "arguments": res.payload,
+                    "payload": res.payload,
+                    "payload_partial": dict(
+                        getattr(res, "payload_partial", None) or res.payload or {}
+                    ),
+                    "missing_required": [],
+                    "confidence": float(getattr(res, "confidence", 1.0)),
+                    "spancall": True,
+                },
                 trace,
             )
 
@@ -258,8 +271,14 @@ class ToolCallRouter:
                 retry_res = self.resolver.try_resolve_candidates(
                     remaining, utterance, recent_context=session_context
                 )
-                if self.virtual_routing_tools and retry_res.hit and retry_res.tool_name in _VIRTUAL_TOOL_NAMES:
-                    return self._handle_virtual_route(utterance, messages, available_tools, retry_res, t0)
+                if (
+                    self.virtual_routing_tools
+                    and retry_res.hit
+                    and retry_res.tool_name in _VIRTUAL_TOOL_NAMES
+                ):
+                    return self._handle_virtual_route(
+                        utterance, messages, available_tools, retry_res, t0
+                    )
                 retry_gate = self._post_h1_gate_reason(
                     retry_res,
                     available_tools,
@@ -277,10 +296,16 @@ class ToolCallRouter:
         if res.hit and gate_reason is None:
             trace = self._trace(t0, utterance, RoutingDecision.SPANCALL_HIT, res)
             return (
-                {"hit": True, "tool_name": res.tool_name, "arguments": res.payload,
-                 "payload": res.payload, "spancall": True,
-                 "joint_margin": res.joint_margin, "accept_score": res.accept_score,
-                 "features": dict(res.features or {})},
+                {
+                    "hit": True,
+                    "tool_name": res.tool_name,
+                    "arguments": res.payload,
+                    "payload": res.payload,
+                    "spancall": True,
+                    "joint_margin": res.joint_margin,
+                    "accept_score": res.accept_score,
+                    "features": dict(res.features or {}),
+                },
                 trace,
             )
 
@@ -377,7 +402,8 @@ class ToolCallRouter:
         """
         base_tools = list(candidate_tools) if candidate_tools is not None else list(available_tools)
         remaining = [
-            t for t in self._pre_h1_filter_tools(base_tools, schema_gate=True)
+            t
+            for t in self._pre_h1_filter_tools(base_tools, schema_gate=True)
             if str(getattr(t, "risk_tier", "low") or "low").lower() in ("low", "read_only", "")
         ]
         if not remaining:
@@ -404,19 +430,21 @@ class ToolCallRouter:
             seen_keys.add(key)
             trace = self._trace(t_step, utterance, RoutingDecision.SPANCALL_HIT, res)
             trace.spancall_features["prefetch"] = True
-            hits.append((
-                {
-                    "hit": True,
-                    "tool_name": res.tool_name,
-                    "arguments": res.payload,
-                    "payload": res.payload,
-                    "spancall": True,
-                    "joint_margin": getattr(res, "joint_margin", None),
-                    "accept_score": getattr(res, "accept_score", None),
-                    "features": dict(getattr(res, "features", None) or {}),
-                },
-                trace,
-            ))
+            hits.append(
+                (
+                    {
+                        "hit": True,
+                        "tool_name": res.tool_name,
+                        "arguments": res.payload,
+                        "payload": res.payload,
+                        "spancall": True,
+                        "joint_margin": getattr(res, "joint_margin", None),
+                        "accept_score": getattr(res, "accept_score", None),
+                        "features": dict(getattr(res, "features", None) or {}),
+                    },
+                    trace,
+                )
+            )
         return hits
 
     def _post_h1_gate_reason(
@@ -429,7 +457,11 @@ class ToolCallRouter:
         check_partial_risk: bool = False,
     ) -> Optional[str]:
         """Deterministic post-H1 guardrails (complex schema, risk tier, duplicate)."""
-        schema = next((t for t in available_tools if t.name == res.tool_name), None) if res.tool_name else None
+        schema = (
+            next((t for t in available_tools if t.name == res.tool_name), None)
+            if res.tool_name
+            else None
+        )
         if (
             self.skip_risk_tiers
             and schema is not None
@@ -509,24 +541,37 @@ class ToolCallRouter:
         if res.hit and gate_reason is None:
             trace = self._trace(t0, utterance, RoutingDecision.SPANCALL_HIT, res)
             return (
-                {"hit": True, "tool_name": res.tool_name, "arguments": res.payload,
-                 "payload": res.payload, "spancall": True, "hybrid_fill": False,
-                 "filled_params": [], "joint_margin": res.joint_margin,
-                 "accept_score": res.accept_score, "features": dict(res.features or {})},
+                {
+                    "hit": True,
+                    "tool_name": res.tool_name,
+                    "arguments": res.payload,
+                    "payload": res.payload,
+                    "spancall": True,
+                    "hybrid_fill": False,
+                    "filled_params": [],
+                    "joint_margin": res.joint_margin,
+                    "accept_score": res.accept_score,
+                    "features": dict(res.features or {}),
+                },
                 trace,
             )
 
-        if gate_reason in ("duplicate_call",) or (gate_reason and gate_reason.startswith("risk_tier:")):
+        if gate_reason in ("duplicate_call",) or (
+            gate_reason and gate_reason.startswith("risk_tier:")
+        ):
             llm_res = self._llm_call(messages, available_tools, t0)
             trace = self._trace(t0, utterance, RoutingDecision.LLM_FALLBACK, res, llm_res)
             trace.spancall_features["router_gate_reason"] = gate_reason
             return self._llm_result(llm_res, t0, res), trace
 
-        known = dict(getattr(res, "payload_partial", None) or (res.payload if res.hit else None) or {})
+        known = dict(
+            getattr(res, "payload_partial", None) or (res.payload if res.hit else None) or {}
+        )
         if gate_reason == "complex_schema":
             # Keep grounded scalar params and drop complex params so the LLM fills them.
             complex_names = {
-                p.name for p in schema.parameters
+                p.name
+                for p in schema.parameters
                 if getattr(p, "param_type", "") in ("array", "object")
             }
             for cn in complex_names:
@@ -574,19 +619,27 @@ class ToolCallRouter:
 
         trace = self._trace(t0, utterance, RoutingDecision.HYBRID_FILL, res, fill_res)
         trace.tool_arguments = dict(merged)
-        trace.spancall_features.update({
-            "hybrid_fill": True,
-            "filled_params": list(newly_filled),
-            "requested_params": list(missing),
-            "known_params": sorted(known),
-        })
+        trace.spancall_features.update(
+            {
+                "hybrid_fill": True,
+                "filled_params": list(newly_filled),
+                "requested_params": list(missing),
+                "known_params": sorted(known),
+            }
+        )
         return (
-            {"hit": True, "tool_name": schema.name, "arguments": dict(merged),
-             "payload": dict(merged), "spancall": True, "hybrid_fill": True,
-             "filled_params": list(newly_filled),
-             "requested_params": list(missing),
-             "features": dict(res.features or {}),
-             "usage": fill_res.get("usage", {})},
+            {
+                "hit": True,
+                "tool_name": schema.name,
+                "arguments": dict(merged),
+                "payload": dict(merged),
+                "spancall": True,
+                "hybrid_fill": True,
+                "filled_params": list(newly_filled),
+                "requested_params": list(missing),
+                "features": dict(res.features or {}),
+                "usage": fill_res.get("usage", {}),
+            },
             trace,
         )
 

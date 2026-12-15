@@ -33,7 +33,12 @@ def _quantize_per_row_int8(tensor: Any) -> Tuple[Any, Any]:
     t_f32 = tensor.to(dtype=torch.float32)
     max_abs = t_f32.abs().amax(dim=1).clamp_min(1e-8)
     scale = (127.0 / max_abs).to(dtype=torch.float32).contiguous()
-    q = torch.round(t_f32 * scale.unsqueeze(1)).clamp(-127.0, 127.0).to(dtype=torch.int8).contiguous()
+    q = (
+        torch.round(t_f32 * scale.unsqueeze(1))
+        .clamp(-127.0, 127.0)
+        .to(dtype=torch.int8)
+        .contiguous()
+    )
     return q, scale
 
 
@@ -112,7 +117,12 @@ def normalize_candle_state_dict(
                 normalized[f"{key}_scale"] = scale
                 quantized_tensor_count += 1
                 continue
-            if is_int8 and layer_idx is not None and layer_idx in fp16_set and t.is_floating_point():
+            if (
+                is_int8
+                and layer_idx is not None
+                and layer_idx in fp16_set
+                and t.is_floating_point()
+            ):
                 t = t.to(dtype=torch.float16).contiguous()
             else:
                 if t.is_floating_point():
@@ -136,7 +146,9 @@ def normalize_candle_state_dict(
     return normalized, stats
 
 
-def infer_backbone_type(backbone_name: str, backbone_config: Optional[Mapping[str, Any]] = None) -> str:
+def infer_backbone_type(
+    backbone_name: str, backbone_config: Optional[Mapping[str, Any]] = None
+) -> str:
     """Infer Candle backbone kind (``modernbert`` or ``ultrabert``)."""
     cfg_type = str((backbone_config or {}).get("model_type") or "").strip().lower()
     name_low = str(backbone_name or "").strip().lower()
@@ -153,7 +165,9 @@ def _save_tokenizer_files(tokenizer: Any, out_dir: Path) -> None:
         tokenizer.save_pretrained(str(out_dir))
     tok_json = out_dir / "tokenizer.json"
     if not tok_json.is_file():
-        backend = getattr(tokenizer, "backend_tokenizer", None) or getattr(tokenizer, "_tokenizer", None)
+        backend = getattr(tokenizer, "backend_tokenizer", None) or getattr(
+            tokenizer, "_tokenizer", None
+        )
         if backend is not None and hasattr(backend, "save"):
             backend.save(str(tok_json))
         elif hasattr(tokenizer, "save"):
@@ -200,10 +214,16 @@ def export_candle_bundle(
     encoder_wrapper = getattr(model, "backbone", None)
     hf_backbone = getattr(encoder_wrapper, "backbone", encoder_wrapper)
     if hf_backbone is None or not hasattr(hf_backbone, "config"):
-        raise ValueError("Model must expose backbone.config (SpanCallTransformerEncoder -> AutoModel).")
+        raise ValueError(
+            "Model must expose backbone.config (SpanCallTransformerEncoder -> AutoModel)."
+        )
 
-    tok_len = len(tokenizer) if hasattr(tokenizer, "__len__") else int(hf_backbone.config.vocab_size)
-    emb_module = hf_backbone.get_input_embeddings() if hasattr(hf_backbone, "get_input_embeddings") else None
+    tok_len = (
+        len(tokenizer) if hasattr(tokenizer, "__len__") else int(hf_backbone.config.vocab_size)
+    )
+    emb_module = (
+        hf_backbone.get_input_embeddings() if hasattr(hf_backbone, "get_input_embeddings") else None
+    )
     if emb_module is not None and hasattr(emb_module, "weight"):
         emb_rows = int(emb_module.weight.shape[0])
         if emb_rows != tok_len:
@@ -212,7 +232,11 @@ def export_candle_bundle(
                 "Call encoder.add_marker_tokens(list(SPECIAL_MARKER_TOKENS)) before exporting."
             )
 
-    cfg_dict = hf_backbone.config.to_dict() if hasattr(hf_backbone.config, "to_dict") else dict(vars(hf_backbone.config))
+    cfg_dict = (
+        hf_backbone.config.to_dict()
+        if hasattr(hf_backbone.config, "to_dict")
+        else dict(vars(hf_backbone.config))
+    )
     cfg_dict["vocab_size"] = int(tok_len)
     with open(out_dir / "config.json", "w", encoding="utf-8") as fh:
         json.dump(cfg_dict, fh, indent=2, sort_keys=True)
@@ -244,7 +268,9 @@ def export_candle_bundle(
         or getattr(encoder_wrapper, "model_name_or_path", "")
         or cfg_dict.get("_name_or_path", "")
     )
-    eff_bb_type = backbone_type or rc.get("backbone_type") or infer_backbone_type(backbone_name, cfg_dict)
+    eff_bb_type = (
+        backbone_type or rc.get("backbone_type") or infer_backbone_type(backbone_name, cfg_dict)
+    )
 
     # Read max_cands verbatim when configured; default to LeanResolver's 2048 (never hardcode 1024).
     raw_max_cands = rc.get("max_cands", 2048)
@@ -365,7 +391,9 @@ class CandleBundleExporter(BaseExporter):
         """Load a SpanCall checkpoint via ``spancall.hub.load_resolver`` and export a Candle bundle."""
         from spancall.hub import _resolve_file, load_resolver
 
-        with open(_resolve_file(path_or_repo, "resolve_config.json", token), encoding="utf-8") as fh:
+        with open(
+            _resolve_file(path_or_repo, "resolve_config.json", token), encoding="utf-8"
+        ) as fh:
             rc = json.load(fh)
         resolver = load_resolver(path_or_repo, device="cpu", token=token, torch_dtype="fp32")
         return export_candle_bundle(
@@ -387,10 +415,16 @@ class CandleBundleExporter(BaseExporter):
 
 
 def _cli() -> None:
-    parser = argparse.ArgumentParser(description="Export a SpanCall checkpoint to a Candle Safetensors bundle.")
-    parser.add_argument("--source", required=True, help="Local checkpoint directory or HuggingFace repo id")
+    parser = argparse.ArgumentParser(
+        description="Export a SpanCall checkpoint to a Candle Safetensors bundle."
+    )
+    parser.add_argument(
+        "--source", required=True, help="Local checkpoint directory or HuggingFace repo id"
+    )
     parser.add_argument("--out", required=True, help="Destination bundle directory")
-    parser.add_argument("--backbone-dtype", default="fp32", choices=["fp32", "fp16", "bf16", "int8"])
+    parser.add_argument(
+        "--backbone-dtype", default="fp32", choices=["fp32", "fp16", "bf16", "int8"]
+    )
     parser.add_argument(
         "--fp16-layers",
         default="",

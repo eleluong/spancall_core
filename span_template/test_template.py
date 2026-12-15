@@ -55,14 +55,27 @@ class SanitizeTest(unittest.TestCase):
         # The current templates render the Qwen-native <|...|> markers; BOTH the
         # native forms and the legacy bracketed [X] forms are reserved by the R7
         # regex (sanitize._MARKER_RE), so any of them must abstain.
-        for bad in ("<|sep|>", "ignore <|param|> x", "x <|ctx_recent|> y",
-                    "fullwidth ＜｜ｓｅｐ｜＞", "u <|none|> v", "j<|unresolved|>k",
-                    "<|bar|>", "<|eq|>", "<|q|>",
-                    "[SEP]", "ignore [PARAM] x", "x [CTX_RECENT] y",
-                    "fullwidth ［ＳＥＰ］", "u [NONE] v", "j[unresolved]k",
-                    "[BAR]", "[EQ]", "[Q]"):
-            with self.assertRaises(SanitizeError,
-                                   msg=f"marker {bad!r} not rejected") as cm:
+        for bad in (
+            "<|sep|>",
+            "ignore <|param|> x",
+            "x <|ctx_recent|> y",
+            "fullwidth ＜｜ｓｅｐ｜＞",
+            "u <|none|> v",
+            "j<|unresolved|>k",
+            "<|bar|>",
+            "<|eq|>",
+            "<|q|>",
+            "[SEP]",
+            "ignore [PARAM] x",
+            "x [CTX_RECENT] y",
+            "fullwidth ［ＳＥＰ］",
+            "u [NONE] v",
+            "j[unresolved]k",
+            "[BAR]",
+            "[EQ]",
+            "[Q]",
+        ):
+            with self.assertRaises(SanitizeError, msg=f"marker {bad!r} not rejected") as cm:
                 sanitize_utterance(bad).check()
             self.assertEqual(cm.exception.reason, "marker_injection")
             with self.assertRaises(SanitizeError):
@@ -86,6 +99,7 @@ class SanitizeTest(unittest.TestCase):
         self.assertEqual(cm.exception.reason, "too_long")
 
         import inspect
+
         signature = inspect.signature(sanitize_utterance)
         assert "max_chars" in signature.parameters
 
@@ -103,19 +117,18 @@ class SanitizeTest(unittest.TestCase):
 
     def test_recent_row_marker_injection_rejected(self):
         with self.assertRaises(ValueError):
-            RecentRow("picked", "VN<|sep|>123")   # value contains a marker
+            RecentRow("picked", "VN<|sep|>123")  # value contains a marker
         with self.assertRaises(ValueError):
             RecentRow("picked", "up<|tool|>grade")
         with self.assertRaises(ValueError):
-            RecentRow("picked", "VN[SEP]123")     # legacy bracketed form too
+            RecentRow("picked", "VN[SEP]123")  # legacy bracketed form too
         with self.assertRaises(ValueError):
-            RecentRow("p[i]cked", "ok")         # key fails the plain-identifier rule
+            RecentRow("p[i]cked", "ok")  # key fails the plain-identifier rule
         with self.assertRaises(ValueError):
-            RecentRow("<|sep|>", "ok")            # key contains a reserved marker
+            RecentRow("<|sep|>", "ok")  # key contains a reserved marker
 
     def test_norm2orig_roundtrip_via_build_input(self):
-        out = build_input(demo_tool(), "  Book   that \n flight ",
-                          now=date(2026, 10, 23))
+        out = build_input(demo_tool(), "  Book   that \n flight ", now=date(2026, 10, 23))
         self.assertIsNotNone(out.norm)
         self.assertEqual(out.norm.orig, "  Book   that \n flight ")
         # P0 collapses whitespace runs and drops the leading/trailing runs, so
@@ -129,6 +142,7 @@ class SanitizeTest(unittest.TestCase):
         # from the sanitizer's copy. Same object, not just equal values.
         import span_template.parser as _parser
         import span_template.sanitize as _sanitize
+
         self.assertIs(_parser.MARKER_TOKENS, _sanitize.MARKER_TOKENS)
 
 
@@ -144,23 +158,33 @@ class BuildInputTest(unittest.TestCase):
         self.assertIn("Book that flight, send the receipt to my work email", text)
         self.assertIn('<|ctx_recent|> picked="VN123"', text)
         self.assertIn("<|eos|>", text)
-        order = [text.index(m) for m in ("<|cls|>", "<|tool|>", "<|ctx_enum|>",
-                                         "Book that flight", "<|ctx_recent|>", "<|eos|>")]
+        order = [
+            text.index(m)
+            for m in (
+                "<|cls|>",
+                "<|tool|>",
+                "<|ctx_enum|>",
+                "Book that flight",
+                "<|ctx_recent|>",
+                "<|eos|>",
+            )
+        ]
         self.assertEqual(order, sorted(order), "segment order violated")
 
     def test_char_offsets_line_up_with_text(self):
         out = demo_input()
         for e in out.entries:
-            self.assertEqual(out.text[e.char_start : e.char_end], e.text,
-                             f"entry {e!r} offset mismatch")
+            self.assertEqual(
+                out.text[e.char_start : e.char_end], e.text, f"entry {e!r} offset mismatch"
+            )
 
     def test_entries_have_expected_kinds_and_targetable_flags(self):
         out = demo_input()
         kinds = {e.kind for e in out.entries}
         self.assertIn("param_anchor", kinds)
-        self.assertIn("date", kinds)       # CTX_TIME values
+        self.assertIn("date", kinds)  # CTX_TIME values
         self.assertIn("unresolved", kinds)  # <|unresolved|> target
-        self.assertIn("string", kinds)      # utterance + recent values
+        self.assertIn("string", kinds)  # utterance + recent values
         # only selectable entries can be targets
         for e in out.entries:
             if not e.selectable:
@@ -175,8 +199,10 @@ class BuildInputTest(unittest.TestCase):
         self.assertEqual(val.text, "VN123")
 
     def test_time_window_contains_today_and_next_monday(self):
-        out = demo_input()
-        dates = {e.key: e.iso for e in build_time_window(date(2026, 10, 23), weekdays=("next_mon",))}
+        demo_input()
+        dates = {
+            e.key: e.iso for e in build_time_window(date(2026, 10, 23), weekdays=("next_mon",))
+        }
         self.assertEqual(dates["today"], "2026-10-23")
         self.assertEqual(dates["next_mon"], "2026-10-26")  # Fri -> next Mon
 
@@ -186,7 +212,7 @@ class BuildInputTest(unittest.TestCase):
         self.assertIn("+1d", keys)
         self.assertIn("+3d", keys)
         self.assertIn("+7d", keys)
-        self.assertNotIn("d", keys)   # regression: truncated to "d" before
+        self.assertNotIn("d", keys)  # regression: truncated to "d" before
 
     def test_enum_pool_omitted_when_no_enums(self):
         tool = Tool("noop", description="", params=[Param("a", "")])
@@ -217,8 +243,7 @@ class TimeWindowTest(unittest.TestCase):
     def test_this_weekday_on_its_own_day_is_today(self):
         # 2026-10-30 is a Friday; this_fri must be 2026-10-30 (today), not +7d
         fri = date(2026, 10, 30)
-        dates = {e.key: e.iso for e in
-                 build_time_window(fri, weekdays=("this_fri", "next_fri"))}
+        dates = {e.key: e.iso for e in build_time_window(fri, weekdays=("this_fri", "next_fri"))}
         self.assertEqual(dates["this_fri"], "2026-10-30")
         self.assertEqual(dates["next_fri"], "2026-11-06")  # strictly future
 
@@ -226,14 +251,12 @@ class TimeWindowTest(unittest.TestCase):
         # 2026-10-23 is a Friday; the next Monday is the 26th both for
         # this_mon (0..6 days ahead) and next_mon (delta != 0, no +7 bump).
         fri = date(2026, 10, 23)
-        dates = {e.key: e.iso for e in
-                 build_time_window(fri, weekdays=("this_mon", "next_mon"))}
+        dates = {e.key: e.iso for e in build_time_window(fri, weekdays=("this_mon", "next_mon"))}
         self.assertEqual(dates["this_mon"], "2026-10-26")
         self.assertEqual(dates["next_mon"], "2026-10-26")
         # From Mon 10-26, Friday is +4d for BOTH (delta != 0, so no +7 bump):
         mon = date(2026, 10, 26)
-        dates2 = {e.key: e.iso for e in
-                  build_time_window(mon, weekdays=("this_fri", "next_fri"))}
+        dates2 = {e.key: e.iso for e in build_time_window(mon, weekdays=("this_fri", "next_fri"))}
         self.assertEqual(dates2["this_fri"], "2026-10-30")
         self.assertEqual(dates2["next_fri"], "2026-10-30")
         # The two diverge only when base IS the target weekday (covered by
@@ -267,7 +290,7 @@ class TimeWindowTest(unittest.TestCase):
         keys = {e.key for e in build_time_window(date(2026, 10, 23))}
         self.assertIn("+1d", keys)
         self.assertIn("+2d", keys)
-        self.assertIn("+3d", keys)   # kept for compatibility (R4)
+        self.assertIn("+3d", keys)  # kept for compatibility (R4)
         self.assertIn("+7d", keys)
 
     def test_unsupported_idiom_raises(self):
@@ -279,42 +302,46 @@ class EnumPoolTest(unittest.TestCase):
     def test_enum_with_separator_rejected(self):
         # '|' is forbidden even quoted (R5/D2)
         with self.assertRaises(ValueError):
-            build_input(demo_tool(enum=("ECONOMY", "BUSINESS | DELUXE")),
-                        "ping", now=date(2026, 10, 23))
+            build_input(
+                demo_tool(enum=("ECONOMY", "BUSINESS | DELUXE")), "ping", now=date(2026, 10, 23)
+            )
         with self.assertRaises(ValueError):
-            build_input(demo_tool(enum=('"BUSINESS | DELUXE"', "ECONOMY")),
-                        "ping", now=date(2026, 10, 23))
+            build_input(
+                demo_tool(enum=('"BUSINESS | DELUXE"', "ECONOMY")), "ping", now=date(2026, 10, 23)
+            )
         with self.assertRaises(ValueError):
-            build_input(demo_tool(enum=("A|B", "ECONOMY")),
-                        "ping", now=date(2026, 10, 23))
+            build_input(demo_tool(enum=("A|B", "ECONOMY")), "ping", now=date(2026, 10, 23))
 
     def test_enum_with_internal_whitespace_is_quoted(self):
-        out = build_input(demo_tool(enum=("ECONOMY", "Premium Economy", "BUSINESS")),
-                          "ping", now=date(2026, 10, 23))
+        out = build_input(
+            demo_tool(enum=("ECONOMY", "Premium Economy", "BUSINESS")),
+            "ping",
+            now=date(2026, 10, 23),
+        )
         self.assertIn('"Premium Economy"', out.text)
         # unquoted single-token values remain unquoted
         self.assertIn('<|ctx_enum|> BUSINESS | ECONOMY | "Premium Economy"', out.text)
 
     def test_enum_quoted_parses_to_canonical_value(self):
-        out = build_input(demo_tool(enum=("ECONOMY", "Premium Economy")),
-                          "ping", now=date(2026, 10, 23))
+        out = build_input(
+            demo_tool(enum=("ECONOMY", "Premium Economy")), "ping", now=date(2026, 10, 23)
+        )
         enum_entries = [e for e in out.entries if e.segment == "ctx_enum"]
         self.assertTrue(any(e.value == "Premium Economy" for e in enum_entries))
         # entry text is the canonical unquoted value (char-offset contract)
         quoted = next(e for e in enum_entries if e.value == "Premium Economy")
-        self.assertEqual(out.text[quoted.char_start:quoted.char_end], '"Premium Economy"')
+        self.assertEqual(out.text[quoted.char_start : quoted.char_end], '"Premium Economy"')
 
     def test_enum_leading_trailing_whitespace_rejected(self):
         with self.assertRaises(ValueError):
-            build_input(demo_tool(enum=(" Economy", "ECONOMY")),
-                        "ping", now=date(2026, 10, 23))
+            build_input(demo_tool(enum=(" Economy", "ECONOMY")), "ping", now=date(2026, 10, 23))
         with self.assertRaises(ValueError):
-            build_input(demo_tool(enum=("ECONOMY ", "ECONOMY")),
-                        "ping", now=date(2026, 10, 23))
+            build_input(demo_tool(enum=("ECONOMY ", "ECONOMY")), "ping", now=date(2026, 10, 23))
 
     def test_enum_dedupe_and_order(self):
-        out = build_input(demo_tool(enum=("BUSINESS", "ECONOMY", "BUSINESS")),
-                          "ping", now=date(2026, 10, 23))
+        out = build_input(
+            demo_tool(enum=("BUSINESS", "ECONOMY", "BUSINESS")), "ping", now=date(2026, 10, 23)
+        )
         self.assertEqual(out.text.count("BUSINESS"), 1)
         # sorted(unique())
         self.assertLess(out.text.index("BUSINESS"), out.text.index("ECONOMY"))
@@ -323,10 +350,14 @@ class EnumPoolTest(unittest.TestCase):
 class MultiToolTest(unittest.TestCase):
     def test_packing_renders_two_tools_and_none_anchor(self):
         t1 = demo_tool()
-        t2 = Tool("search_flights", "Search flights",
-                  params=[Param("origin", "Origin city"), Param("destination", "")])
-        out = build_input_multi([t1, t2], "find flights from Hanoi to Da Nang",
-                                now=date(2026, 10, 23))
+        t2 = Tool(
+            "search_flights",
+            "Search flights",
+            params=[Param("origin", "Origin city"), Param("destination", "")],
+        )
+        out = build_input_multi(
+            [t1, t2], "find flights from Hanoi to Da Nang", now=date(2026, 10, 23)
+        )
         self.assertIn("<|tool|> book_flight", out.text)
         self.assertIn("<|tool|> search_flights", out.text)
         self.assertIn("<|none|>", out.text)
@@ -334,53 +365,62 @@ class MultiToolTest(unittest.TestCase):
 
     def test_anchors_are_tagged_with_tool(self):
         t1 = demo_tool()
-        t2 = Tool("search_flights", "Search flights",
-                  params=[Param("origin", "Origin city"), Param("destination", "")])
+        t2 = Tool(
+            "search_flights",
+            "Search flights",
+            params=[Param("origin", "Origin city"), Param("destination", "")],
+        )
         out = build_input_multi([t1, t2], "hi", now=date(2026, 10, 23))
         anchors = [e for e in out.entries if e.kind == "param_anchor"]
         tools = {e.tool for e in anchors}
         self.assertIn("book_flight", tools)
         self.assertIn("search_flights", tools)
-        self.assertIsNone(next(e.tool for e in out.entries
-                               if e.value == "<|none|>"))
+        self.assertIsNone(next(e.tool for e in out.entries if e.value == "<|none|>"))
 
     def test_enum_union_across_tools(self):
-        t2 = Tool("pick_class", "Pick class",
-                  params=[Param("cls", "c", enum=["PREMIUM"])])
-        out = build_input_multi([demo_tool(), t2], "upgrade",
-                                now=date(2026, 10, 23))
+        t2 = Tool("pick_class", "Pick class", params=[Param("cls", "c", enum=["PREMIUM"])])
+        out = build_input_multi([demo_tool(), t2], "upgrade", now=date(2026, 10, 23))
         self.assertIn("PREMIUM", out.text)
         self.assertIn("ECONOMY", out.text)
 
     def test_single_tool_via_multi_matches_text(self):
         single = demo_input(sanitize=False)
-        multi = build_input_multi([demo_tool()], single.utterance,
-                                  recent_context=list(single.recent_context),
-                                  now=date(2026, 10, 23),
-                                  weekday_tokens=("next_mon",),
-                                  sanitize=False)
+        multi = build_input_multi(
+            [demo_tool()],
+            single.utterance,
+            recent_context=list(single.recent_context),
+            now=date(2026, 10, 23),
+            weekday_tokens=("next_mon",),
+            sanitize=False,
+        )
         # identical except the <|none|> line
         self.assertIn("<|none|>", multi.text)
         self.assertNotIn("<|none|>", single.text)
         self.assertEqual(multi.text.replace("<|none|>\n", ""), single.text)
+
         # legend: the shared entries are identical in
         # kind/segment/value/key/text/selectability — the multi pack only adds
         # the <|none|> anchor and re-tags ctx entries; the schema anchors must
         # also agree on their (kind, tool, value) tagging.
         def sig(e):
             return (e.kind, e.segment, e.value, e.key, e.text, e.selectable)
+
         shared_multi = [sig(e) for e in multi.entries if e.value != "<|none|>"]
         self.assertEqual(shared_multi, [sig(e) for e in single.entries])
+
         def anchor(e):
             return (e.kind, e.tool, e.value)
+
         # schema anchors only — exclude <|none|>, which is unique to the multi
         # form (it parses as a param_anchor with tool=None, asserted by the
         # text check)
         self.assertEqual(
-            [anchor(e) for e in multi.entries
-             if e.kind in ("bridge_text", "param_anchor") and e.value != "<|none|>"],
-            [anchor(e) for e in single.entries
-             if e.kind in ("bridge_text", "param_anchor")],
+            [
+                anchor(e)
+                for e in multi.entries
+                if e.kind in ("bridge_text", "param_anchor") and e.value != "<|none|>"
+            ],
+            [anchor(e) for e in single.entries if e.kind in ("bridge_text", "param_anchor")],
         )
 
 
@@ -390,12 +430,16 @@ class GateTest(unittest.TestCase):
             if p.name in mapping:
                 return True, mapping[p.name]
             return False, None
+
         return res
 
     def test_hit_when_all_required_resolve(self):
         out = demo_input()
-        mapping = {"flight_id": "VN123", "passenger_name": "Anh Luong",
-                   "email": "anh.luong@corp.io"}
+        mapping = {
+            "flight_id": "VN123",
+            "passenger_name": "Anh Luong",
+            "email": "anh.luong@corp.io",
+        }
         result = gate_tool_call(out, self._resolve(mapping))
         self.assertTrue(result.hit)
         self.assertFalse(result.abstained)
@@ -412,36 +456,45 @@ class GateTest(unittest.TestCase):
 
     def test_optional_unresolved_is_ok(self):
         out = demo_input()
-        mapping = {"flight_id": "VN123", "passenger_name": "Anh Luong",
-                   "email": "anh.luong@corp.io"}
+        mapping = {
+            "flight_id": "VN123",
+            "passenger_name": "Anh Luong",
+            "email": "anh.luong@corp.io",
+        }
         result = gate_tool_call(out, self._resolve(mapping))
         self.assertTrue(result.hit)  # `class` optional+absent → defaulted
 
     def test_optional_with_default_is_materialized(self):
-        tool = Tool("opts", "Options", params=[
-            Param("a", "req", required=True),
-            Param("b", "opt w/ default", required=False, default="BUSINESS",
-                  has_default=True),
-            Param("c", "opt no default", required=False),
-        ])
+        tool = Tool(
+            "opts",
+            "Options",
+            params=[
+                Param("a", "req", required=True),
+                Param("b", "opt w/ default", required=False, default="BUSINESS", has_default=True),
+                Param("c", "opt no default", required=False),
+            ],
+        )
         out = build_input(tool, "x", now=date(2026, 10, 23))
         res = gate_tool_call(out, lambda p: (False, None))  # nothing resolves
         self.assertTrue(res.abstained)
         res2 = gate_tool_call(out, lambda p: (True, "x") if p.name == "a" else (False, None))
         self.assertTrue(res2.hit)
-        self.assertEqual(res2.payload["b"], "BUSINESS")   # schema default applied
-        self.assertNotIn("c", res2.payload)               # no default -> omitted
+        self.assertEqual(res2.payload["b"], "BUSINESS")  # schema default applied
+        self.assertNotIn("c", res2.payload)  # no default -> omitted
 
     def test_multi_tool_gate_abstains_on_second_tool(self):
         # C1: the gate must cover ALL packed tools, not just tools[0].
-        t2 = Tool("search_flights", "Search flights",
-                  params=[Param("origin", "Origin city", required=True),
-                          Param("destination", "Destination city", required=True)])
-        out = build_input_multi([demo_tool(), t2], "find flights",
-                                now=date(2026, 10, 23))
+        t2 = Tool(
+            "search_flights",
+            "Search flights",
+            params=[
+                Param("origin", "Origin city", required=True),
+                Param("destination", "Destination city", required=True),
+            ],
+        )
+        out = build_input_multi([demo_tool(), t2], "find flights", now=date(2026, 10, 23))
         # only tool 1 resolves fully -> tool 2's required params must abstain
-        mapping = {"flight_id": "VN123", "passenger_name": "Anh",
-                   "email": "anh@corp.io"}
+        mapping = {"flight_id": "VN123", "passenger_name": "Anh", "email": "anh@corp.io"}
         result = gate_tool_call(out, self._resolve(mapping))
         self.assertFalse(result.hit)
         self.assertTrue(result.abstained)
@@ -449,12 +502,18 @@ class GateTest(unittest.TestCase):
         self.assertIn("search_flights::destination", result.missing_required)
 
     def test_multi_tool_gate_hit_namespaces_payload(self):
-        t2 = Tool("search_flights", "Search flights",
-                  params=[Param("origin", "Origin city", required=True)])
-        out = build_input_multi([demo_tool(), t2], "find flights",
-                                now=date(2026, 10, 23))
-        mapping = {"flight_id": "VN123", "passenger_name": "Anh",
-                   "email": "anh@corp.io", "origin": "Hanoi"}
+        t2 = Tool(
+            "search_flights",
+            "Search flights",
+            params=[Param("origin", "Origin city", required=True)],
+        )
+        out = build_input_multi([demo_tool(), t2], "find flights", now=date(2026, 10, 23))
+        mapping = {
+            "flight_id": "VN123",
+            "passenger_name": "Anh",
+            "email": "anh@corp.io",
+            "origin": "Hanoi",
+        }
         result = gate_tool_call(out, self._resolve(mapping))
         self.assertTrue(result.hit)
         self.assertFalse(result.abstained)
@@ -466,8 +525,7 @@ class GateTest(unittest.TestCase):
         out = demo_input()
         result = gate_tool_call(out, lambda p: (False, None))
         self.assertTrue(result.abstained)
-        self.assertEqual(set(result.missing_required),
-                         {"flight_id", "passenger_name", "email"})
+        self.assertEqual(set(result.missing_required), {"flight_id", "passenger_name", "email"})
 
 
 class OffsetMappingTest(unittest.TestCase):
@@ -476,11 +534,12 @@ class OffsetMappingTest(unittest.TestCase):
         # tokenizer keeps every entry boundary on a token boundary
         class CharTok:
             def tokenize(self, s):
-                return list(s)          # one char per token
+                return list(s)  # one char per token
+
             def convert_tokens_to_ids(self, toks):
                 return [ord(t) for t in toks]
-            def __call__(self, text, return_offsets_mapping=False,
-                         add_special_tokens=False):
+
+            def __call__(self, text, return_offsets_mapping=False, add_special_tokens=False):
                 toks = self.tokenize(text)
                 pos = 0
                 off = []
@@ -488,8 +547,7 @@ class OffsetMappingTest(unittest.TestCase):
                     start = text.index(t, pos)
                     off.append((start, start + 1))
                     pos = start + 1
-                enc = {"input_ids": self.convert_tokens_to_ids(toks),
-                       "offset_mapping": off}
+                enc = {"input_ids": self.convert_tokens_to_ids(toks), "offset_mapping": off}
                 return enc
 
         out = demo_input()
@@ -505,13 +563,16 @@ class OffsetMappingTest(unittest.TestCase):
         # a tokenizer that fuses across the <|tool|> entry boundary must abstain
         class FuseTok:
             def tokenize(self, s):
-                return [s]              # one giant token => boundary violation
+                return [s]  # one giant token => boundary violation
+
             def convert_tokens_to_ids(self, toks):
                 return [0] * len(toks)
-            def __call__(self, text, return_offsets_mapping=False,
-                         add_special_tokens=False):
-                enc = {"input_ids": self.convert_tokens_to_ids(self.tokenize(text)),
-                       "offset_mapping": [(0, len(text))]}
+
+            def __call__(self, text, return_offsets_mapping=False, add_special_tokens=False):
+                enc = {
+                    "input_ids": self.convert_tokens_to_ids(self.tokenize(text)),
+                    "offset_mapping": [(0, len(text))],
+                }
                 return enc
 
         out = demo_input()
@@ -569,11 +630,12 @@ class OffsetMappingTest(unittest.TestCase):
         # [prev].end == [next].start.
         class CharTok:
             def tokenize(self, s):
-                return list(s)          # one char per token
+                return list(s)  # one char per token
+
             def convert_tokens_to_ids(self, toks):
                 return [ord(t) for t in toks]
-            def __call__(self, text, return_offsets_mapping=False,
-                         add_special_tokens=False):
+
+            def __call__(self, text, return_offsets_mapping=False, add_special_tokens=False):
                 toks = self.tokenize(text)
                 pos = 0
                 off = []
@@ -581,20 +643,38 @@ class OffsetMappingTest(unittest.TestCase):
                     start = text.index(t, pos)
                     off.append((start, start + 1))
                     pos = start + 1
-                enc = {"input_ids": self.convert_tokens_to_ids(toks),
-                       "offset_mapping": off}
+                enc = {"input_ids": self.convert_tokens_to_ids(toks), "offset_mapping": off}
                 return enc
 
         # "ab" [0, 2) is immediately followed by "cd" [2, 4): offset 2 is BOTH
         # entry_a.char_end AND entry_b.char_start. The trailing '<' is a
         # bridge/delimiter char inside no entry.
-        entry_a = Entry(kind="string", segment="utterance", value="ab",
-                        char_start=0, char_end=2, selectable=True, text="ab")
-        entry_b = Entry(kind="string", segment="utterance", value="cd",
-                        char_start=2, char_end=4, selectable=True, text="cd")
-        out = SpanTemplateOutput(text="abcd<", entries=[entry_a, entry_b],
-                                 tool=Tool("t", ""), utterance="abcd<",
-                                 time_window=(), recent_context=())
+        entry_a = Entry(
+            kind="string",
+            segment="utterance",
+            value="ab",
+            char_start=0,
+            char_end=2,
+            selectable=True,
+            text="ab",
+        )
+        entry_b = Entry(
+            kind="string",
+            segment="utterance",
+            value="cd",
+            char_start=2,
+            char_end=4,
+            selectable=True,
+            text="cd",
+        )
+        out = SpanTemplateOutput(
+            text="abcd<",
+            entries=[entry_a, entry_b],
+            tool=Tool("t", ""),
+            utterance="abcd<",
+            time_window=(),
+            recent_context=(),
+        )
         ids, per_token = tokenize_offset_mapping(out, CharTok(), max_len=10_000)
         self.assertEqual(len(ids), len(out.text))
         # char tokenizer => one token per char, so token i starts at char i;
@@ -616,7 +696,7 @@ class OffsetMappingTest(unittest.TestCase):
         self.assertEqual(len(parsed.entries), 1)
         e = parsed.entries[0]
         self.assertEqual(e.segment, "utterance")
-        self.assertEqual(parsed.text[e.char_start:e.char_end], "context line")
+        self.assertEqual(parsed.text[e.char_start : e.char_end], "context line")
 
         tool = Tool(
             name="patch",
@@ -627,7 +707,7 @@ class OffsetMappingTest(unittest.TestCase):
         utt_entries = [ent for ent in out.entries if ent.segment == "utterance"]
         self.assertEqual([ent.text for ent in utt_entries], ["apply this patch"])
         for ent in out.entries:
-            self.assertEqual(out.text[ent.char_start:ent.char_end], ent.text)
+            self.assertEqual(out.text[ent.char_start : ent.char_end], ent.text)
 
 
 if __name__ == "__main__":

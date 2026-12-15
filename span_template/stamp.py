@@ -127,7 +127,7 @@ class StampVerdict:
     """Outcome of comparing a recorded stamp against the live template tree."""
 
     ok: bool
-    status: str                      # ok | missing | template_changed | unreadable
+    status: str  # ok | missing | template_changed | unreadable
     recorded: Optional[str] = None
     current: Optional[str] = None
     changed_files: List[str] = field(default_factory=list)
@@ -169,12 +169,11 @@ def check_stamp(data_dir: str | os.PathLike[str], root: Optional[Path] = None) -
     old_files = recorded_doc.get("files") or {}
     new_files = file_hashes(root)
     changed = sorted(
-        n for n in new_files
+        n
+        for n in new_files
         if isinstance(old_files, dict) and old_files.get(n) not in (None, new_files[n])
     )
-    missing = sorted(
-        n for n in old_files if isinstance(old_files, dict) and n not in new_files
-    )
+    missing = sorted(n for n in old_files if isinstance(old_files, dict) and n not in new_files)
     ok = recorded == current
     return StampVerdict(
         ok=ok,

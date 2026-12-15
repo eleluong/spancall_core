@@ -7,7 +7,7 @@ Covers:
   bootstrap CI, per-task deltas, empirical vs theoretical cost savings.
 - ``MultiSeedAgentEvaluator``: 3-seed paired run over the mock booking
   environment.
-- ``scripts/eval_agent.py`` smoke run (deterministic backend) writing a
+- ``scripts/eval/eval_agent.py`` smoke run (deterministic backend) writing a
   results JSON that satisfies the E9 gate shape.
 """
 
@@ -22,10 +22,10 @@ from spancall.agent.backends.base import BaseLLMBackend
 from spancall.agent.loop import ReActAgentLoop
 from spancall.agent.router import IntegrationVariant, RouterMode, ToolCallRouter
 from spancall.agent.tools.mock import MockBookingEnvironment
-from spancall.agent.trace import ExecutionTrace, RoutingDecision, StepTrace
+from spancall.agent.trace import ExecutionTrace
 from spancall.data.schema import ToolDefinition
 from spancall.eval.agentic.evaluator import MultiSeedAgentEvaluator
-from spancall.eval.agentic.metrics import AgentMetrics, aggregate_metrics
+from spancall.eval.agentic.metrics import aggregate_metrics
 from spancall.eval.compare import ComparativeEvaluator, ComparativeStudyResult
 from spancall.eval.cost import CostModel
 from spancall.infer.base import BaseResolver, ResolveResult
@@ -47,7 +47,9 @@ class _StaticResolver(BaseResolver):
         recent_context: Dict[str, Any] | None = None,
         now: Any = None,
     ) -> ResolveResult:
-        return self.try_resolve_candidates([schema], utterance, recent_context=recent_context, now=now)
+        return self.try_resolve_candidates(
+            [schema], utterance, recent_context=recent_context, now=now
+        )
 
     def try_resolve_candidates(
         self,
@@ -58,9 +60,7 @@ class _StaticResolver(BaseResolver):
     ) -> ResolveResult:
         if not self._hits:
             return ResolveResult(hit=False, abstain_reason="no_hit")
-        return ResolveResult(
-            hit=True, tool_name="book_flight", payload={"flight_id": "F001"}
-        )
+        return ResolveResult(hit=True, tool_name="book_flight", payload={"flight_id": "F001"})
 
 
 class _ScriptBackend(BaseLLMBackend):
@@ -155,8 +155,12 @@ def test_aggregate_metrics_empty_is_safe() -> None:
 # ComparativeEvaluator
 # --------------------------------------------------------------------------- #
 def _paired_traces(n: int = 6) -> tuple[List[ExecutionTrace], List[ExecutionTrace]]:
-    normal = [_run_trace("llm_only", task_instruction=f"Book flight F001. seed {i}") for i in range(n)]
-    spancall = [_run_trace("router", task_instruction=f"Book flight F001. seed {i}") for i in range(n)]
+    normal = [
+        _run_trace("llm_only", task_instruction=f"Book flight F001. seed {i}") for i in range(n)
+    ]
+    spancall = [
+        _run_trace("router", task_instruction=f"Book flight F001. seed {i}") for i in range(n)
+    ]
     return normal, spancall
 
 
@@ -270,7 +274,9 @@ def test_compare_result_to_dict_serializable() -> None:
 
 def test_recovery_rate_is_same_trace_only() -> None:
     """A failure in one task must not be 'recovered' by a success in another."""
-    fail_trace = _run_trace("router", required_flight_id="NOPE", task_instruction="Book flight NOPE.")
+    fail_trace = _run_trace(
+        "router", required_flight_id="NOPE", task_instruction="Book flight NOPE."
+    )
     # Force a failed tool step with no later success in the same trace.
     success_trace = _run_trace("router")
     m = aggregate_metrics([fail_trace, success_trace, success_trace])
@@ -280,7 +286,7 @@ def test_recovery_rate_is_same_trace_only() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# scripts/eval_agent.py end-to-end smoke
+# scripts/eval/eval_agent.py end-to-end smoke
 # --------------------------------------------------------------------------- #
 def test_eval_agent_script_smoke(tmp_path) -> None:
     import subprocess
@@ -290,7 +296,7 @@ def test_eval_agent_script_smoke(tmp_path) -> None:
     proc = subprocess.run(
         [
             sys.executable,
-            "scripts/eval_agent.py",
+            "scripts/eval/eval_agent.py",
             "--benchmark",
             "custom_mock",
             "--backend",

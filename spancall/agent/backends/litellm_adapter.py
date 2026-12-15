@@ -32,7 +32,13 @@ DEFAULT_LLM_MODEL = "google/gemma-4-26B-A4B-it"
 
 #: Bearer-key candidates, in priority order. ``HF_INFERENCE_TOKEN`` is a
 #: dedicated inference-only token, so it wins over the general hub token.
-_API_KEY_VARS = ("API_KEY", "HF_INFERENCE_TOKEN", "HF_TOKEN", "HF_INFERENCE_API_KEY", "HUGGING_FACE_TOKEN")
+_API_KEY_VARS = (
+    "API_KEY",
+    "HF_INFERENCE_TOKEN",
+    "HF_TOKEN",
+    "HF_INFERENCE_API_KEY",
+    "HUGGING_FACE_TOKEN",
+)
 
 
 def resolve_api_key(
@@ -62,12 +68,7 @@ def resolve_api_key(
 def resolve_base_url(base_url: Optional[str] = None, env: Optional[Dict[str, str]] = None) -> str:
     """Resolve the OpenAI-compatible base URL, defaulting to the HF router."""
     env = env or {}
-    return (
-        base_url
-        or env.get("BASE_URL")
-        or os.environ.get("BASE_URL")
-        or DEFAULT_LLM_BASE_URL
-    )
+    return base_url or env.get("BASE_URL") or os.environ.get("BASE_URL") or DEFAULT_LLM_BASE_URL
 
 
 def resolve_model_id(model_id: Optional[str] = None, env: Optional[Dict[str, str]] = None) -> str:
@@ -98,7 +99,7 @@ def _load_dotenv_values(path: Union[str, Path] = ".env") -> Dict[str, str]:
         key, _, value = line.partition("=")
         key = key.strip()
         if key.startswith("export "):
-            key = key[len("export "):].strip()
+            key = key[len("export ") :].strip()
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
             value = value[1:-1]
@@ -196,8 +197,10 @@ class UniversalAPIBackend(BaseLLMBackend):
         tools: List[ToolDefinition],
         temperature: float = 0.0,
     ) -> Dict[str, Any]:
-        from spancall.agent.context import ContextBudgetError, estimate_tokens
         import json
+
+        from spancall.agent.context import ContextBudgetError, estimate_tokens
+
         est = estimate_tokens(json.dumps(messages, default=str))
         if est > self.max_context_tokens:
             raise ContextBudgetError(
@@ -263,8 +266,10 @@ class UniversalAPIBackend(BaseLLMBackend):
         messages: List[Dict[str, Any]],
         temperature: float = 0.0,
     ) -> str:
-        from spancall.agent.context import ContextBudgetError, estimate_tokens
         import json
+
+        from spancall.agent.context import ContextBudgetError, estimate_tokens
+
         est = estimate_tokens(json.dumps(messages, default=str))
         if est > self.max_context_tokens:
             raise ContextBudgetError(

@@ -1,4 +1,4 @@
-"""Tests for the E0 traffic probe (scripts/probe.py, remediation plan D7).
+"""Tests for the E0 traffic probe (scripts/train/probe.py, remediation plan D7).
 
 Verified contract:
 - F-share: fraction of samples whose gold params are all emitted as targetable
@@ -11,30 +11,11 @@ Verified contract:
 - Decision gate: F_floor = h_min / coverage_of_f (default 0.5); below => stop.
 """
 
-import importlib.util
-import os
-import sys
 import unittest
 from datetime import date
 
+from scripts.train import probe as PROBE
 from span_template import Param, RecentRow, Tool
-
-_SCRIPTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-def _load_probe():
-    path = os.path.join(_SCRIPTS_DIR, "scripts", "probe.py")
-    spec = importlib.util.spec_from_file_location("spancall_probe", path)
-    mod = importlib.util.module_from_spec(spec)
-    # Register before exec so @dataclass can resolve the module's __dict__
-    # (importlib does not do this automatically).
-    sys.modules["spancall_probe"] = mod
-    assert spec.loader is not None
-    spec.loader.exec_module(mod)
-    return mod
-
-
-PROBE = _load_probe()
 
 
 def _tool(name="book_flight", params=()):
@@ -95,9 +76,7 @@ class ScopeCutTest(unittest.TestCase):
         # toggling multi-word enums off drops the pool, making it ABSENT.
         tool = Tool("seat_upgrade", "desc", [Param("cabin", enum=("ECONOMY", "Premium Economy"))])
         s = _sample("upgrade my seat please", {"cabin": "Premium Economy"}, tool=tool)
-        rep = PROBE.run_probe(
-            [s], workload="w", now=date(2026, 10, 27), arms=("multi_word_enums",)
-        )
+        rep = PROBE.run_probe([s], workload="w", now=date(2026, 10, 27), arms=("multi_word_enums",))
         self.assertEqual(rep.f_share, 1.0)
         delta = rep.scope_cuts["multi_word_enums"]["delta_vs_full"]
         self.assertEqual(delta, -1.0)
@@ -121,7 +100,9 @@ class ScopeCutTest(unittest.TestCase):
 class RetrieverRAtTTest(unittest.TestCase):
     def test_top_n_hits_expected_tool(self):
         cands = [
-            _tool("cancel_flight"), _tool("check_in"), _tool("book_flight"),
+            _tool("cancel_flight"),
+            _tool("check_in"),
+            _tool("book_flight"),
         ]
         s = _sample("book something", {}, expected="book_flight", candidates=cands)
         rep = PROBE.run_probe([s], workload="w", now=date(2026, 10, 27), retriever_top_n=2)

@@ -22,7 +22,7 @@ from datetime import date, datetime
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from spancall.data.schema import ToolDefinition
-from spancall.infer.base import BaseResolveResult, BaseResolver, ParameterResolution
+from spancall.infer.base import BaseResolver, BaseResolveResult, ParameterResolution
 
 
 @dataclass
@@ -232,7 +232,9 @@ def _deserialize_resolve_result(data: Mapping[str, Any]) -> RemoteResolveResult:
             continue
         span = raw.get("char_span")
         char_span: Optional[Tuple[int, int]] = (
-            (int(span[0]), int(span[1])) if isinstance(span, (list, tuple)) and len(span) == 2 else None
+            (int(span[0]), int(span[1]))
+            if isinstance(span, (list, tuple)) and len(span) == 2
+            else None
         )
         params[str(pname)] = ParameterResolution(
             name=str(raw.get("name", pname)),

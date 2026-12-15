@@ -20,9 +20,9 @@ Implements ``ToolCallEvaluator(BaseToolCallEvaluator)``:
 
 from __future__ import annotations
 
-from datetime import date, datetime
 import re
 from abc import ABC, abstractmethod
+from datetime import date, datetime
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from spancall.data.schema import GroundTruthCall, Stratum, UnifiedSample
@@ -167,6 +167,7 @@ def payload_equal(
 # Error taxonomy
 # --------------------------------------------------------------------------- #
 
+
 def _classify_error(
     sample_id: str,
     predicted: Optional[Dict[str, Any]],
@@ -216,14 +217,20 @@ def _classify_error(
             s = (span[0], span[1]) if isinstance(span, (list, tuple)) else span
             spans.setdefault(tuple(s), []).append(name)
         for s, names in spans.items():
-            if len(names) > 1 and any(names[0] in gt_payload and n != names[0] and
-                                      not _deep_equal(gt_payload.get(names[0]), gt_payload.get(n)) for n in names[1:]):
+            if len(names) > 1 and any(
+                names[0] in gt_payload
+                and n != names[0]
+                and not _deep_equal(gt_payload.get(names[0]), gt_payload.get(n))
+                for n in names[1:]
+            ):
                 cats.append("error_duplicate_span")
                 break
 
     # date misparse: mismatch involves a date/datetime parameter
     if any("date" in str(k).lower() or "time" in str(k).lower() for k in exp_keys | act_keys):
-        if not all(_deep_equal(gt_payload.get(k), predicted.get(k)) for k in exp_keys if k in predicted):
+        if not all(
+            _deep_equal(gt_payload.get(k), predicted.get(k)) for k in exp_keys if k in predicted
+        ):
             cats.append("error_date_misparse")
 
     # wrong value: predicted value occurs in the source text but does not match GT
@@ -290,11 +297,11 @@ class ToolCallEvaluator(BaseToolCallEvaluator):
         # numbers that stop a multi-call row being scored on its first call only.
         n_rows = len(rows)
         m.call_exact_set_match = (
-            sum(1.0 for r in rows if r.get("call_set_equal")) / n_rows
-        ) if n_rows else 0.0
+            (sum(1.0 for r in rows if r.get("call_set_equal")) / n_rows) if n_rows else 0.0
+        )
         m.call_count_acc = (
-            sum(1.0 for r in rows if r.get("call_count_equal")) / n_rows
-        ) if n_rows else 0.0
+            (sum(1.0 for r in rows if r.get("call_count_equal")) / n_rows) if n_rows else 0.0
+        )
         gt_hist: Dict[str, int] = {}
         pred_hist: Dict[str, int] = {}
         for r in rows:
@@ -314,15 +321,14 @@ class ToolCallEvaluator(BaseToolCallEvaluator):
         m.abstain_reasons = self._abstain_counts(rows)
         m.ece = self.expected_calibration_error(rows)
         m.risk_coverage = self.compute_risk_coverage_curve(rows)
-        m.errors_by_sample = {
-            r["sample_id"]: r["errors"] for r in rows if r["errors"]
-        }
+        m.errors_by_sample = {r["sample_id"]: r["errors"] for r in rows if r["errors"]}
         return m
 
     # -- scoring one row ---------------------------------------------------- #
 
-    def _score_one(self, sample: UnifiedSample, pred: Dict[str, Any],
-                   gt: Optional[GroundTruthCall]) -> Dict[str, Any]:
+    def _score_one(
+        self, sample: UnifiedSample, pred: Dict[str, Any], gt: Optional[GroundTruthCall]
+    ) -> Dict[str, Any]:
         hit = bool(pred.get("hit", False))
         payload = pred.get("payload")
         payload_partial = pred.get("payload_partial")
@@ -379,9 +385,7 @@ class ToolCallEvaluator(BaseToolCallEvaluator):
         # so ``exact_payload_match`` keeps its historical meaning.
         gt_calls = list(getattr(sample, "ground_truth_calls", None) or [])
         pred_calls = self._predicted_call_list(pred)
-        call_set_equal, call_count_equal = self.multi_call_equal(
-            gt_calls, pred_calls, sample
-        )
+        call_set_equal, call_count_equal = self.multi_call_equal(gt_calls, pred_calls, sample)
 
         # W0.2: pointer-collapse audit (strictly scoped to non-null utterance spans)
         collapse_hit = False
@@ -436,8 +440,9 @@ class ToolCallEvaluator(BaseToolCallEvaluator):
             "errors": [],
         }
         if hit and not correct:
-            row["errors"] = _classify_error(sample.sample_id, payload, gt_payload,
-                                            tool_name, gt_tool, pred.get("parameters"))
+            row["errors"] = _classify_error(
+                sample.sample_id, payload, gt_payload, tool_name, gt_tool, pred.get("parameters")
+            )
         return row
 
     @staticmethod
@@ -518,7 +523,9 @@ class ToolCallEvaluator(BaseToolCallEvaluator):
     # -- aggregation -------------------------------------------------------- #
 
     @staticmethod
-    def _stratum_metrics(rows: List[Dict[str, Any]], stratum: Optional[Stratum]) -> Dict[str, float]:
+    def _stratum_metrics(
+        rows: List[Dict[str, Any]], stratum: Optional[Stratum]
+    ) -> Dict[str, float]:
         sel = [r for r in rows if stratum is None or r["stratum"] == stratum.value]
         n = len(sel)
         if n == 0:
@@ -555,7 +562,9 @@ class ToolCallEvaluator(BaseToolCallEvaluator):
             "tool_accuracy": sum(1.0 for r in sel if r.get("tool_correct")) / n,
             "exact_payload_match": sum(1.0 for r in sel if r["correct"]) / n,
             "hit_rate": n_hits / n,
-            "precision_at_hit": (sum(1.0 for r in hits if r["gate_correct"]) / n_hits) if n_hits else 0.0,
+            "precision_at_hit": (sum(1.0 for r in hits if r["gate_correct"]) / n_hits)
+            if n_hits
+            else 0.0,
             "false_hit_rate_on_a": (n_hits / n) if (stratum == Stratum.A) else 0.0,
             "collapse_hits": float(n_collapse),
             "collapse_hit_rate": n_collapse / n,
@@ -571,8 +580,9 @@ class ToolCallEvaluator(BaseToolCallEvaluator):
             "call_count_acc": sum(1.0 for r in sel if r.get("call_count_equal")) / n,
         }
 
-    def _accumulate(self, m: ToolCallMetrics, rows: List[Dict[str, Any]],
-                    stratum: Optional[Stratum]) -> None:
+    def _accumulate(
+        self, m: ToolCallMetrics, rows: List[Dict[str, Any]], stratum: Optional[Stratum]
+    ) -> None:
         sel = [r for r in rows if stratum is None or r["stratum"] == stratum.value]
         n = len(sel)
         if n == 0:
@@ -586,8 +596,8 @@ class ToolCallEvaluator(BaseToolCallEvaluator):
             m.precision_at_hit = sum(1.0 for r in sel if r["gate_correct"]) / n_hits
         a_count = sum(1 for r in sel if r["stratum"] == "A")
         m.false_hit_rate_on_a = (
-            sum(1 for r in sel if r["stratum"] == "A" and r["hit"]) / a_count
-        ) if a_count else 0.0
+            (sum(1 for r in sel if r["stratum"] == "A" and r["hit"]) / a_count) if a_count else 0.0
+        )
         m.collapse_hits = sum(1 for r in sel if r.get("collapse_hit"))
         m.collapse_hit_rate = m.collapse_hits / n
 
@@ -596,7 +606,11 @@ class ToolCallEvaluator(BaseToolCallEvaluator):
         tot_corr = sum(r.get("n_correct_params", 0) for r in sel)
         m.param_precision = (tot_corr / tot_pred) if tot_pred else 0.0
         m.param_recall = (tot_corr / tot_gt) if tot_gt else 0.0
-        m.param_f1 = (2 * m.param_precision * m.param_recall / (m.param_precision + m.param_recall)) if (m.param_precision + m.param_recall) > 0 else 0.0
+        m.param_f1 = (
+            (2 * m.param_precision * m.param_recall / (m.param_precision + m.param_recall))
+            if (m.param_precision + m.param_recall) > 0
+            else 0.0
+        )
         m.partial_extraction_rate = sum(1.0 for r in sel if r.get("has_partial")) / n
         for r in sel:
             for err in r["errors"]:
@@ -647,14 +661,16 @@ class ToolCallEvaluator(BaseToolCallEvaluator):
             emitted += 1
             if not correct:
                 errors += 1
-            curve.append({
-                "confidence": float(conf),
-                "coverage": emitted / n,
-                "risk": errors / emitted,
-                "precision": (emitted - errors) / emitted,
-                "n_emitted": emitted,
-                "n_errors": errors,
-            })
+            curve.append(
+                {
+                    "confidence": float(conf),
+                    "coverage": emitted / n,
+                    "risk": errors / emitted,
+                    "precision": (emitted - errors) / emitted,
+                    "n_emitted": emitted,
+                    "n_errors": errors,
+                }
+            )
         return curve
 
     def expected_calibration_error(
@@ -727,8 +743,11 @@ class B1aBaseline:
                     payload[name] = _norm_number(nums[0])
                 continue
             if ptype == "boolean":
-                low = set(getattr(e, "value", "") for e in selectable
-                          if isinstance(getattr(e, "value", ""), str))
+                low = set(
+                    getattr(e, "value", "")
+                    for e in selectable
+                    if isinstance(getattr(e, "value", ""), str)
+                )
                 low = {str(v).strip().lower() for v in low}
                 if "true" in low:
                     payload[name] = True

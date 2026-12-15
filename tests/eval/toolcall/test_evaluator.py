@@ -36,7 +36,6 @@ from spancall.eval.toolcall.evaluator import (
 )
 from spancall.eval.toolcall.metrics import ToolCallMetrics
 
-
 # --------------------------------------------------------------------------- #
 # payload_equal
 # --------------------------------------------------------------------------- #
@@ -71,8 +70,7 @@ def test_payload_equal_key_order_irrelevant() -> None:
 def test_payload_equal_optional_default_materialization() -> None:
     tool = _tool(
         ParameterSchema(name="a", description="", param_type="string", required=True),
-        ParameterSchema(name="b", description="", param_type="integer",
-                        required=False, default=42),
+        ParameterSchema(name="b", description="", param_type="integer", required=False, default=42),
     )
     # predicate omits optional-with-default -> materialized on both sides.
     assert payload_equal({"a": "x"}, {"a": "x"}, schema=tool) is True
@@ -117,7 +115,8 @@ def test_classify_entity_swap() -> None:
         "s",
         {"from": "SF", "to": "NY"},
         {"from": "NY", "to": "SF"},
-        "flight", "flight",
+        "flight",
+        "flight",
     )
     assert "error_entity_swap" in cats
     assert "error_wrong_value" in cats
@@ -136,16 +135,23 @@ def test_classify_duplicate_span() -> None:
 
     resolved = {"a": Res((0, 3)), "b": Res((0, 3))}
     cats = _classify_error(
-        "s", {"a": "same", "b": "same"}, {"a": "X", "b": "Y"},
-        "t", "t", resolved_params=resolved,
+        "s",
+        {"a": "same", "b": "same"},
+        {"a": "X", "b": "Y"},
+        "t",
+        "t",
+        resolved_params=resolved,
     )
     assert "error_duplicate_span" in cats
 
 
 def test_classify_date_misparse() -> None:
     cats = _classify_error(
-        "s", {"departure_date": "2026-10-24"}, {"departure_date": "2026-10-23"},
-        "t", "t",
+        "s",
+        {"departure_date": "2026-10-24"},
+        {"departure_date": "2026-10-23"},
+        "t",
+        "t",
     )
     assert "error_date_misparse" in cats
 
@@ -160,8 +166,9 @@ def test_classify_perfect_hit_returns_no_categories() -> None:
 # --------------------------------------------------------------------------- #
 
 
-def _sample(sid: str, stratum: Stratum, tool: ToolDefinition,
-            gt: Optional[GroundTruthCall]) -> UnifiedSample:
+def _sample(
+    sid: str, stratum: Stratum, tool: ToolDefinition, gt: Optional[GroundTruthCall]
+) -> UnifiedSample:
     return UnifiedSample(
         sample_id=sid,
         source_dataset="test",
@@ -182,26 +189,22 @@ def _weather() -> ToolDefinition:
 def test_evaluate_stratified_metrics_and_errors() -> None:
     tool = _weather()
     samples = [
-        _sample("f-ok", Stratum.F, tool,
-                GroundTruthCall("weather", {"city": "SF"})),
-        _sample("f-abstain", Stratum.F, tool,
-                GroundTruthCall("weather", {"city": "LA"})),
+        _sample("f-ok", Stratum.F, tool, GroundTruthCall("weather", {"city": "SF"})),
+        _sample("f-abstain", Stratum.F, tool, GroundTruthCall("weather", {"city": "LA"})),
         _sample("a-false-hit", Stratum.A, tool, None),  # nothing should be called
         _sample("a-correct-abstain", Stratum.A, tool, None),
     ]
     predictions = [
-        {"hit": True, "tool_name": "weather", "payload": {"city": "SF"},
-         "confidence": 0.9},
+        {"hit": True, "tool_name": "weather", "payload": {"city": "SF"}, "confidence": 0.9},
         {"hit": False, "payload": None, "confidence": 0.2},
-        {"hit": True, "tool_name": "weather", "payload": {"city": "NY"},
-         "confidence": 0.8},
+        {"hit": True, "tool_name": "weather", "payload": {"city": "NY"}, "confidence": 0.8},
         {"hit": False, "payload": None, "confidence": 0.1},
     ]
     m = ToolCallEvaluator().evaluate(samples, predictions)
     assert isinstance(m, ToolCallMetrics)
     assert m.total_samples == 4
     assert m.hit_rate == pytest.approx(0.5)
-    assert m.precision_at_hit == pytest.approx(0.5)   # 1 of 2 hits correct
+    assert m.precision_at_hit == pytest.approx(0.5)  # 1 of 2 hits correct
     assert m.exact_payload_match == pytest.approx(0.5)  # f-ok + a-correct-abstain
     assert m.error_extra_call == 1
     # the A false hit is an extra call (fixed taxonomy), not a wrong value.
@@ -298,8 +301,8 @@ def test_risk_coverage_curve_monotone() -> None:
 
 def test_eval_package_exports_contract() -> None:
     # the import chain the whole spancall.eval package relies on must hold
-    from spancall.eval.toolcall import BaseToolCallEvaluator, ToolCallMetrics  # noqa: F401
     from spancall.eval import BaseToolCallEvaluator as TopLevel  # noqa: F401
+    from spancall.eval.toolcall import BaseToolCallEvaluator, ToolCallMetrics  # noqa: F401
 
     assert ToolCallEvaluator.__mro__[1].__name__ == "BaseToolCallEvaluator"
     assert TopLevel is not None
@@ -536,12 +539,14 @@ def test_abstained_partial_payload_gets_no_param_f1_credit() -> None:
     """SpanCall populates payload_partial on abstain; LLM does not. Neither may earn param_f1."""
     tool = _weather()
     samples = [_sample("f", Stratum.F, tool, GroundTruthCall("weather", {"city": "SF"}))]
-    predictions = [{
-        "hit": False,
-        "tool_name": "weather",
-        "payload": None,
-        "payload_partial": {"city": "SF"},
-    }]
+    predictions = [
+        {
+            "hit": False,
+            "tool_name": "weather",
+            "payload": None,
+            "payload_partial": {"city": "SF"},
+        }
+    ]
     m = ToolCallEvaluator().evaluate(samples, predictions)
     F = m.metrics_by_stratum["F"]
     assert m.tool_accuracy == 0.0

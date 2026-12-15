@@ -105,4 +105,3 @@ class CosineWarmupSchedule:
 
     def step(self) -> None:
         self.scheduler.step()
-

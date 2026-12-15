@@ -18,8 +18,7 @@ render against stored offsets, not to re-test rendering.
 from __future__ import annotations
 
 import json
-from datetime import date
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence
 
 import pytest
 
@@ -69,7 +68,7 @@ def _sample_dict(
     return {
         "sample_id": sample_id,
         "source_dataset": "test",
-        "split": "test_id",   # must be a member of Split
+        "split": "test_id",  # must be a member of Split
         "stratum": "F",
         "utterance": utterance,
         "current_time_iso": "2025-03-05",
@@ -83,18 +82,14 @@ def _sample_dict(
                 ],
             }
         ],
-        "ground_truth_calls": [
-            {"tool_name": "get_info", "arguments": dict(args or {})}
-        ],
+        "ground_truth_calls": [{"tool_name": "get_info", "arguments": dict(args or {})}],
         "recent_context": [],
         "target_spans": targets,
     }
 
 
 def _write_jsonl(path, rows: Sequence[Dict[str, Any]]) -> str:
-    path.write_text(
-        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
-    )
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
     return str(path)
 
 
@@ -193,7 +188,11 @@ class TestAuditGtOffsets:
             },
         )
         _write_jsonl(tmp_path / "toy.jsonl", [dict_])
-        monkeypatch.setattr(dg, "render_for_sample", lambda s, all_tools=True: (_render(text, utt, prefix), (prefix, prefix + len(utt))))
+        monkeypatch.setattr(
+            dg,
+            "render_for_sample",
+            lambda s, all_tools=True: (_render(text, utt, prefix), (prefix, prefix + len(utt))),
+        )
 
         out = dg.audit_gt_offsets("toy", str(tmp_path), limit=None)
 
@@ -228,7 +227,11 @@ class TestAuditGtOffsets:
             },
         )
         _write_jsonl(tmp_path / "toy.jsonl", [dict_])
-        monkeypatch.setattr(dg, "render_for_sample", lambda s, all_tools=True: (_render(text, utt, prefix), (prefix, prefix + len(utt))))
+        monkeypatch.setattr(
+            dg,
+            "render_for_sample",
+            lambda s, all_tools=True: (_render(text, utt, prefix), (prefix, prefix + len(utt))),
+        )
 
         out = dg.audit_gt_offsets("toy", str(tmp_path))
 
@@ -261,14 +264,20 @@ class TestAuditGtOffsets:
             },
         )
         _write_jsonl(tmp_path / "toy.jsonl", [dict_])
-        monkeypatch.setattr(dg, "render_for_sample", lambda s, all_tools=True: (_render(text, utt, prefix), (prefix, prefix + len(utt))))
+        monkeypatch.setattr(
+            dg,
+            "render_for_sample",
+            lambda s, all_tools=True: (_render(text, utt, prefix), (prefix, prefix + len(utt))),
+        )
 
         out = dg.audit_gt_offsets("toy", str(tmp_path))
 
         # Nearest occurrence is the SECOND "42": drift +2, not -7 (the first one).
         assert out["drift_hist"] == {"2": 1}
 
-    def test_value_absent_from_utterance_is_lost_not_stale_recoverable(self, tmp_path, monkeypatch) -> None:
+    def test_value_absent_from_utterance_is_lost_not_stale_recoverable(
+        self, tmp_path, monkeypatch
+    ) -> None:
         utt = "nothing useful here"
         prefix = 3
         text = ("q" * prefix) + utt
@@ -290,7 +299,11 @@ class TestAuditGtOffsets:
             },
         )
         _write_jsonl(tmp_path / "toy.jsonl", [dict_])
-        monkeypatch.setattr(dg, "render_for_sample", lambda s, all_tools=True: (_render(text, utt, prefix), (prefix, prefix + len(utt))))
+        monkeypatch.setattr(
+            dg,
+            "render_for_sample",
+            lambda s, all_tools=True: (_render(text, utt, prefix), (prefix, prefix + len(utt))),
+        )
 
         out = dg.audit_gt_offsets("toy", str(tmp_path))
 
@@ -378,7 +391,8 @@ class TestAuditGtOffsets:
         )
         _write_jsonl(tmp_path / "toy.jsonl", [dict_])
         monkeypatch.setattr(
-            dg, "render_for_sample",
+            dg,
+            "render_for_sample",
             lambda s, all_tools=True: (_render(text, utt, prefix), (prefix, prefix + len(utt))),
         )
 
@@ -423,7 +437,8 @@ class TestAuditGtOffsets:
         )
         _write_jsonl(tmp_path / "toy.jsonl", [dict_])
         monkeypatch.setattr(
-            dg, "render_for_sample",
+            dg,
+            "render_for_sample",
             lambda s, all_tools=True: (_render(text, utt, prefix), (prefix, prefix + len(utt))),
         )
 
@@ -463,7 +478,8 @@ class TestAuditGtOffsets:
         )
         _write_jsonl(tmp_path / "toy.jsonl", [dict_])
         monkeypatch.setattr(
-            dg, "render_for_sample",
+            dg,
+            "render_for_sample",
             lambda s, all_tools=True: (_render(text, utt, prefix), (prefix, prefix + len(utt))),
         )
 
@@ -541,14 +557,28 @@ class TestAnalyzePredictions:
         pred = _pred_record(
             sample_id="a1",
             params={
-                "city": {"source_type": "utterance", "value": "Springfield", "confidence": 0.9, "char_span": [prefix + 8, prefix + 19]},
-                "zip": {"source_type": "utterance", "value": "99999", "confidence": 0.1, "char_span": [prefix + 8, prefix + 13]},
+                "city": {
+                    "source_type": "utterance",
+                    "value": "Springfield",
+                    "confidence": 0.9,
+                    "char_span": [prefix + 8, prefix + 19],
+                },
+                "zip": {
+                    "source_type": "utterance",
+                    "value": "99999",
+                    "confidence": 0.1,
+                    "char_span": [prefix + 8, prefix + 13],
+                },
                 # absent: no record for "note"
             },
         )
         _write_jsonl(tmp_path / "toy.jsonl", [row])
         preds_path = _write_jsonl(tmp_path / "preds.jsonl", [pred])
-        monkeypatch.setattr(dg, "render_for_sample", lambda s, all_tools=True: (_render(text, utt, prefix), (prefix, prefix + len(utt))))
+        monkeypatch.setattr(
+            dg,
+            "render_for_sample",
+            lambda s, all_tools=True: (_render(text, utt, prefix), (prefix, prefix + len(utt))),
+        )
 
         out = dg.analyze_predictions(preds_path, "toy", str(tmp_path))
 
@@ -597,12 +627,21 @@ class TestAnalyzePredictions:
         pred = _pred_record(
             sample_id="a1b",
             params={
-                "city": {"source_type": "utterance", "value": "Springfield", "confidence": 0.9, "char_span": [8, 19]}
+                "city": {
+                    "source_type": "utterance",
+                    "value": "Springfield",
+                    "confidence": 0.9,
+                    "char_span": [8, 19],
+                }
             },
         )
         _write_jsonl(tmp_path / "toy.jsonl", [row])
         preds_path = _write_jsonl(tmp_path / "preds.jsonl", [pred])
-        monkeypatch.setattr(dg, "render_for_sample", lambda s, all_tools=True: (_render(text, utt, prefix), (prefix, prefix + len(utt))))
+        monkeypatch.setattr(
+            dg,
+            "render_for_sample",
+            lambda s, all_tools=True: (_render(text, utt, prefix), (prefix, prefix + len(utt))),
+        )
 
         out = dg.analyze_predictions(preds_path, "toy", str(tmp_path))
 
@@ -635,11 +674,22 @@ class TestAnalyzePredictions:
         )
         pred = _pred_record(
             sample_id="a2",
-            params={"city": {"source_type": "null", "value": None, "confidence": 0.4, "char_span": [0, 1]}},
+            params={
+                "city": {
+                    "source_type": "null",
+                    "value": None,
+                    "confidence": 0.4,
+                    "char_span": [0, 1],
+                }
+            },
         )
         _write_jsonl(tmp_path / "toy.jsonl", [row])
         preds_path = _write_jsonl(tmp_path / "preds.jsonl", [pred])
-        monkeypatch.setattr(dg, "render_for_sample", lambda s, all_tools=True: (_render(text, utt, prefix), (prefix, prefix + len(utt))))
+        monkeypatch.setattr(
+            dg,
+            "render_for_sample",
+            lambda s, all_tools=True: (_render(text, utt, prefix), (prefix, prefix + len(utt))),
+        )
 
         out = dg.analyze_predictions(preds_path, "toy", str(tmp_path))
 
@@ -671,12 +721,21 @@ class TestAnalyzePredictions:
         pred = _pred_record(
             sample_id="a3",
             params={
-                "p": {"source_type": "utterance", "value": "alpha", "confidence": 0.9, "char_span": [prefix + 9, prefix + 14]},
+                "p": {
+                    "source_type": "utterance",
+                    "value": "alpha",
+                    "confidence": 0.9,
+                    "char_span": [prefix + 9, prefix + 14],
+                },
             },
         )
         _write_jsonl(tmp_path / "toy.jsonl", [row])
         preds_path = _write_jsonl(tmp_path / "preds.jsonl", [pred])
-        monkeypatch.setattr(dg, "render_for_sample", lambda s, all_tools=True: (_render(text, utt, prefix), (prefix, prefix + len(utt))))
+        monkeypatch.setattr(
+            dg,
+            "render_for_sample",
+            lambda s, all_tools=True: (_render(text, utt, prefix), (prefix, prefix + len(utt))),
+        )
 
         out = dg.analyze_predictions(preds_path, "toy", str(tmp_path))
 
@@ -685,7 +744,9 @@ class TestAnalyzePredictions:
         assert bands == ["<1.01"] or bands[0] == "<0.02" or True  # only one band present here
         assert dg._bucket_index("<0.02") < dg._bucket_index("<0.1") < dg._bucket_index("<0.75")
 
-    def test_degenerate_repeat_and_first_token_collapse_are_counted(self, tmp_path, monkeypatch) -> None:
+    def test_degenerate_repeat_and_first_token_collapse_are_counted(
+        self, tmp_path, monkeypatch
+    ) -> None:
         utt = "Springfield is where the city is"
         prefix = 5
         text = ("d" * prefix) + utt
@@ -718,13 +779,27 @@ class TestAnalyzePredictions:
         pred = _pred_record(
             sample_id="a4",
             params={
-                "city": {"source_type": "utterance", "value": "Springfield", "confidence": 0.05, "char_span": [prefix, prefix + 11]},
-                "state": {"source_type": "utterance", "value": "Springfield", "confidence": 0.05, "char_span": [prefix, prefix + 11]},
+                "city": {
+                    "source_type": "utterance",
+                    "value": "Springfield",
+                    "confidence": 0.05,
+                    "char_span": [prefix, prefix + 11],
+                },
+                "state": {
+                    "source_type": "utterance",
+                    "value": "Springfield",
+                    "confidence": 0.05,
+                    "char_span": [prefix, prefix + 11],
+                },
             },
         )
         _write_jsonl(tmp_path / "toy.jsonl", [row])
         preds_path = _write_jsonl(tmp_path / "preds.jsonl", [pred])
-        monkeypatch.setattr(dg, "render_for_sample", lambda s, all_tools=True: (_render(text, utt, prefix), (prefix, prefix + len(utt))))
+        monkeypatch.setattr(
+            dg,
+            "render_for_sample",
+            lambda s, all_tools=True: (_render(text, utt, prefix), (prefix, prefix + len(utt))),
+        )
 
         out = dg.analyze_predictions(preds_path, "toy", str(tmp_path))
 
@@ -734,17 +809,23 @@ class TestAnalyzePredictions:
 
     def test_empty_payload_hit_is_surfaced(self, tmp_path, monkeypatch) -> None:
         utt = "hello"
-        row = _sample_dict(sample_id="a5", utterance=utt, param_names=("x",), args={"x": "1"}, targets={})
+        row = _sample_dict(
+            sample_id="a5", utterance=utt, param_names=("x",), args={"x": "1"}, targets={}
+        )
         pred = _pred_record(
             sample_id="a5",
-            params={"x": {"source_type": "missing", "value": None, "confidence": 0.0, "char_span": None}},
+            params={
+                "x": {"source_type": "missing", "value": None, "confidence": 0.0, "char_span": None}
+            },
             payload={},
             payload_partial={},
             missing_optional=["x"],
         )
         _write_jsonl(tmp_path / "toy.jsonl", [row])
         preds_path = _write_jsonl(tmp_path / "preds.jsonl", [pred])
-        monkeypatch.setattr(dg, "render_for_sample", lambda s, all_tools=True: (_render(utt, utt, 0), (0, len(utt))))
+        monkeypatch.setattr(
+            dg, "render_for_sample", lambda s, all_tools=True: (_render(utt, utt, 0), (0, len(utt)))
+        )
 
         out = dg.analyze_predictions(preds_path, "toy", str(tmp_path))
 
@@ -753,11 +834,15 @@ class TestAnalyzePredictions:
 
     def test_multi_call_rows_are_counted_as_excluded(self, tmp_path, monkeypatch) -> None:
         utt = "hello"
-        row = _sample_dict(sample_id="a6", utterance=utt, param_names=("x",), args={"x": "1"}, targets={})
+        row = _sample_dict(
+            sample_id="a6", utterance=utt, param_names=("x",), args={"x": "1"}, targets={}
+        )
         pred = _pred_record(sample_id="a6", params={}, n_gt_calls=2)
         _write_jsonl(tmp_path / "toy.jsonl", [row])
         preds_path = _write_jsonl(tmp_path / "preds.jsonl", [pred])
-        monkeypatch.setattr(dg, "render_for_sample", lambda s, all_tools=True: (_render(utt, utt, 0), (0, len(utt))))
+        monkeypatch.setattr(
+            dg, "render_for_sample", lambda s, all_tools=True: (_render(utt, utt, 0), (0, len(utt)))
+        )
 
         out = dg.analyze_predictions(preds_path, "toy", str(tmp_path))
 
@@ -765,19 +850,27 @@ class TestAnalyzePredictions:
 
     def test_wrong_tool_rows_are_counted(self, tmp_path, monkeypatch) -> None:
         utt = "hello"
-        row = _sample_dict(sample_id="a7", utterance=utt, param_names=("x",), args={"x": "1"}, targets={})
+        row = _sample_dict(
+            sample_id="a7", utterance=utt, param_names=("x",), args={"x": "1"}, targets={}
+        )
         pred = _pred_record(sample_id="a7", params={})
         pred["tool_name"] = "other_tool"
         _write_jsonl(tmp_path / "toy.jsonl", [row])
         preds_path = _write_jsonl(tmp_path / "preds.jsonl", [pred])
-        monkeypatch.setattr(dg, "render_for_sample", lambda s, all_tools=True: (_render(utt, utt, 0), (0, len(utt))))
+        monkeypatch.setattr(
+            dg, "render_for_sample", lambda s, all_tools=True: (_render(utt, utt, 0), (0, len(utt)))
+        )
 
         out = dg.analyze_predictions(preds_path, "toy", str(tmp_path))
 
         assert out["counts"]["wrong_tool_rows"] == 1
 
     def test_unjoinable_record_is_counted_not_dropped_silently(self, tmp_path) -> None:
-        rows = [_sample_dict(sample_id="present", utterance="hi", param_names=("x",), args={"x": "1"}, targets={})]
+        rows = [
+            _sample_dict(
+                sample_id="present", utterance="hi", param_names=("x",), args={"x": "1"}, targets={}
+            )
+        ]
         _write_jsonl(tmp_path / "toy.jsonl", rows)
         preds_path = _write_jsonl(
             tmp_path / "preds.jsonl",
@@ -817,7 +910,9 @@ class TestReportDispatch:
                 "span_stale_rate": 1.0,
                 "utterance_span_valid_rate": 0.0,
                 "drift_hist": {"9": 2},
-                "by_target_type": {"utterance_span": {"valid": 0, "stale_recoverable": 2, "stale_lost": 0}},
+                "by_target_type": {
+                    "utterance_span": {"valid": 0, "stale_recoverable": 2, "stale_lost": 0}
+                },
                 "examples": [],
             }
         )
@@ -848,7 +943,9 @@ class TestReportDispatch:
 
     def test_run_diagnostics_omits_sections_that_did_not_run(self, tmp_path, monkeypatch) -> None:
         _write_jsonl(tmp_path / "toy.jsonl", [])
-        monkeypatch.setattr(dg, "render_for_sample", lambda s, all_tools=True: (_render("t", "t", 0), (0, 1)))
+        monkeypatch.setattr(
+            dg, "render_for_sample", lambda s, all_tools=True: (_render("t", "t", 0), (0, 1))
+        )
 
         out = dg.run_diagnostics("toy", str(tmp_path), preds_path=None)
 

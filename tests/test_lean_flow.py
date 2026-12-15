@@ -9,6 +9,8 @@ import pytest
 import torch
 import torch.nn as nn
 
+from span_template.template import build_input_multi, resolve_utterance_span
+from spancall.data.align import ReverseAligner, tooldef_to_template_tool
 from spancall.data.schema import (
     GroundTruthCall,
     ParameterSchema,
@@ -19,7 +21,6 @@ from spancall.data.schema import (
 )
 from spancall.infer.base import FakeTokenizer
 from spancall.lean.decode import LeanJointDecoder
-from spancall.data.align import ReverseAligner, tooldef_to_template_tool
 from spancall.lean.eval_p1 import (
     EXTRACTABLE_TARGET_TYPES,
     _parity_spans_for_call,
@@ -38,7 +39,6 @@ from spancall.lean.resolver import (
     _absolutize_parity_spans,
     _iter_parity_entries,
 )
-from span_template.template import build_input_multi, resolve_utterance_span
 from spancall.lean.tensorize import (
     PAD_INDEX,
     LeanBatchCollate,
@@ -86,14 +86,18 @@ def test_lean_pointer_head_shape() -> None:
 
 
 def test_lean_pointer_loss() -> None:
-    z = torch.tensor([
-        [[2.0, 0.0, -1.0, -1e4], [0.0, 3.0, 0.0, -1e4]],
-        [[0.0, 0.0, 5.0, -1e4], [-1e4, -1e4, -1e4, -1e4]],
-    ])
-    pos = torch.tensor([
-        [[0, -1], [1, -1]],
-        [[2, -1], [-1, -1]],
-    ])
+    z = torch.tensor(
+        [
+            [[2.0, 0.0, -1.0, -1e4], [0.0, 3.0, 0.0, -1e4]],
+            [[0.0, 0.0, 5.0, -1e4], [-1e4, -1e4, -1e4, -1e4]],
+        ]
+    )
+    pos = torch.tensor(
+        [
+            [[0, -1], [1, -1]],
+            [[2, -1], [-1, -1]],
+        ]
+    )
 
     loss = compute_lean_pointer_loss(z, pos)
     assert loss.shape == (2, 2)
@@ -211,7 +215,9 @@ def test_tensorize_sample_lean() -> None:
         name="get_weather",
         description="Get weather for a city",
         parameters=[
-            ParameterSchema(name="city", description="City name", param_type="string", required=True),
+            ParameterSchema(
+                name="city", description="City name", param_type="string", required=True
+            ),
             ParameterSchema(
                 name="unit",
                 description="Temperature unit",
@@ -280,7 +286,9 @@ def test_lean_resolver_resolution_and_predict_tool() -> None:
         name="get_weather",
         description="Get weather for a city",
         parameters=[
-            ParameterSchema(name="city", description="City name", param_type="string", required=True),
+            ParameterSchema(
+                name="city", description="City name", param_type="string", required=True
+            ),
             ParameterSchema(
                 name="unit",
                 description="Temperature unit",
@@ -294,7 +302,9 @@ def test_lean_resolver_resolution_and_predict_tool() -> None:
         name="get_time",
         description="Get current time in a city",
         parameters=[
-            ParameterSchema(name="city", description="City name", param_type="string", required=True),
+            ParameterSchema(
+                name="city", description="City name", param_type="string", required=True
+            ),
         ],
     )
 
@@ -331,12 +341,16 @@ def _j5_schemas() -> tuple:
     weather = ToolDefinition(
         name="get_weather",
         description="Get weather for a city",
-        parameters=[ParameterSchema(name="city", description="City", param_type="string", required=True)],
+        parameters=[
+            ParameterSchema(name="city", description="City", param_type="string", required=True)
+        ],
     )
     hotel = ToolDefinition(
         name="book_hotel",
         description="Book a hotel in a city",
-        parameters=[ParameterSchema(name="city", description="City", param_type="string", required=True)],
+        parameters=[
+            ParameterSchema(name="city", description="City", param_type="string", required=True)
+        ],
     )
     return weather, hotel
 
@@ -485,6 +499,7 @@ def test_lean_trainer_load_rows_filters_empty_abstain(tmp_path) -> None:
 # Retrieval-first contract: supervision audit + groundable-only eval
 # --------------------------------------------------------------------------- #
 
+
 def _weather_schema(*params: ParameterSchema) -> ToolDefinition:
     return ToolDefinition(
         name="get_weather",
@@ -503,7 +518,9 @@ def test_tensorize_classifies_unresolved_target_drop() -> None:
     mb = CandidateMaskBuilder(max_seq_len=512, max_span_width=16)
     schema = _weather_schema(
         ParameterSchema(name="city", description="City name", param_type="string", required=True),
-        ParameterSchema(name="advice", description="Free-form advice", param_type="string", required=True),
+        ParameterSchema(
+            name="advice", description="Free-form advice", param_type="string", required=True
+        ),
     )
     sample = UnifiedSample(
         sample_id="s-unresolved",
@@ -511,18 +528,24 @@ def test_tensorize_classifies_unresolved_target_drop() -> None:
         utterance="weather in Tokyo",
         tools=[schema],
         ground_truth_calls=[
-            GroundTruthCall(tool_name="get_weather", arguments={"city": "Tokyo", "advice": "bring an umbrella"})
+            GroundTruthCall(
+                tool_name="get_weather", arguments={"city": "Tokyo", "advice": "bring an umbrella"}
+            )
         ],
         current_time_iso="2026-11-09",
         stratum=Stratum.F,
         target_spans={
-            "city": [SpanTarget(param_name="city", target_type="utterance_span", canonical_value="Tokyo")],
+            "city": [
+                SpanTarget(param_name="city", target_type="utterance_span", canonical_value="Tokyo")
+            ],
             "advice": [SpanTarget(param_name="advice", target_type="unresolved")],
         },
     )
 
     stats: dict = {}
-    row = tensorize_sample_lean(sample, tok, mb, max_seq_len=512, pack_multi_tools=True, stats=stats)
+    row = tensorize_sample_lean(
+        sample, tok, mb, max_seq_len=512, pack_multi_tools=True, stats=stats
+    )
     assert row is not None
     # city still supervised; advice dropped with the *expected* reason.
     assert (row["pos_indices"][0] >= 0).any()
@@ -540,7 +563,9 @@ def test_tensorize_flags_match_missed_for_extractable_target() -> None:
     mb = CandidateMaskBuilder(max_seq_len=512, max_span_width=16)
     schema = _weather_schema(
         ParameterSchema(name="city", description="City name", param_type="string", required=True),
-        ParameterSchema(name="secret", description="Hidden token", param_type="string", required=True),
+        ParameterSchema(
+            name="secret", description="Hidden token", param_type="string", required=True
+        ),
     )
     sample = UnifiedSample(
         sample_id="s-missed",
@@ -548,19 +573,31 @@ def test_tensorize_flags_match_missed_for_extractable_target() -> None:
         utterance="weather in Tokyo",
         tools=[schema],
         ground_truth_calls=[
-            GroundTruthCall(tool_name="get_weather", arguments={"city": "Tokyo", "secret": "ZZZ-not-present"})
+            GroundTruthCall(
+                tool_name="get_weather", arguments={"city": "Tokyo", "secret": "ZZZ-not-present"}
+            )
         ],
         current_time_iso="2026-11-09",
         stratum=Stratum.F,
         target_spans={
-            "city": [SpanTarget(param_name="city", target_type="utterance_span", canonical_value="Tokyo")],
+            "city": [
+                SpanTarget(param_name="city", target_type="utterance_span", canonical_value="Tokyo")
+            ],
             # extractable in *type*, but absent from the context -> matcher miss
-            "secret": [SpanTarget(param_name="secret", target_type="utterance_span", canonical_value="ZZZ-not-present")],
+            "secret": [
+                SpanTarget(
+                    param_name="secret",
+                    target_type="utterance_span",
+                    canonical_value="ZZZ-not-present",
+                )
+            ],
         },
     )
 
     stats: dict = {}
-    row = tensorize_sample_lean(sample, tok, mb, max_seq_len=512, pack_multi_tools=True, stats=stats)
+    row = tensorize_sample_lean(
+        sample, tok, mb, max_seq_len=512, pack_multi_tools=True, stats=stats
+    )
     assert stats["param_drop_reasons"] == {"match_missed": 1}
     assert row["_param_drop_reasons"] == ["match_missed"]
 
@@ -586,13 +623,17 @@ def test_tensorize_required_param_without_gt_is_not_match_missed() -> None:
         current_time_iso="2026-11-09",
         stratum=Stratum.F,
         target_spans={
-            "city": [SpanTarget(param_name="city", target_type="utterance_span", canonical_value="Tokyo")],
+            "city": [
+                SpanTarget(param_name="city", target_type="utterance_span", canonical_value="Tokyo")
+            ],
             # no target for "note" and no GT arg -> benign absence
         },
     )
 
     stats: dict = {}
-    row = tensorize_sample_lean(sample, tok, mb, max_seq_len=512, pack_multi_tools=True, stats=stats)
+    row = tensorize_sample_lean(
+        sample, tok, mb, max_seq_len=512, pack_multi_tools=True, stats=stats
+    )
     assert row is not None
     assert stats["param_drop_reasons"] == {"absent_from_gt": 1}
 
@@ -628,7 +669,9 @@ def test_tensorize_fallback_rescue_is_not_recorded_as_a_drop() -> None:
     )
 
     stats: dict = {}
-    row = tensorize_sample_lean(sample, tok, mb, max_seq_len=512, pack_multi_tools=True, stats=stats)
+    row = tensorize_sample_lean(
+        sample, tok, mb, max_seq_len=512, pack_multi_tools=True, stats=stats
+    )
     assert row is not None
     # The param is supervised -> no drop recorded.
     assert (row["pos_indices"][0] >= 0).any()
@@ -655,14 +698,18 @@ def test_tensorize_null_rescue_is_not_recorded_as_a_drop() -> None:
         current_time_iso="2026-11-09",
         stratum=Stratum.F,
         target_spans={
-            "city": [SpanTarget(param_name="city", target_type="utterance_span", canonical_value="Tokyo")],
+            "city": [
+                SpanTarget(param_name="city", target_type="utterance_span", canonical_value="Tokyo")
+            ],
             # "unit" has neither a target nor a GT arg -> absent_from_gt, then
             # rescued into the deterministic <|null|> slot because optional.
         },
     )
 
     stats: dict = {}
-    row = tensorize_sample_lean(sample, tok, mb, max_seq_len=512, pack_multi_tools=True, stats=stats)
+    row = tensorize_sample_lean(
+        sample, tok, mb, max_seq_len=512, pack_multi_tools=True, stats=stats
+    )
     assert row is not None
     assert all((p >= 0).any() for p in row["pos_indices"])
     assert stats.get("param_drop_reasons", {}) == {}
@@ -692,13 +739,17 @@ def test_tensorize_unresolved_only_call_has_no_supervision_bug() -> None:
         current_time_iso="2026-11-09",
         stratum=Stratum.F,
         target_spans={
-            "city": [SpanTarget(param_name="city", target_type="utterance_span", canonical_value="Tokyo")],
+            "city": [
+                SpanTarget(param_name="city", target_type="utterance_span", canonical_value="Tokyo")
+            ],
             "unit": [SpanTarget(param_name="unit", target_type="null_ctx")],
         },
     )
 
     stats: dict = {}
-    row = tensorize_sample_lean(sample, tok, mb, max_seq_len=512, pack_multi_tools=True, stats=stats)
+    row = tensorize_sample_lean(
+        sample, tok, mb, max_seq_len=512, pack_multi_tools=True, stats=stats
+    )
     assert row is not None
     assert stats.get("param_drop_reasons", {}) == {}
     assert "_param_drop_reasons" not in row
@@ -719,11 +770,15 @@ def test_tensorize_null_target_uses_single_deterministic_slot() -> None:
         source_dataset="test",
         utterance="weather in Tokyo",
         tools=[schema],
-        ground_truth_calls=[GroundTruthCall(tool_name="get_weather", arguments={"city": "Tokyo", "unit": None})],
+        ground_truth_calls=[
+            GroundTruthCall(tool_name="get_weather", arguments={"city": "Tokyo", "unit": None})
+        ],
         current_time_iso="2026-11-09",
         stratum=Stratum.F,
         target_spans={
-            "city": [SpanTarget(param_name="city", target_type="utterance_span", canonical_value="Tokyo")],
+            "city": [
+                SpanTarget(param_name="city", target_type="utterance_span", canonical_value="Tokyo")
+            ],
             "unit": [SpanTarget(param_name="unit", target_type="null_ctx")],
         },
     )
@@ -744,9 +799,13 @@ def test_param_is_groundable_uses_extractable_target_types() -> None:
         source_dataset="test",
         utterance="weather in Tokyo",
         tools=[schema],
-        ground_truth_calls=[GroundTruthCall(tool_name="get_weather", arguments={"city": "Tokyo", "advice": "x"})],
+        ground_truth_calls=[
+            GroundTruthCall(tool_name="get_weather", arguments={"city": "Tokyo", "advice": "x"})
+        ],
         target_spans={
-            "city": [SpanTarget(param_name="city", target_type="utterance_span", canonical_value="Tokyo")],
+            "city": [
+                SpanTarget(param_name="city", target_type="utterance_span", canonical_value="Tokyo")
+            ],
             "advice": [SpanTarget(param_name="advice", target_type="unresolved")],
         },
     )
@@ -791,8 +850,9 @@ class _RenderTStubResolver(_StubResolver):
     at a fabricated T=1 -- that distinction is what the assertions below check.
     """
 
-    def __init__(self, scripted: dict, render_T: int = 1,
-                 recent_budget_effective: int = 2048) -> None:
+    def __init__(
+        self, scripted: dict, render_T: int = 1, recent_budget_effective: int = 2048
+    ) -> None:
         super().__init__(scripted)
         self.render_T = render_T
         self.recent_budget_effective = recent_budget_effective
@@ -833,6 +893,7 @@ class _ParityStubResolver(_StubResolver):
 def _parity_split(tmp_path) -> str:
     """Write a one-row split whose `city` GT span is extractable."""
     import json
+
     record = {
         "sample_id": "p1",
         "source_dataset": "test",
@@ -842,23 +903,28 @@ def _parity_split(tmp_path) -> str:
                 "name": "get_weather",
                 "description": "Get weather",
                 "parameters": [
-                    {"name": "city", "description": "City", "param_type": "string", "required": True},
+                    {
+                        "name": "city",
+                        "description": "City",
+                        "param_type": "string",
+                        "required": True,
+                    },
                 ],
             }
         ],
-        "ground_truth_calls": [
-            {"tool_name": "get_weather", "arguments": {"city": "Tokyo"}}
-        ],
+        "ground_truth_calls": [{"tool_name": "get_weather", "arguments": {"city": "Tokyo"}}],
         "current_time_iso": "2026-11-09",
         "stratum": "F",
         "target_spans": {
-            "city": [{
-                "param_name": "city",
-                "target_type": "utterance_span",
-                "canonical_value": "Tokyo",
-                "char_start": 11,
-                "char_end": 16,
-            }],
+            "city": [
+                {
+                    "param_name": "city",
+                    "target_type": "utterance_span",
+                    "canonical_value": "Tokyo",
+                    "char_start": 11,
+                    "char_end": 16,
+                }
+            ],
         },
     }
     with open(tmp_path / "parity_split.jsonl", "w", encoding="utf-8") as fh:
@@ -878,7 +944,11 @@ def test_eval_part1_runs_both_parity_arms(tmp_path) -> None:
 
     diag = _ParityStubResolver({"city": "Tokyo"})
     m_diag = eval_param_extraction_lean(
-        split, resolver=diag, data_dir=str(tmp_path), limit=10, max_param_gap_report=5,
+        split,
+        resolver=diag,
+        data_dir=str(tmp_path),
+        limit=10,
+        max_param_gap_report=5,
     )
     assert diag.seen, "resolver was never called"
     assert diag.seen[0].get("parity_spans"), "T1 spans must be measured by default"
@@ -887,8 +957,12 @@ def test_eval_part1_runs_both_parity_arms(tmp_path) -> None:
 
     fix = _ParityStubResolver({"city": "Tokyo"})
     m_fix = eval_param_extraction_lean(
-        split, resolver=fix, data_dir=str(tmp_path), limit=10,
-        max_param_gap_report=5, protect_parity_spans=True,
+        split,
+        resolver=fix,
+        data_dir=str(tmp_path),
+        limit=10,
+        max_param_gap_report=5,
+        protect_parity_spans=True,
     )
     assert fix.seen, "resolver was never called"
     # Protection implies measurement: the same spans are handed over AND
@@ -975,7 +1049,9 @@ def test_parity_rel_pair_hits_when_the_serve_render_shifts_the_utterance() -> No
 
     # SAME stored pair, but the resolver now serves the two-tool render.
     stale = resolver.try_resolve(
-        weather, utterance=utterance, context_schemas=[weather, forecast],
+        weather,
+        utterance=utterance,
+        context_schemas=[weather, forecast],
         parity_spans={"city": [single]},
     )
     assert stale.features["parity_hit"] == 0, (
@@ -986,7 +1062,9 @@ def test_parity_rel_pair_hits_when_the_serve_render_shifts_the_utterance() -> No
 
     # The fix: address the utterance, not the prompt.
     fixed = resolver.try_resolve(
-        weather, utterance=utterance, context_schemas=[weather, forecast],
+        weather,
+        utterance=utterance,
+        context_schemas=[weather, forecast],
         parity_spans={"city": [(11, 16, "Tokyo")]},
     )
     assert fixed.features["parity_checked"] == 1
@@ -1038,7 +1116,9 @@ def test_parity_unresolvable_rel_pair_is_counted_as_a_miss() -> None:
     }
     for label, spans in cases.items():
         res = resolver.try_resolve(
-            weather, utterance="weather in Tokyo", context_schemas=[weather, forecast],
+            weather,
+            utterance="weather in Tokyo",
+            context_schemas=[weather, forecast],
             parity_spans={"city": spans},
         )
         feats = res.features
@@ -1050,7 +1130,9 @@ def test_parity_unresolvable_rel_pair_is_counted_as_a_miss() -> None:
     # Denominator stays MASK-GATED: a GT param absent from the schema has no
     # candidate set, so counting it would inflate the defect with unmeasurable rows.
     res = resolver.try_resolve(
-        weather, utterance="weather in Tokyo", parity_spans={"not_a_param": [(11, 16, "Tokyo")]},
+        weather,
+        utterance="weather in Tokyo",
+        parity_spans={"not_a_param": [(11, 16, "Tokyo")]},
     )
     assert res.features["parity_checked"] == 0
 
@@ -1074,46 +1156,65 @@ def test_eval_p1_emits_rel_pairs_for_modern_targets_and_legacy_pairs_otherwise()
         "sample_id": "p1_emit",
         "source_dataset": "test",
         "utterance": "weather in Tokyo",
-        "tools": [{
-            "name": "get_weather",
-            "description": "Get weather",
-            "parameters": [
-                {"name": "city", "description": "City", "param_type": "string", "required": True},
-            ],
-        }],
+        "tools": [
+            {
+                "name": "get_weather",
+                "description": "Get weather",
+                "parameters": [
+                    {
+                        "name": "city",
+                        "description": "City",
+                        "param_type": "string",
+                        "required": True,
+                    },
+                ],
+            }
+        ],
         "ground_truth_calls": [{"tool_name": "get_weather", "arguments": {"city": "Tokyo"}}],
         "current_time_iso": "2026-11-09",
         "stratum": "F",
     }
 
-    modern = UnifiedSample.from_dict({
-        **base,
-        "target_spans": {"city": [{
-            "param_name": "city",
-            "target_type": "utterance_span",
-            "canonical_value": "Tokyo",
-            "char_start": 372,
-            "char_end": 377,
-            "utt_rel_start": 11,
-            "utt_rel_end": 16,
-        }]},
-    })
+    modern = UnifiedSample.from_dict(
+        {
+            **base,
+            "target_spans": {
+                "city": [
+                    {
+                        "param_name": "city",
+                        "target_type": "utterance_span",
+                        "canonical_value": "Tokyo",
+                        "char_start": 372,
+                        "char_end": 377,
+                        "utt_rel_start": 11,
+                        "utt_rel_end": 16,
+                    }
+                ]
+            },
+        }
+    )
     spans = _parity_spans_for_call(modern, 0)["city"]
     assert spans == [(11, 16, "Tokyo")], (
         "a target carrying utt_rel_* must be emitted as a rel triple, not as the "
         "stored absolute pair"
     )
 
-    legacy = UnifiedSample.from_dict({
-        **base,
-        "target_spans": {"city": [{
-            "param_name": "city",
-            "target_type": "utterance_span",
-            "canonical_value": "Tokyo",
-            "char_start": 11,
-            "char_end": 16,
-        }]},
-    })
+    legacy = UnifiedSample.from_dict(
+        {
+            **base,
+            "target_spans": {
+                "city": [
+                    {
+                        "param_name": "city",
+                        "target_type": "utterance_span",
+                        "canonical_value": "Tokyo",
+                        "char_start": 11,
+                        "char_end": 16,
+                    }
+                ]
+            },
+        }
+    )
     assert _parity_spans_for_call(legacy, 0)["city"] == [(11, 16)], (
         "a legacy target must still be emitted (as an absolute pair) so the row is "
         "counted rather than silently dropped"
@@ -1143,7 +1244,10 @@ def test_parity_protection_actually_rescues_a_truncated_gt_span() -> None:
 
     for cap in (2, 5):
         diag = _p1_resolver(max_cands=cap, candidate_pack_fill="head").try_resolve(
-            weather, utterance=utterance, parity_spans=spans, protect_parity_spans=False,
+            weather,
+            utterance=utterance,
+            parity_spans=spans,
+            protect_parity_spans=False,
         )
         assert not str(diag.error_reason or "").startswith("render_or_encode_error")
         assert diag.features["parity_checked"] == 1
@@ -1153,7 +1257,10 @@ def test_parity_protection_actually_rescues_a_truncated_gt_span() -> None:
         )
 
         fix = _p1_resolver(max_cands=cap, candidate_pack_fill="head").try_resolve(
-            weather, utterance=utterance, parity_spans=spans, protect_parity_spans=True,
+            weather,
+            utterance=utterance,
+            parity_spans=spans,
+            protect_parity_spans=True,
         )
         # The T2 arm used to die here with a swallowed "'_RowCtx' object has no
         # attribute 'snap_char_range'" and surface as ``render_or_encode_error``.
@@ -1181,11 +1288,11 @@ def test_parity_absolutizer_accepts_both_address_forms() -> None:
         out,
         {
             "city": [
-                (11, 16, "Tokyo"),                                  # rel -> resolved
-                {"utt_rel_start": 11, "utt_rel_end": 16},           # dict rel
-                {"char_start": 0, "char_end": 3},                   # dict abs
+                (11, 16, "Tokyo"),  # rel -> resolved
+                {"utt_rel_start": 11, "utt_rel_end": 16},  # dict rel
+                {"char_start": 0, "char_end": 3},  # dict abs
             ],
-            "other": [(11, 16, "Nope")],                            # bad expect
+            "other": [(11, 16, "Nope")],  # bad expect
         },
     )
     assert counters["rel_resolved"] == 2
@@ -1204,9 +1311,11 @@ def test_eval_param_extraction_scores_groundable_params_only(tmp_path) -> None:
     blended `recall_all` drops to 0.5, and the refusal is booked as
     `refused_unextractable` (NOT as a fast-path miss).
     """
-    schema = _weather_schema(
+    _weather_schema(
         ParameterSchema(name="city", description="City name", param_type="string", required=True),
-        ParameterSchema(name="advice", description="Free-form advice", param_type="string", required=True),
+        ParameterSchema(
+            name="advice", description="Free-form advice", param_type="string", required=True
+        ),
     )
     record = {
         "sample_id": "e1",
@@ -1217,22 +1326,38 @@ def test_eval_param_extraction_scores_groundable_params_only(tmp_path) -> None:
                 "name": "get_weather",
                 "description": "Get weather",
                 "parameters": [
-                    {"name": "city", "description": "City", "param_type": "string", "required": True},
-                    {"name": "advice", "description": "Advice", "param_type": "string", "required": True},
+                    {
+                        "name": "city",
+                        "description": "City",
+                        "param_type": "string",
+                        "required": True,
+                    },
+                    {
+                        "name": "advice",
+                        "description": "Advice",
+                        "param_type": "string",
+                        "required": True,
+                    },
                 ],
             }
         ],
         "ground_truth_calls": [
-            {"tool_name": "get_weather", "arguments": {"city": "Tokyo", "advice": "bring an umbrella"}}
+            {
+                "tool_name": "get_weather",
+                "arguments": {"city": "Tokyo", "advice": "bring an umbrella"},
+            }
         ],
         "current_time_iso": "2026-11-09",
         "stratum": "F",
         "target_spans": {
-            "city": [{"param_name": "city", "target_type": "utterance_span", "canonical_value": "Tokyo"}],
+            "city": [
+                {"param_name": "city", "target_type": "utterance_span", "canonical_value": "Tokyo"}
+            ],
             "advice": [{"param_name": "advice", "target_type": "unresolved"}],
         },
     }
     import json
+
     with open(tmp_path / "eval_split.jsonl", "w", encoding="utf-8") as fh:
         fh.write(json.dumps(record) + "\n")
 
@@ -1280,8 +1405,11 @@ def test_eval_part1_reports_render_T_telemetry(tmp_path) -> None:
     """
     record = _weather_record(
         {"city": "Tokyo"},
-        {"city": [{"param_name": "city", "target_type": "utterance_span",
-                   "canonical_value": "Tokyo"}]},
+        {
+            "city": [
+                {"param_name": "city", "target_type": "utterance_span", "canonical_value": "Tokyo"}
+            ]
+        },
         sample_id="r-t",
     )
     split = _write_split(tmp_path, [record, dict(record, sample_id="r-t2")])
@@ -1322,6 +1450,7 @@ def test_eval_part1_render_T_is_na_when_the_resolver_cannot_report(tmp_path) -> 
 
 def _write_split(tmp_path, records, name="eval_split"):
     import json
+
     with open(tmp_path / f"{name}.jsonl", "w", encoding="utf-8") as fh:
         for rec in records:
             fh.write(json.dumps(rec) + "\n")
@@ -1338,8 +1467,18 @@ def _weather_record(arguments, target_spans, sample_id="r", stratum="F"):
                 "name": "get_weather",
                 "description": "Get weather",
                 "parameters": [
-                    {"name": "city", "description": "City", "param_type": "string", "required": True},
-                    {"name": "unit", "description": "Unit", "param_type": "string?null", "required": False},
+                    {
+                        "name": "city",
+                        "description": "City",
+                        "param_type": "string",
+                        "required": True,
+                    },
+                    {
+                        "name": "unit",
+                        "description": "Unit",
+                        "param_type": "string?null",
+                        "required": False,
+                    },
                 ],
             }
         ],
@@ -1356,15 +1495,24 @@ def test_eval_counts_explicit_null_gt_param_as_groundable(tmp_path) -> None:
     Before the fix, `unit=None` was filtered out of the GT universe, so
     coverage was 0.5 and a null-only call could never be "fully extractable".
     """
-    name = _write_split(tmp_path, [
-        _weather_record(
-            {"city": "Tokyo", "unit": None},
-            {
-                "city": [{"param_name": "city", "target_type": "utterance_span", "canonical_value": "Tokyo"}],
-                "unit": [{"param_name": "unit", "target_type": "null_ctx"}],
-            },
-        )
-    ])
+    name = _write_split(
+        tmp_path,
+        [
+            _weather_record(
+                {"city": "Tokyo", "unit": None},
+                {
+                    "city": [
+                        {
+                            "param_name": "city",
+                            "target_type": "utterance_span",
+                            "canonical_value": "Tokyo",
+                        }
+                    ],
+                    "unit": [{"param_name": "unit", "target_type": "null_ctx"}],
+                },
+            )
+        ],
+    )
 
     class _NullResolver:
         def try_resolve(self, tool, utterance, recent_context=None, now=None):
@@ -1399,21 +1547,32 @@ def test_eval_counts_null_param_false_positive_as_pointer_wrong(tmp_path) -> Non
     Previously the param was absent from the GT universe, so the FP silently
     vanished from `pointer_wrong` while still hurting precision.
     """
-    name = _write_split(tmp_path, [
-        _weather_record(
-            {"city": "Tokyo", "unit": None},
-            {
-                "city": [{"param_name": "city", "target_type": "utterance_span", "canonical_value": "Tokyo"}],
-                "unit": [{"param_name": "unit", "target_type": "null_ctx"}],
-            },
-        )
-    ])
+    name = _write_split(
+        tmp_path,
+        [
+            _weather_record(
+                {"city": "Tokyo", "unit": None},
+                {
+                    "city": [
+                        {
+                            "param_name": "city",
+                            "target_type": "utterance_span",
+                            "canonical_value": "Tokyo",
+                        }
+                    ],
+                    "unit": [{"param_name": "unit", "target_type": "null_ctx"}],
+                },
+            )
+        ],
+    )
 
     class _BadResolver:
         def try_resolve(self, tool, utterance, recent_context=None, now=None):
             params = {
                 "city": _StubResolution(value="Tokyo", confidence=0.9, source_type="utterance"),
-                "unit": _StubResolution(value="fahrenheit", confidence=0.9, source_type="utterance"),
+                "unit": _StubResolution(
+                    value="fahrenheit", confidence=0.9, source_type="utterance"
+                ),
             }
             return _StubResolveResult(
                 parameters=params,
@@ -1435,16 +1594,30 @@ def test_eval_counts_null_param_false_positive_as_pointer_wrong(tmp_path) -> Non
 def test_eval_reports_nan_precision_when_nothing_predicted(tmp_path) -> None:
     """S1 regression: zero predictions must be `n/a`, not a fake precision of 1.0."""
     import math
-    name = _write_split(tmp_path, [
-        _weather_record(
-            {"city": "Tokyo"},
-            {"city": [{"param_name": "city", "target_type": "utterance_span", "canonical_value": "Tokyo"}]},
-        )
-    ])
+
+    name = _write_split(
+        tmp_path,
+        [
+            _weather_record(
+                {"city": "Tokyo"},
+                {
+                    "city": [
+                        {
+                            "param_name": "city",
+                            "target_type": "utterance_span",
+                            "canonical_value": "Tokyo",
+                        }
+                    ]
+                },
+            )
+        ],
+    )
 
     class _RefusingResolver:
         def try_resolve(self, tool, utterance, recent_context=None, now=None):
-            return _StubResolveResult(parameters={}, payload_partial={}, hit=False, tool_name="get_weather")
+            return _StubResolveResult(
+                parameters={}, payload_partial={}, hit=False, tool_name="get_weather"
+            )
 
     metrics = eval_param_extraction_lean(
         name, resolver=_RefusingResolver(), data_dir=str(tmp_path), limit=10, max_param_gap_report=5
@@ -1457,19 +1630,35 @@ def test_eval_reports_nan_precision_when_nothing_predicted(tmp_path) -> None:
 
 def test_eval_e3_tripwire_flags_stratum_f_aligner_drift(tmp_path) -> None:
     """E3 regression: a Stratum-F GT arg with no extractable target is drift."""
-    name = _write_split(tmp_path, [
-        _weather_record(
-            {"city": "Tokyo", "unit": None},
-            {"city": [{"param_name": "city", "target_type": "utterance_span", "canonical_value": "Tokyo"}]},
-            sample_id="drift-1",
-        )
-    ])
+    name = _write_split(
+        tmp_path,
+        [
+            _weather_record(
+                {"city": "Tokyo", "unit": None},
+                {
+                    "city": [
+                        {
+                            "param_name": "city",
+                            "target_type": "utterance_span",
+                            "canonical_value": "Tokyo",
+                        }
+                    ]
+                },
+                sample_id="drift-1",
+            )
+        ],
+    )
 
     class _OkResolver:
         def try_resolve(self, tool, utterance, recent_context=None, now=None):
-            params = {"city": _StubResolution(value="Tokyo", confidence=0.9, source_type="utterance")}
+            params = {
+                "city": _StubResolution(value="Tokyo", confidence=0.9, source_type="utterance")
+            }
             return _StubResolveResult(
-                parameters=params, payload_partial={"city": "Tokyo"}, hit=True, tool_name="get_weather"
+                parameters=params,
+                payload_partial={"city": "Tokyo"},
+                hit=True,
+                tool_name="get_weather",
             )
 
     metrics = eval_param_extraction_lean(
@@ -1494,7 +1683,9 @@ def test_e3_aligner_violation_accepts_clean_and_unresolved_cases() -> None:
             GroundTruthCall(tool_name="get_weather", arguments={"city": "Tokyo", "advice": "x"})
         ],
         target_spans={
-            "city": [SpanTarget(param_name="city", target_type="utterance_span", canonical_value="Tokyo")],
+            "city": [
+                SpanTarget(param_name="city", target_type="utterance_span", canonical_value="Tokyo")
+            ],
             "advice": [SpanTarget(param_name="advice", target_type="unresolved")],
         },
     )
@@ -1518,12 +1709,15 @@ def test_eval_raises_for_missing_split(tmp_path) -> None:
 # H1 vacuity fix: distractor candidate packing, -1 padding, masked tool_acc
 # --------------------------------------------------------------------------- #
 
+
 def _schema(name: str, params: int = 1) -> ToolDefinition:
     return ToolDefinition(
         name=name,
         description=f"{name} tool",
         parameters=[
-            ParameterSchema(name=f"p{i}", description=f"param {i}", param_type="string", required=False)
+            ParameterSchema(
+                name=f"p{i}", description=f"param {i}", param_type="string", required=False
+            )
             for i in range(params)
         ],
     )
@@ -1538,8 +1732,13 @@ def test_tool_pool_never_truncates_native_tools() -> None:
     been allowed to choose between.
     """
     gt = _schema("pick_one", params=1)
-    natives = [_schema("get_weather"), _schema("get_time"), _schema("send_email"),
-               _schema("search_web"), _schema("book_table")]
+    natives = [
+        _schema("get_weather"),
+        _schema("get_time"),
+        _schema("send_email"),
+        _schema("search_web"),
+        _schema("book_table"),
+    ]
     pool = ToolPool([gt, *natives, _schema("distractor_a")], seed=17)
     sample = UnifiedSample(
         sample_id="native-5",
@@ -1553,9 +1752,7 @@ def test_tool_pool_never_truncates_native_tools() -> None:
     cands, gt_idx = pool.candidates_for(sample, gt, pack_tools=3)
     names = {c.name for c in cands}
     for t in [gt, *natives]:
-        assert t.name in names, (
-            f"native tool {t.name!r} was truncated; pack_tools must never cap"
-        )
+        assert t.name in names, f"native tool {t.name!r} was truncated; pack_tools must never cap"
     assert len(cands) == 6, f"expected all 6 offered tools, got {len(cands)}: {sorted(names)}"
     assert cands[gt_idx].name == "pick_one", "GT must survive and be indexable"
 
@@ -1603,8 +1800,15 @@ def test_tensorize_counts_truncation_loudly() -> None:
     )
     stats: dict = {}
     row = tensorize_sample_lean(
-        sample, tok, mb, max_seq_len=2048, tool_pool=pool, pack_tools=20,
-        max_tools=4, stats=stats, jitter=False,
+        sample,
+        tok,
+        mb,
+        max_seq_len=2048,
+        tool_pool=pool,
+        pack_tools=20,
+        max_tools=4,
+        stats=stats,
+        jitter=False,
     )
     assert row is not None
     assert stats.get("tool_truncated_rows", 0) == 1, (
@@ -1697,8 +1901,14 @@ def test_tensorize_emits_multi_candidate_tool_targets() -> None:
         stratum=Stratum.F,
     )
     row = tensorize_sample_lean(
-        sample, tok, mb, max_seq_len=1024, pack_multi_tools=True,
-        tool_pool=pool, pack_tools=3, jitter=False,
+        sample,
+        tok,
+        mb,
+        max_seq_len=1024,
+        pack_multi_tools=True,
+        tool_pool=pool,
+        pack_tools=3,
+        jitter=False,
     )
     assert row is not None
     n_cands = int(row["_n_tool_candidates"])
@@ -1794,6 +2004,7 @@ def test_trainer_tool_acc_is_masked_and_persisted() -> None:
 # C2 / C1 / S5 regressions found in review
 # --------------------------------------------------------------------------- #
 
+
 def test_snap_token_range_returns_none_on_miss() -> None:
     """A range past the last token overlaps nothing => None (not a silent 0)."""
     offsets = [(0, 3), (3, 6), (6, 9)]
@@ -1849,8 +2060,14 @@ def test_tensorize_drops_row_when_gt_tool_anchor_cannot_snap(monkeypatch) -> Non
         stratum=Stratum.F,
     )
     row = tensorize_sample_lean(
-        sample, tok, mb, max_seq_len=1024, pack_multi_tools=True,
-        tool_pool=pool, pack_tools=3, jitter=False,
+        sample,
+        tok,
+        mb,
+        max_seq_len=1024,
+        pack_multi_tools=True,
+        tool_pool=pool,
+        pack_tools=3,
+        jitter=False,
     )
     assert row is None, (
         "a row whose GT tool anchor cannot snap must be dropped; keeping it "
@@ -1890,8 +2107,15 @@ def test_tensorize_encodes_unsnapped_distractor_as_pad_index(monkeypatch) -> Non
     )
     stats: dict = {}
     row = tensorize_sample_lean(
-        sample, tok, mb, max_seq_len=1024, pack_multi_tools=True,
-        tool_pool=pool, pack_tools=3, stats=stats, jitter=False,
+        sample,
+        tok,
+        mb,
+        max_seq_len=1024,
+        pack_multi_tools=True,
+        tool_pool=pool,
+        pack_tools=3,
+        stats=stats,
+        jitter=False,
     )
     if row is None:
         # The dead slot happened to be the GT: dropping is the correct policy.
@@ -1929,14 +2153,17 @@ def test_tensorize_max_pos_populates_multiple_positive_slots() -> None:
         source_dataset="test",
         utterance=utterance,
         tools=[gt],
-        ground_truth_calls=[
-            GroundTruthCall(tool_name="move_item", arguments={"p0": "Tokyo"})
-        ],
+        ground_truth_calls=[GroundTruthCall(tool_name="move_item", arguments={"p0": "Tokyo"})],
         current_time_iso="2026-11-09",
         stratum=Stratum.F,
     )
     row = tensorize_sample_lean(
-        sample, tok, mb, max_seq_len=1024, max_pos=3, pack_multi_tools=True,
+        sample,
+        tok,
+        mb,
+        max_seq_len=1024,
+        max_pos=3,
+        pack_multi_tools=True,
     )
     assert row is not None, "utterance fits in 1024 tokens; row must not be dropped"
 
@@ -1991,9 +2218,7 @@ def test_compute_lean_pointer_loss_weights_every_positive() -> None:
 
     # Multi-positive rows: uniform CE over the positives, finite and >= 0.
     loss_two = float(compute_lean_pointer_loss(logits, two).sum())
-    expected_two = float(
-        torch.logsumexp(logits, -1) - (logits[0, 0, 1] + logits[0, 0, 2]) / 2.0
-    )
+    expected_two = float(torch.logsumexp(logits, -1) - (logits[0, 0, 1] + logits[0, 0, 2]) / 2.0)
     assert abs(loss_two - expected_two) < 1e-6, (
         f"uniform CE expected for multi-positive rows, got {loss_two}"
     )
@@ -2019,24 +2244,36 @@ def test_tensorize_array_param_keeps_all_element_positives() -> None:
         description="d",
         parameters=[
             ParameterSchema(
-                name="tags", description="tags", param_type="array",
-                items_type="string", required=True,
+                name="tags",
+                description="tags",
+                param_type="array",
+                items_type="string",
+                required=True,
             )
         ],
     )
-    sample = ReverseAligner().align(UnifiedSample(
-        sample_id="arr-multipos",
-        source_dataset="test",
-        utterance="tag urgent, legal and finance",
-        tools=[arr],
-        ground_truth_calls=[
-            GroundTruthCall(tool_name="add_tags", arguments={"tags": ["urgent", "legal", "finance"]})
-        ],
-        current_time_iso="2026-11-09",
-        stratum=Stratum.F,
-    ))
+    sample = ReverseAligner().align(
+        UnifiedSample(
+            sample_id="arr-multipos",
+            source_dataset="test",
+            utterance="tag urgent, legal and finance",
+            tools=[arr],
+            ground_truth_calls=[
+                GroundTruthCall(
+                    tool_name="add_tags", arguments={"tags": ["urgent", "legal", "finance"]}
+                )
+            ],
+            current_time_iso="2026-11-09",
+            stratum=Stratum.F,
+        )
+    )
     row = tensorize_sample_lean(
-        sample, tok, mb, max_seq_len=1024, max_pos=1, pack_multi_tools=True,
+        sample,
+        tok,
+        mb,
+        max_seq_len=1024,
+        max_pos=1,
+        pack_multi_tools=True,
     )
     assert row is not None
 
@@ -2056,8 +2293,7 @@ def test_tensorize_array_param_keeps_all_element_positives() -> None:
     pos_spans = [(starts[p], ends[p]) for p in live_pos]
     for t in sample.target_spans["tags"]:
         assert any(abs(s - t.char_start) <= 1 for s, _e in pos_spans), (
-            f"element {t.canonical_value!r} at {t.char_start} missing from "
-            f"positives: {pos_spans}"
+            f"element {t.canonical_value!r} at {t.char_start} missing from positives: {pos_spans}"
         )
     assert len(set(live_pos)) == len(live_pos), f"duplicate positive slots: {pos_row}"
     # ...and the marginal pointer loss consumes the wider row without NaN.
@@ -2145,15 +2381,18 @@ def test_tensorize_capped_candidates_have_no_duplicate_spans() -> None:
         source_dataset="test",
         utterance=utterance,
         tools=[gt],
-        ground_truth_calls=[
-            GroundTruthCall(tool_name="search_docs", arguments={"p0": words[20]})
-        ],
+        ground_truth_calls=[GroundTruthCall(tool_name="search_docs", arguments={"p0": words[20]})],
         current_time_iso="2026-11-09",
         stratum=Stratum.F,
     )
     cap = 48
     row = tensorize_sample_lean(
-        sample, tok, mb, max_seq_len=1024, max_cands=cap, pack_multi_tools=True,
+        sample,
+        tok,
+        mb,
+        max_seq_len=1024,
+        max_cands=cap,
+        pack_multi_tools=True,
     )
     assert row is not None, "utterance fits in 1024 tokens; row must not be dropped"
 
@@ -2252,7 +2491,12 @@ def test_tensorize_jitter_reaches_t1_and_reports_the_draw() -> None:
             stratum=Stratum.F,
         )
         row = tensorize_sample_lean(
-            sample, tok, mb, max_seq_len=2048, tool_pool=pool, pack_tools=4,
+            sample,
+            tok,
+            mb,
+            max_seq_len=2048,
+            tool_pool=pool,
+            pack_tools=4,
             stats=stats,
         )
         if row is not None:
@@ -2288,8 +2532,14 @@ def test_tensorize_without_jitter_renders_exactly_the_floor() -> None:
             stratum=Stratum.F,
         )
         row = tensorize_sample_lean(
-            sample, tok, mb, max_seq_len=2048, tool_pool=pool, pack_tools=4,
-            stats=stats, jitter=False,
+            sample,
+            tok,
+            mb,
+            max_seq_len=2048,
+            tool_pool=pool,
+            pack_tools=4,
+            stats=stats,
+            jitter=False,
         )
         if row is not None:
             counts.add(int(row["_n_tool_candidates"]))
@@ -2326,7 +2576,12 @@ def test_tensorize_records_the_jitter_draw_histogram_on_kept_rows() -> None:
             stratum=Stratum.F,
         )
         row = tensorize_sample_lean(
-            sample, tok, mb, max_seq_len=2048, tool_pool=pool, pack_tools=4,
+            sample,
+            tok,
+            mb,
+            max_seq_len=2048,
+            tool_pool=pool,
+            pack_tools=4,
             stats=stats,
         )
         if row is not None:
@@ -2374,8 +2629,7 @@ def test_tool_pool_reports_name_collisions() -> None:
     assert len(pool) == 2, "names are deduplicated"
     assert pool.n_duplicates == 2
     assert pool.name_collisions == ["dup"], (
-        "only differing definitions are reported as collisions; an identical "
-        "duplicate is harmless"
+        "only differing definitions are reported as collisions; an identical duplicate is harmless"
     )
     assert len(pool.by_name["dup"].parameters) == 1, "first definition wins"
 
@@ -2469,7 +2723,9 @@ def test_lean_resolver_no_param_anchors_abstain() -> None:
         name="test_tool",
         description="Tool with param",
         parameters=[
-            ParameterSchema(name="param1", description="A parameter", param_type="string", required=True),
+            ParameterSchema(
+                name="param1", description="A parameter", param_type="string", required=True
+            ),
         ],
     )
     # Mock _score_parameters returning empty anchors
@@ -2490,12 +2746,16 @@ def _two_schemas_sharing_param() -> tuple:
     a = ToolDefinition(
         name="search_docs",
         description="Search documents",
-        parameters=[ParameterSchema(name="query", description="q", param_type="string", required=True)],
+        parameters=[
+            ParameterSchema(name="query", description="q", param_type="string", required=True)
+        ],
     )
     b = ToolDefinition(
         name="search_email",
         description="Search email",
-        parameters=[ParameterSchema(name="query", description="q", param_type="string", required=True)],
+        parameters=[
+            ParameterSchema(name="query", description="q", param_type="string", required=True)
+        ],
     )
     return a, b
 
@@ -2512,13 +2772,14 @@ def test_resolver_renders_all_context_schemas_but_scores_one() -> None:
     model = LeanSpanCallModel(encoder=encoder, head_dim=16, hidden_dim=32)
     resolver = LeanResolver(model=model, max_seq_len=512)
     assert resolver.supports_context_schemas is True, (
-        "the capability flag must exist so eval can gate on it instead of "
-        "swallowing a TypeError"
+        "the capability flag must exist so eval can gate on it instead of swallowing a TypeError"
     )
 
     a, b = _two_schemas_sharing_param()
     res = resolver.try_resolve(
-        a, utterance="find the doc about Paris", context_schemas=[a, b],
+        a,
+        utterance="find the doc about Paris",
+        context_schemas=[a, b],
     )
     # Scored tool is unchanged: context_schemas only affects the PROMPT.
     assert res.tool_name == "search_docs"
@@ -2651,7 +2912,9 @@ def _sleepy_oracle_results(n_rows: int, per_row_ms: float = 1.0):
     schema = ToolDefinition(
         name="get_weather",
         description="Weather",
-        parameters=[ParameterSchema(name="city", description="", param_type="string", required=True)],
+        parameters=[
+            ParameterSchema(name="city", description="", param_type="string", required=True)
+        ],
     )
     items = [
         {
@@ -2731,20 +2994,23 @@ def test_two_step_latency_attributes_the_step1_forward() -> None:
     resolver = LeanResolver(model=model, max_seq_len=512, resolve_mode="two_step")
     a, b = _two_schemas_sharing_param()
     items = [
-        {"candidate_schemas": [a, b], "utterance": "find the doc about Paris",
-         "recent_context": None, "now": None}
+        {
+            "candidate_schemas": [a, b],
+            "utterance": "find the doc about Paris",
+            "recent_context": None,
+            "now": None,
+        }
     ]
     res = resolver.resolve_candidates_batch(items, batch_size=8, num_workers=1)[0]
     assert float(res.features.get("step1_enc_ms", 0.0) or 0.0) > 0.0, (
         "step 1 recorded no encode time; its forward is still unattributed"
     )
     assert res.features.get("step1_heads_ms") is not None, (
-        "step 1 has no separate head-scoring timer; scoring is still mislabelled "
-        "as encoding"
+        "step 1 has no separate head-scoring timer; scoring is still mislabelled as encoding"
     )
-    assert float(res.latency_ms) == pytest.approx(
-        float(res.features["stage_sum_ms"]), abs=1e-6
-    ), "two-step latency is not the sum of its merged stages"
+    assert float(res.latency_ms) == pytest.approx(float(res.features["stage_sum_ms"]), abs=1e-6), (
+        "two-step latency is not the sum of its merged stages"
+    )
 
 
 def test_tensorize_sanitizes_recent_rows_like_inference() -> None:
@@ -2769,7 +3035,12 @@ def test_tensorize_sanitizes_recent_rows_like_inference() -> None:
     )
     stats: dict = {}
     row = tensorize_sample_lean(
-        sample, tok, mb, max_seq_len=2048, stats=stats, pack_multi_tools=True,
+        sample,
+        tok,
+        mb,
+        max_seq_len=2048,
+        stats=stats,
+        pack_multi_tools=True,
     )
     assert row is not None, "a sanitizable recent row must not drop the sample"
     assert stats.get("n_recent_rows", 0) == 1, (
@@ -2807,7 +3078,12 @@ def test_tensorizer_telemetry_counts_every_T() -> None:
     )
     stats: dict = {}
     row = tensorize_sample_lean(
-        sample, tok, mb, max_seq_len=2048, stats=stats, pack_multi_tools=True,
+        sample,
+        tok,
+        mb,
+        max_seq_len=2048,
+        stats=stats,
+        pack_multi_tools=True,
     )
     assert row is not None
     assert stats.get("render_T_rows", 0) == 1, f"T not recorded: {stats}"
@@ -2863,12 +3139,20 @@ def test_lean_resolver_candidates_multi_template_and_bundle() -> None:
     schema1 = ToolDefinition(
         name="tool1",
         description="Tool 1",
-        parameters=[ParameterSchema(name="city", description="City name", param_type="string", required=True)],
+        parameters=[
+            ParameterSchema(
+                name="city", description="City name", param_type="string", required=True
+            )
+        ],
     )
     schema2 = ToolDefinition(
         name="tool2",
         description="Tool 2",
-        parameters=[ParameterSchema(name="item", description="Item name", param_type="string", required=True)],
+        parameters=[
+            ParameterSchema(
+                name="item", description="Item name", param_type="string", required=True
+            )
+        ],
     )
 
     # try_resolve on single tool renders with build_input_multi
@@ -3076,9 +3360,12 @@ def test_compute_lean_tool_loss_accepts_a_set_of_tools() -> None:
 def test_compute_lean_tool_loss_returns_none_without_supervision() -> None:
     """J3: no supervision must skip the term, not report a perfect zero."""
     logits = torch.randn(2, 3)
-    assert compute_lean_tool_loss(
-        logits, torch.tensor([[PAD_INDEX, PAD_INDEX], [PAD_INDEX, PAD_INDEX]])
-    ) is None
+    assert (
+        compute_lean_tool_loss(
+            logits, torch.tensor([[PAD_INDEX, PAD_INDEX], [PAD_INDEX, PAD_INDEX]])
+        )
+        is None
+    )
     assert compute_lean_tool_loss(logits, torch.tensor([PAD_INDEX, PAD_INDEX])) is None
     assert compute_lean_tool_loss(logits, torch.empty((2, 0), dtype=torch.long)) is None
 
@@ -3143,6 +3430,7 @@ def test_train_step_forwards_the_call_axis_to_the_loss() -> None:
 # R0.4 / J6 — multi-call eval metrics
 # --------------------------------------------------------------------------- #
 
+
 def _j6_two_call_record(extra_second_tool: bool = False) -> dict:
     """One sample with TWO GT calls to different tools, sharing a param name."""
     tools = [
@@ -3162,13 +3450,20 @@ def _j6_two_call_record(extra_second_tool: bool = False) -> dict:
         },
     ]
     if extra_second_tool:
-        tools.append({
-            "name": "get_time",
-            "description": "Clock",
-            "parameters": [
-                {"name": "city", "description": "City", "param_type": "string", "required": True},
-            ],
-        })
+        tools.append(
+            {
+                "name": "get_time",
+                "description": "Clock",
+                "parameters": [
+                    {
+                        "name": "city",
+                        "description": "City",
+                        "param_type": "string",
+                        "required": True,
+                    },
+                ],
+            }
+        )
     return {
         "sample_id": "j6-two-calls",
         "source_dataset": "test",
@@ -3182,10 +3477,12 @@ def _j6_two_call_record(extra_second_tool: bool = False) -> dict:
         "stratum": "F",
         "target_spans": {
             # Call-aware keys: the SAME param name must not collide across calls.
-            "0::city": [{"param_name": "city", "target_type": "utterance_span",
-                         "canonical_value": "Tokyo"}],
-            "1::city": [{"param_name": "city", "target_type": "utterance_span",
-                         "canonical_value": "Osaka"}],
+            "0::city": [
+                {"param_name": "city", "target_type": "utterance_span", "canonical_value": "Tokyo"}
+            ],
+            "1::city": [
+                {"param_name": "city", "target_type": "utterance_span", "canonical_value": "Osaka"}
+            ],
         },
     }
 
@@ -3206,7 +3503,8 @@ class _J6MultiCallResolver:
         value = self.values_by_tool.get(name)
         params = (
             {"city": _StubResolution(value=value, confidence=0.9, source_type="utterance")}
-            if value is not None else {}
+            if value is not None
+            else {}
         )
         res = _StubResolveResult(
             parameters=params,
@@ -3214,11 +3512,13 @@ class _J6MultiCallResolver:
             hit=bool(params),
             tool_name=name,
         )
-        calls = [_StubResolveResult(
-            tool_name=name,
-            payload=({k: v.value for k, v in params.items()}),
-            hit=bool(params),
-        )]
+        calls = [
+            _StubResolveResult(
+                tool_name=name,
+                payload=({k: v.value for k, v in params.items()}),
+                hit=bool(params),
+            )
+        ]
         # Simulate the decoder emitting extra calls (a hallucinated over-call).
         for i in range(self.extra_calls):
             calls.append(_StubResolveResult(tool_name=f"extra_{i}", payload={}, hit=False))
@@ -3255,15 +3555,25 @@ def test_eval_part1_scores_every_gt_call(tmp_path) -> None:
 
 def test_eval_part1_reports_n_calls_histograms(tmp_path) -> None:
     """J6: the call-count distribution of GT and prediction must be reported."""
-    split = _write_split(tmp_path, [
-        _j6_two_call_record(),
-        _weather_record(
-            {"city": "Tokyo"},
-            {"city": [{"param_name": "city", "target_type": "utterance_span",
-                       "canonical_value": "Tokyo"}]},
-            sample_id="single",
-        ),
-    ])
+    split = _write_split(
+        tmp_path,
+        [
+            _j6_two_call_record(),
+            _weather_record(
+                {"city": "Tokyo"},
+                {
+                    "city": [
+                        {
+                            "param_name": "city",
+                            "target_type": "utterance_span",
+                            "canonical_value": "Tokyo",
+                        }
+                    ]
+                },
+                sample_id="single",
+            ),
+        ],
+    )
     resolver = _J6MultiCallResolver({"get_weather": "Tokyo", "book_hotel": "Osaka"})
 
     metrics = eval_param_extraction_lean(
@@ -3280,9 +3590,7 @@ def test_eval_part1_reports_n_calls_histograms(tmp_path) -> None:
 def test_eval_part1_call_exact_set_match_rejects_an_extra_call(tmp_path) -> None:
     """J6: a hallucinated extra call must break the SET match but not call-0."""
     split = _write_split(tmp_path, [_j6_two_call_record()])
-    resolver = _J6MultiCallResolver(
-        {"get_weather": "Tokyo", "book_hotel": "Osaka"}, extra_calls=1
-    )
+    resolver = _J6MultiCallResolver({"get_weather": "Tokyo", "book_hotel": "Osaka"}, extra_calls=1)
 
     metrics = eval_param_extraction_lean(
         split, resolver=resolver, data_dir=str(tmp_path), limit=10, max_param_gap_report=5
@@ -3331,8 +3639,12 @@ def _j6_same_tool_two_call_record() -> dict:
                 "name": "get_weather",
                 "description": "Weather",
                 "parameters": [
-                    {"name": "city", "description": "City", "param_type": "string",
-                     "required": True},
+                    {
+                        "name": "city",
+                        "description": "City",
+                        "param_type": "string",
+                        "required": True,
+                    },
                 ],
             },
         ],
@@ -3343,10 +3655,12 @@ def _j6_same_tool_two_call_record() -> dict:
         "current_time_iso": "2026-11-09",
         "stratum": "F",
         "target_spans": {
-            "0::city": [{"param_name": "city", "target_type": "utterance_span",
-                         "canonical_value": "Tokyo"}],
-            "1::city": [{"param_name": "city", "target_type": "utterance_span",
-                         "canonical_value": "Osaka"}],
+            "0::city": [
+                {"param_name": "city", "target_type": "utterance_span", "canonical_value": "Tokyo"}
+            ],
+            "1::city": [
+                {"param_name": "city", "target_type": "utterance_span", "canonical_value": "Osaka"}
+            ],
         },
     }
 
@@ -3369,8 +3683,7 @@ class _J6SameToolResolver:
         self.n_resolved += 1
         value = self.values[idx]
         name = getattr(tool, "name", "")
-        params = {"city": _StubResolution(value=value, confidence=0.9,
-                                          source_type="utterance")}
+        params = {"city": _StubResolution(value=value, confidence=0.9, source_type="utterance")}
         payload = {"city": value}
         res = _StubResolveResult(
             parameters=params,
@@ -3427,8 +3740,9 @@ class _J6SameToolIdenticalResolver:
     def try_resolve(self, tool, utterance, recent_context=None, now=None, **kwargs):
         self.n_resolved += 1
         name = getattr(tool, "name", "")
-        params = {"city": _StubResolution(value=self.value, confidence=0.9,
-                                          source_type="utterance")}
+        params = {
+            "city": _StubResolution(value=self.value, confidence=0.9, source_type="utterance")
+        }
         payload = {"city": self.value}
         res = _StubResolveResult(
             parameters=params,
@@ -3453,10 +3767,12 @@ def test_eval_part1_counts_two_identical_same_tool_calls(tmp_path) -> None:
         {"tool_name": "get_weather", "arguments": {"city": "Tokyo"}},
     ]
     rec["target_spans"] = {
-        "0::city": [{"param_name": "city", "target_type": "utterance_span",
-                     "canonical_value": "Tokyo"}],
-        "1::city": [{"param_name": "city", "target_type": "utterance_span",
-                     "canonical_value": "Tokyo"}],
+        "0::city": [
+            {"param_name": "city", "target_type": "utterance_span", "canonical_value": "Tokyo"}
+        ],
+        "1::city": [
+            {"param_name": "city", "target_type": "utterance_span", "canonical_value": "Tokyo"}
+        ],
     }
     split = _write_split(tmp_path, [rec])
     resolver = _J6SameToolIdenticalResolver("Tokyo")
@@ -3488,8 +3804,7 @@ class _J6WholeSetResolver:
         self.n_resolved += 1
         name = getattr(tool, "name", "")
         value = dict(self.pairs).get(name, "")
-        params = {"city": _StubResolution(value=value, confidence=0.9,
-                                          source_type="utterance")}
+        params = {"city": _StubResolution(value=value, confidence=0.9, source_type="utterance")}
         res = _StubResolveResult(
             parameters=params,
             payload_partial={"city": value},
@@ -3497,8 +3812,7 @@ class _J6WholeSetResolver:
             tool_name=name,
         )
         res.calls = [
-            _StubResolveResult(tool_name=t, payload={"city": v}, hit=True)
-            for t, v in self.pairs
+            _StubResolveResult(tool_name=t, payload={"city": v}, hit=True) for t, v in self.pairs
         ]
         return res
 
@@ -3512,8 +3826,8 @@ def test_eval_part1_does_not_double_count_a_repeated_whole_set(tmp_path) -> None
         split, resolver=resolver, data_dir=str(tmp_path), limit=10, max_param_gap_report=5
     )
 
-    assert resolver.n_resolved == 2          # both GT tools were resolved
-    assert metrics["pred_n_calls_hist"] == {"2": 1}   # not 4
+    assert resolver.n_resolved == 2  # both GT tools were resolved
+    assert metrics["pred_n_calls_hist"] == {"2": 1}  # not 4
     assert metrics["call_count_acc"] == 1.0
     assert metrics["call_exact_set_match"] == 1.0
 
@@ -3527,32 +3841,51 @@ def _mixed_extractability_split(tmp_path, n: int = 2):
     """Two params per row: ``city`` extractable, ``advice`` unextractable."""
     records = []
     for i in range(n):
-        records.append({
-            "sample_id": f"u{i}",
-            "source_dataset": "test",
-            "utterance": "weather in Tokyo",
-            "tools": [{
-                "name": "get_weather",
-                "description": "Get weather",
-                "parameters": [
-                    {"name": "city", "description": "City", "param_type": "string",
-                     "required": True},
-                    {"name": "advice", "description": "Advice", "param_type": "string",
-                     "required": True},
+        records.append(
+            {
+                "sample_id": f"u{i}",
+                "source_dataset": "test",
+                "utterance": "weather in Tokyo",
+                "tools": [
+                    {
+                        "name": "get_weather",
+                        "description": "Get weather",
+                        "parameters": [
+                            {
+                                "name": "city",
+                                "description": "City",
+                                "param_type": "string",
+                                "required": True,
+                            },
+                            {
+                                "name": "advice",
+                                "description": "Advice",
+                                "param_type": "string",
+                                "required": True,
+                            },
+                        ],
+                    }
                 ],
-            }],
-            "ground_truth_calls": [{
-                "tool_name": "get_weather",
-                "arguments": {"city": "Tokyo", "advice": "umbrella"},
-            }],
-            "current_time_iso": "2026-11-09",
-            "stratum": "F",
-            "target_spans": {
-                "city": [{"param_name": "city", "target_type": "utterance_span",
-                          "canonical_value": "Tokyo"}],
-                "advice": [{"param_name": "advice", "target_type": "unresolved"}],
-            },
-        })
+                "ground_truth_calls": [
+                    {
+                        "tool_name": "get_weather",
+                        "arguments": {"city": "Tokyo", "advice": "umbrella"},
+                    }
+                ],
+                "current_time_iso": "2026-11-09",
+                "stratum": "F",
+                "target_spans": {
+                    "city": [
+                        {
+                            "param_name": "city",
+                            "target_type": "utterance_span",
+                            "canonical_value": "Tokyo",
+                        }
+                    ],
+                    "advice": [{"param_name": "advice", "target_type": "unresolved"}],
+                },
+            }
+        )
     return _write_split(tmp_path, records)
 
 
@@ -3564,18 +3897,22 @@ def test_eval_coverage_and_recall_use_documented_denominators(tmp_path) -> None:
     """
     split = _mixed_extractability_split(tmp_path, n=2)
     metrics = eval_param_extraction_lean(
-        split, resolver=_StubResolver({"city": "Tokyo"}), data_dir=str(tmp_path),
-        limit=10, max_param_gap_report=5,
+        split,
+        resolver=_StubResolver({"city": "Tokyo"}),
+        data_dir=str(tmp_path),
+        limit=10,
+        max_param_gap_report=5,
     )
 
-    assert metrics["fast_path_total_gt_params"] == 4        # 2 rows x 2 params
+    assert metrics["fast_path_total_gt_params"] == 4  # 2 rows x 2 params
     assert metrics["fast_path_extractable_gt_params"] == 2  # ``city`` only
     assert metrics["fast_path_unextractable_gt_params"] == 2
     # Partition is exhaustive, so a reader can never get a share > 1.
-    assert (metrics["fast_path_extractable_gt_params"]
-            + metrics["fast_path_unextractable_gt_params"]
-            == metrics["fast_path_total_gt_params"])
-    assert metrics["fast_path_param_coverage"] == 0.5       # 2 / 4
+    assert (
+        metrics["fast_path_extractable_gt_params"] + metrics["fast_path_unextractable_gt_params"]
+        == metrics["fast_path_total_gt_params"]
+    )
+    assert metrics["fast_path_param_coverage"] == 0.5  # 2 / 4
     # ``advice`` is refused, which is CORRECT, and must not dent the headline.
     assert metrics["extraction_recall"] == 1.0
     # The all-GT rate: 2 correct retrievals out of 4 GT params.
@@ -3592,15 +3929,18 @@ def test_eval_strict_recall_never_exceeds_the_headline(tmp_path) -> None:
     split = _mixed_extractability_split(tmp_path, n=2)
     # Predicts a WRONG city for both rows: tp=0, wrong=2, fn=0.
     metrics = eval_param_extraction_lean(
-        split, resolver=_StubResolver({"city": "Nowhere"}), data_dir=str(tmp_path),
-        limit=10, max_param_gap_report=5,
+        split,
+        resolver=_StubResolver({"city": "Nowhere"}),
+        data_dir=str(tmp_path),
+        limit=10,
+        max_param_gap_report=5,
     )
 
     lenient = metrics["extraction_recall"]
     strict = metrics["fast_path_param_accuracy_scored"]
     assert metrics["pointer_wrong"] == 2
     assert strict == 0.0, f"strict recall with 2 wrong answers must be 0, got {strict}"
-    if lenient == lenient:      # not NaN
+    if lenient == lenient:  # not NaN
         assert strict <= lenient
 
 
@@ -3608,8 +3948,11 @@ def test_eval_strict_recall_counts_wrong_answers_in_the_denominator(tmp_path) ->
     """No wrong answers: strict collapses to the headline value."""
     split = _mixed_extractability_split(tmp_path, n=1)
     metrics = eval_param_extraction_lean(
-        split, resolver=_StubResolver({"city": "Tokyo"}), data_dir=str(tmp_path),
-        limit=10, max_param_gap_report=5,
+        split,
+        resolver=_StubResolver({"city": "Tokyo"}),
+        data_dir=str(tmp_path),
+        limit=10,
+        max_param_gap_report=5,
     )
     assert metrics["extraction_recall"] == 1.0
     assert metrics["fast_path_param_accuracy_scored"] == 1.0
@@ -3634,9 +3977,9 @@ def test_freeze_encoder_stages_loads_from_the_TRAINING_section(tmp_path) -> None
     yaml_path = tmp_path / "cfg.yaml"
     yaml_path.write_text(
         "model:\n"
-        "  freeze_encoder_stages: [T9]\n"       # wrong section: must be ignored
+        "  freeze_encoder_stages: [T9]\n"  # wrong section: must be ignored
         "training:\n"
-        "  freeze_encoder_stages: [T0, T1]\n"   # the real one
+        "  freeze_encoder_stages: [T0, T1]\n"  # the real one
     )
     cfg = TrainingConfig.from_yaml(yaml_path)
     assert cfg.freeze_encoder_stages == ["T0", "T1"]
@@ -3730,7 +4073,10 @@ def test_build_optimizer_groups_isolates_adapters_at_their_own_lr() -> None:
     model.backbone.register_parameter("lora_A_probe", nn.Parameter(torch.zeros(2, 2)))
 
     groups = build_lean_optimizer_groups(
-        model, lr_encoder=2e-5, lr_head=1e-4, lora_lr=1e-3,
+        model,
+        lr_encoder=2e-5,
+        lr_head=1e-4,
+        lora_lr=1e-3,
     )
     by_lr = {round(float(g["lr"]), 10): g for g in groups}
     assert 1e-3 in by_lr, f"no adapter group at lora_lr; lrs={sorted(by_lr)}"
@@ -3738,8 +4084,7 @@ def test_build_optimizer_groups_isolates_adapters_at_their_own_lr() -> None:
     adapter_groups = [g for g in groups if g["lr"] == 1e-3]
     assert len(adapter_groups) == 1
     names = {
-        n for n, p in model.named_parameters()
-        if any(p is q for q in adapter_groups[0]["params"])
+        n for n, p in model.named_parameters() if any(p is q for q in adapter_groups[0]["params"])
     }
     assert names == {"backbone.lora_A_probe"}, names
 
@@ -3813,12 +4158,14 @@ def test_micro_loss_is_invariant_to_batch_composition() -> None:
         B, K, C, P, T = bs, 3, 25, 2, 12
         span = torch.randn(B, K, C)
         pos = torch.full((B, K, P), -1, dtype=torch.long)
-        pos[:, 0, 0] = 1                      # one supervised slot per row
+        pos[:, 0, 0] = 1  # one supervised slot per row
         tool = torch.randn(B, T)
         tgt = torch.full((B,), -1, dtype=torch.long)
-        tgt[: max(B // 2, 1)] = 4             # only half the rows carry H1.
-        return ({"span_logits": span, "tool_logits": tool},
-                {"pointer_positives": pos, "tool_targets": tgt})
+        tgt[: max(B // 2, 1)] = 4  # only half the rows carry H1.
+        return (
+            {"span_logits": span, "tool_logits": tool},
+            {"pointer_positives": pos, "tool_targets": tgt},
+        )
 
     preds, tgts = _make(8)
     a = ({k: v[:5] for k, v in preds.items()}, {k: v[:5] for k, v in tgts.items()})
@@ -3845,5 +4192,3 @@ def test_micro_loss_reports_nan_when_nothing_is_supervised() -> None:
     assert math.isnan(acc.value("pointer"))
     assert math.isnan(acc.value("tool"))
     assert math.isnan(acc.combined(1.0, 1.0))
-
-

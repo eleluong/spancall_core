@@ -36,4 +36,3 @@ def __getattr__(name: str):
 
         return getattr(importlib.import_module(_PUBLIC[name]), name)
     raise AttributeError(f"module 'spancall' has no attribute {name!r}")
-

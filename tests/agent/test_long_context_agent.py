@@ -13,6 +13,7 @@ Validates:
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
+
 import pytest
 
 from spancall.agent.backends.base import BaseLLMBackend
@@ -28,7 +29,7 @@ from spancall.agent.context import (
 from spancall.agent.loop import ReActAgentLoop
 from spancall.agent.router import IntegrationVariant, RouterMode, ToolCallRouter
 from spancall.agent.tools.base import BaseToolEnvironment, ToolExecutionResult
-from spancall.agent.trace import ExecutionTrace, RoutingDecision
+from spancall.agent.trace import RoutingDecision
 from spancall.data.schema import ParameterSchema, ToolDefinition
 from spancall.infer.base import ResolveResult
 
@@ -141,10 +142,7 @@ def test_select_recent_context_deduplication() -> None:
 def test_select_recent_context_whole_row_budget_eviction() -> None:
     tools = [ToolDefinition(name="lookup", description="lookup details")]
     # Create several rows with distinct values
-    rows = [
-        {"key": f"key_{i}", "value": f"value_payload_data_{i}" * 10}
-        for i in range(20)
-    ]
+    rows = [{"key": f"key_{i}", "value": f"value_payload_data_{i}" * 10} for i in range(20)]
     # Set a budget that can only hold a few rows (~60 tokens per row)
     selected, features = select_recent_context(
         rows,
@@ -171,17 +169,21 @@ def test_trim_messages_preserves_atomic_tool_call_groups() -> None:
     ]
     for i in range(5):
         call_id = f"call_{i}"
-        messages.append({
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [{"id": call_id, "type": "function", "function": {"name": "search"}}],
-        })
-        messages.append({
-            "role": "tool",
-            "tool_call_id": call_id,
-            "name": "search",
-            "content": f"Results for step {i}: " + ("data " * 100),
-        })
+        messages.append(
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": call_id, "type": "function", "function": {"name": "search"}}],
+            }
+        )
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": call_id,
+                "name": "search",
+                "content": f"Results for step {i}: " + ("data " * 100),
+            }
+        )
     messages.append({"role": "user", "content": "Now confirm everything."})
 
     trimmed, count = trim_messages(
@@ -226,7 +228,9 @@ class MultiTurnTrajectoryEnv(BaseToolEnvironment):
             ToolDefinition(
                 name="book_flight",
                 description="Book a flight",
-                parameters=[ParameterSchema(name="flight_id", description="id", param_type="string")],
+                parameters=[
+                    ParameterSchema(name="flight_id", description="id", param_type="string")
+                ],
             ),
         ]
 
@@ -266,11 +270,13 @@ class ScriptedTrajectoryResolver:
         recent_context: Optional[List[Dict[str, Any]]] = None,
         now: Any = None,
     ) -> ResolveResult:
-        self.calls.append({
-            "utterance": utterance,
-            "recent_context": recent_context,
-            "tools": candidate_schemas,
-        })
+        self.calls.append(
+            {
+                "utterance": utterance,
+                "recent_context": recent_context,
+                "tools": candidate_schemas,
+            }
+        )
         # Turn 0: initial user request
         if "Find flights" in utterance and not recent_context:
             return ResolveResult(
@@ -347,9 +353,7 @@ def test_backend_context_budget_error_defense_in_depth() -> None:
         api_key="fake-key",
         max_context_tokens=50,
     )
-    giant_messages = [
-        {"role": "user", "content": "data " * 200}
-    ]
+    giant_messages = [{"role": "user", "content": "data " * 200}]
     with pytest.raises(ContextBudgetError):
         backend.generate_tool_call(giant_messages, tools=[])
 
@@ -357,11 +361,16 @@ def test_backend_context_budget_error_defense_in_depth() -> None:
 def test_multiline_recent_values_and_key_sanitization_roundtrip() -> None:
     """Multi-line tool outputs/conversation turns and leading-digit keys must not corrupt parser lines."""
     from datetime import date
+
     from span_template.template import Param, RecentRow, Tool, build_input
 
     messages = [
         {"role": "user", "content": "Line 1 of user context\nLine 2 of user context\r\nLine 3"},
-        {"role": "tool", "name": "0_search", "content": "Unstructured line A\nUnstructured line B\tTabbed"},
+        {
+            "role": "tool",
+            "name": "0_search",
+            "content": "Unstructured line A\nUnstructured line B\tTabbed",
+        },
         {"role": "user", "content": "Active utterance"},
     ]
     rows = rows_from_messages(messages, exclude_last_user=True)
@@ -370,12 +379,19 @@ def test_multiline_recent_values_and_key_sanitization_roundtrip() -> None:
         rows + [{"key": "99_numeric_start", "value": "val\nwith\nnewlines"}],
         tools=tools,
     )
-    t_rows = [RecentRow(key=r["key"], value=r["value"], source=r.get("source", "recent")) for r in selected]
-    tpl_tool = Tool(name="book", description="book flight", params=[Param(name="id", description="id")])
+    t_rows = [
+        RecentRow(key=r["key"], value=r["value"], source=r.get("source", "recent"))
+        for r in selected
+    ]
+    tpl_tool = Tool(
+        name="book", description="book flight", params=[Param(name="id", description="id")]
+    )
     out = build_input(tpl_tool, "Active utterance", recent_context=t_rows, now=date(2026, 11, 5))
     recent_entries = [e for e in out.entries if e.segment == "recent" and e.selectable]
     assert len(recent_entries) == 3
-    assert any("Line 1 of user context Line 2 of user context Line 3" == e.value for e in recent_entries)
+    assert any(
+        "Line 1 of user context Line 2 of user context Line 3" == e.value for e in recent_entries
+    )
     assert any("Unstructured line A Unstructured line B Tabbed" == e.value for e in recent_entries)
     assert any("val with newlines" == e.value for e in recent_entries)
 
@@ -383,6 +399,7 @@ def test_multiline_recent_values_and_key_sanitization_roundtrip() -> None:
 def test_candidate_mask_builder_recent_regex_and_subspans() -> None:
     """CandidateMaskBuilder must extract numbers, dates, emails, and sub-spans from multi-word recent rows."""
     from datetime import date
+
     from span_template.template import Param, RecentRow, Tool, build_input
     from spancall.model.masks import CandidateMaskBuilder
 
@@ -432,7 +449,9 @@ def test_candidate_mask_builder_recent_regex_and_subspans() -> None:
         offsets,
         out.text,
     )
-    assert any(c.region == "recent" and c.canon_value == "2026-11-05" for c in date_masks["candidates"])
+    assert any(
+        c.region == "recent" and c.canon_value == "2026-11-05" for c in date_masks["candidates"]
+    )
 
     email_masks = builder.build_param_masks(
         ParameterSchema(name="contact", description="email", param_type="email"),
@@ -440,7 +459,10 @@ def test_candidate_mask_builder_recent_regex_and_subspans() -> None:
         offsets,
         out.text,
     )
-    assert any(c.region == "recent" and c.canon_value == "agent@airline.com" for c in email_masks["candidates"])
+    assert any(
+        c.region == "recent" and c.canon_value == "agent@airline.com"
+        for c in email_masks["candidates"]
+    )
 
     str_masks = builder.build_param_masks(
         ParameterSchema(name="city", description="city", param_type="string"),
@@ -448,13 +470,16 @@ def test_candidate_mask_builder_recent_regex_and_subspans() -> None:
         offsets,
         out.text,
     )
-    assert any(c.region == "recent" and c.canon_value == "San Francisco" for c in str_masks["candidates"])
+    assert any(
+        c.region == "recent" and c.canon_value == "San Francisco" for c in str_masks["candidates"]
+    )
 
 
 def test_strict_type_caster_non_utterance_string_values() -> None:
     """StrictTypeCaster.cast_choice must cast string values from recent/time/bool regions."""
     from datetime import date
     from types import SimpleNamespace
+
     from spancall.infer.cast import StrictTypeCaster
 
     caster = StrictTypeCaster()
@@ -481,6 +506,7 @@ def test_resolver_10k_token_transcript_hit_or_abstain_never_crash() -> None:
     """End-to-end LeanResolver with a >10k-token recent transcript budgets cleanly and never crashes."""
     import torch
     import torch.nn as nn
+
     from spancall.lean.resolver import LeanResolver
 
     class TinyEncoder(nn.Module):
@@ -496,11 +522,16 @@ def test_resolver_10k_token_transcript_hit_or_abstain_never_crash() -> None:
     schema = ToolDefinition(
         name="book_flight",
         description="Book a flight by ID",
-        parameters=[ParameterSchema(name="flight_id", description="flight id", param_type="string")],
+        parameters=[
+            ParameterSchema(name="flight_id", description="flight id", param_type="string")
+        ],
     )
     # Build >10k tokens of recent_context (~50k chars)
     huge_recent = [
-        {"key": f"turn_{i}_tool", "value": f"Flight option FL-{i:04d} with detailed itinerary notes " + ("x" * 200)}
+        {
+            "key": f"turn_{i}_tool",
+            "value": f"Flight option FL-{i:04d} with detailed itinerary notes " + ("x" * 200),
+        }
         for i in range(200)
     ]
     resolver = LeanResolver(

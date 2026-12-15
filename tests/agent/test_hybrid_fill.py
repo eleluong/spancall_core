@@ -18,8 +18,6 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-import pytest
-
 from spancall.agent.backends.base import BaseLLMBackend
 from spancall.agent.fill import (
     build_fill_messages,
@@ -44,9 +42,7 @@ def _tool() -> ToolDefinition:
         parameters=[
             ParameterSchema(name="flight_id", description="id", param_type="string"),
             ParameterSchema(name="passenger", description="name", param_type="string"),
-            ParameterSchema(
-                name="seat", description="seat", param_type="string", required=False
-            ),
+            ParameterSchema(name="seat", description="seat", param_type="string", required=False),
         ],
     )
 
@@ -69,9 +65,7 @@ class ScriptedBackend(BaseLLMBackend):
             return {"tool_name": None, "arguments": None, "text": ""}
         return self.responses.pop(0)
 
-    def generate_response(
-        self, messages: List[Dict[str, Any]], temperature: float = 0.0
-    ) -> str:
+    def generate_response(self, messages: List[Dict[str, Any]], temperature: float = 0.0) -> str:
         return ""
 
 
@@ -197,10 +191,12 @@ def test_partial_fill_asks_only_for_missing_params_and_merges() -> None:
 
 
 def test_fill_that_adds_nothing_falls_back_to_full_llm_call() -> None:
-    backend = ScriptedBackend([
-        {"tool_name": "book_flight", "arguments": {}},  # useless fill
-        {"tool_name": "book_flight", "arguments": {"flight_id": "F001", "passenger": "Bob"}},
-    ])
+    backend = ScriptedBackend(
+        [
+            {"tool_name": "book_flight", "arguments": {}},  # useless fill
+            {"tool_name": "book_flight", "arguments": {"flight_id": "F001", "passenger": "Bob"}},
+        ]
+    )
     res = ResolveResult(
         hit=False,
         tool_name="book_flight",
@@ -241,9 +237,9 @@ def test_optional_params_not_requested_by_default() -> None:
 
 
 def test_hybrid_fill_optional_flag_requests_optionals_too() -> None:
-    backend = ScriptedBackend([
-        {"tool_name": "book_flight", "arguments": {"passenger": "Alice", "seat": "12A"}}
-    ])
+    backend = ScriptedBackend(
+        [{"tool_name": "book_flight", "arguments": {"passenger": "Alice", "seat": "12A"}}]
+    )
     res = ResolveResult(
         hit=False,
         tool_name="book_flight",

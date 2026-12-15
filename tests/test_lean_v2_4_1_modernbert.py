@@ -47,5 +47,3 @@ def test_apply_lora_auto_adapts_modernbert_modules():
     lm = LeanSpanCallModel(encoder=enc, head_dim=16, max_span_width=8)
     n_lora = apply_lora(lm, r=4, alpha=8)
     assert n_lora > 0
-
-

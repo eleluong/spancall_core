@@ -56,7 +56,12 @@ def _gate(
     r = _resolver(min_joint_margin=min_joint_margin)
     is_hit = bool(valid)
     gated = False
-    if r.min_joint_margin is not None and r.min_joint_margin > 0.0 and is_hit and delta < r.min_joint_margin:
+    if (
+        r.min_joint_margin is not None
+        and r.min_joint_margin > 0.0
+        and is_hit
+        and delta < r.min_joint_margin
+    ):
         gated = True
         is_hit = False
     reason = f"low_joint_margin:{delta:.4f}<{r.min_joint_margin:.4f}" if gated else ""
@@ -176,9 +181,9 @@ def test_abstained_rows_sit_below_the_floor_unless_refused_for_another_reason() 
     above = [r for r in abstained if float(r.get("joint_margin") or 0.0) >= 0.02]
     for r in above:
         reason = str(r.get("abstain_reason") or r.get("fail_reason") or "")
-        assert reason.startswith(
-            ("schema_invalid:", "cast_failed:", "sanitize:")
-        ), f"abstained row cleared the floor with no explicit reason: {r.get('sample_id')}"
+        assert reason.startswith(("schema_invalid:", "cast_failed:", "sanitize:")), (
+            f"abstained row cleared the floor with no explicit reason: {r.get('sample_id')}"
+        )
 
     # The overwhelming majority must still be below the floor, otherwise the
     # margin carries no signal about pre-existing abstentions.

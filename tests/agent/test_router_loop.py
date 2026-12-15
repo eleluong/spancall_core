@@ -14,14 +14,12 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-import pytest
-
 from spancall.agent.backends.base import BaseLLMBackend
 from spancall.agent.loop import ReActAgentLoop
 from spancall.agent.router import IntegrationVariant, RouterMode, ToolCallRouter
 from spancall.agent.tools.base import BaseToolEnvironment
 from spancall.agent.tools.mock import MockBookingEnvironment
-from spancall.agent.trace import ExecutionTrace, RoutingDecision, StepTrace
+from spancall.agent.trace import ExecutionTrace, RoutingDecision
 from spancall.data.schema import ToolDefinition
 from spancall.infer.base import ResolveResult
 
@@ -235,7 +233,9 @@ def test_synthesize_injected_call_openai_shape() -> None:
 
 def test_synthesize_tool_response_matches_call_id() -> None:
     router = _make_router([], [])
-    msg = router.synthesize_tool_response("book_flight", {"booking_ref": "BR-1001"}, "call_spancall_0")
+    msg = router.synthesize_tool_response(
+        "book_flight", {"booking_ref": "BR-1001"}, "call_spancall_0"
+    )
     assert msg["role"] == "tool"
     assert msg["tool_call_id"] == "call_spancall_0"
     assert msg["name"] == "book_flight"
@@ -248,7 +248,10 @@ def test_synthesize_tool_response_matches_call_id() -> None:
 def test_loop_llm_only_multi_turn_books_flight() -> None:
     llm = FakeLLMBackend(
         [
-            {"tool_name": "search_flights", "arguments": {"origin": "SFO", "destination": "JFK", "date": "2026-11-05"}},
+            {
+                "tool_name": "search_flights",
+                "arguments": {"origin": "SFO", "destination": "JFK", "date": "2026-11-05"},
+            },
             {"tool_name": "book_flight", "arguments": {"flight_id": "F001"}},
         ]
     )

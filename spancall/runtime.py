@@ -12,7 +12,7 @@ import importlib.util
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence
 
-from spancall.infer.base import BaseResolveResult, BaseResolver
+from spancall.infer.base import BaseResolver, BaseResolveResult
 from spancall.policy import ToolLike, coerce_tool_definitions
 
 __all__ = ["SpanCallEngine"]

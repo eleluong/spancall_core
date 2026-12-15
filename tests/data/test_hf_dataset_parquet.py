@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
-from scripts.push_v4_dataset_hf import _stream_jsonl_to_parquet
+from scripts.data.push_v4_dataset_hf import _stream_jsonl_to_parquet
 from spancall.data.schema import (
     GroundTruthCall,
     ParameterSchema,

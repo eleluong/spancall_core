@@ -8,10 +8,7 @@ built against an older template, an unstamped dataset, and a corrupt stamp.
 from __future__ import annotations
 
 import json
-import shutil
 from pathlib import Path
-
-import pytest
 
 from span_template import stamp as stamp_mod
 

@@ -28,10 +28,10 @@ import pytest
 from spancall.data.schema import ParameterSchema
 from spancall.model.masks import CandidateMaskBuilder, TokenIndex
 
-
 # ---------------------------------------------------------------------------
 # Reference (pre-optimisation) implementations
 # ---------------------------------------------------------------------------
+
 
 def ref_snap(
     cs: int, ce: int, token_offsets: Sequence[Tuple[int, int]], max_seq_len: int
@@ -54,6 +54,7 @@ def ref_snap(
 # ---------------------------------------------------------------------------
 # 1. TokenIndex.snap_char_range vs the linear scan
 # ---------------------------------------------------------------------------
+
 
 def _random_offsets(rng: random.Random, n: int, *, degenerate: bool) -> List[Tuple[int, int]]:
     """Contiguous token offsets, optionally with zero-width/degenerate tokens."""
@@ -109,6 +110,7 @@ def test_token_index_respects_max_seq_len() -> None:
 # ---------------------------------------------------------------------------
 # 2. EntryIndex.of vs legend_entries.index
 # ---------------------------------------------------------------------------
+
 
 @dataclass(frozen=True)
 class Ent:
@@ -172,6 +174,7 @@ def test_entry_index_for_char_matches_linear_scan() -> None:
 # 3. max_cands cap applied during generation == truncation afterwards
 # ---------------------------------------------------------------------------
 
+
 def _words(n: int) -> Tuple[str, List[Tuple[int, int]]]:
     text = " ".join(f"w{i}" for i in range(n))
     offsets: List[Tuple[int, int]] = []
@@ -184,8 +187,12 @@ def _words(n: int) -> Tuple[str, List[Tuple[int, int]]]:
 
 def _p(name: str, ptype: str = "string", *, required: bool = True) -> ParameterSchema:
     return ParameterSchema(
-        name=name, description="", param_type=ptype, required=required,
-        enum=None, items_type=None,
+        name=name,
+        description="",
+        param_type=ptype,
+        required=required,
+        enum=None,
+        items_type=None,
     )
 
 
@@ -200,9 +207,7 @@ def test_capped_generation_matches_post_hoc_truncation() -> None:
     assert total > 8, "need a candidate set large enough to exercise the cap"
 
     for cap in (0, 1, 2, 5, 8, 13, total - 1, total, total + 5):
-        capped = builder.build_param_masks(
-            _p("q", "string"), [utt], offsets, text, max_cands=cap
-        )
+        capped = builder.build_param_masks(_p("q", "string"), [utt], offsets, text, max_cands=cap)
         expect = full["candidates"][: max(0, cap)]
         assert capped["candidates"] == expect, f"cap={cap}"
         assert capped["num_candidates"] == len(expect), f"cap={cap}"

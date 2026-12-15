@@ -5,7 +5,18 @@ from __future__ import annotations
 import inspect
 import time
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    AsyncIterator,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 from spancall.policy import PolicyConfig
 from spancall.runtime import SpanCallEngine
@@ -164,7 +175,9 @@ def _build_chat_completion(
             choices=[
                 _FallbackChoice(
                     index=0,
-                    message=_FallbackMsg(role="assistant", content=outcome.content, tool_calls=tcs_fb),
+                    message=_FallbackMsg(
+                        role="assistant", content=outcome.content, tool_calls=tcs_fb
+                    ),
                     finish_reason=finish,
                 )
             ],
@@ -209,7 +222,9 @@ def _build_stream_chunks(model: str, outcome: RouteOutcome) -> List[Any]:
             choices=[
                 Choice(
                     index=0,
-                    delta=ChoiceDelta(role="assistant", content=outcome.content, tool_calls=delta_tcs),
+                    delta=ChoiceDelta(
+                        role="assistant", content=outcome.content, tool_calls=delta_tcs
+                    ),
                     finish_reason=None,
                 )
             ],
@@ -254,7 +269,9 @@ def _build_stream_chunks(model: str, outcome: RouteOutcome) -> List[Any]:
             choices=[
                 _FallbackChunkChoice(
                     index=0,
-                    delta=_FallbackDelta(role="assistant", content=outcome.content, tool_calls=delta_tcs_fb),
+                    delta=_FallbackDelta(
+                        role="assistant", content=outcome.content, tool_calls=delta_tcs_fb
+                    ),
                     finish_reason=None,
                 )
             ],
@@ -316,7 +333,9 @@ class _CompletionsProxy:
         model = str(clean_kw.get("model") or "spancall")
         now = sc_override.get("now") if sc_override else None
 
-        def _llm_call(msgs: Sequence[Mapping[str, Any]], call_tools: Optional[Sequence[Any]]) -> Any:
+        def _llm_call(
+            msgs: Sequence[Mapping[str, Any]], call_tools: Optional[Sequence[Any]]
+        ) -> Any:
             fwd = dict(clean_kw)
             fwd["messages"] = list(msgs)
             if call_tools is None:
@@ -447,7 +466,9 @@ def wrap_openai(
         sinks=sinks,
     )
     if is_async is None:
-        create_fn = getattr(getattr(getattr(client, "chat", None), "completions", None), "create", None)
+        create_fn = getattr(
+            getattr(getattr(client, "chat", None), "completions", None), "create", None
+        )
         is_async = inspect.iscoroutinefunction(create_fn)
     completions_inner = client.chat.completions
     comp_proxy = (

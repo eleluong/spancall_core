@@ -26,7 +26,9 @@ def build_prefix_causal_attention_mask(
     - Suffix queries `P..L` attend to all valid keys in `0..L`.
     """
     if attention_mask.dim() != 2:
-        raise ValueError(f"Expected 2D attention_mask (B, L), got shape {tuple(attention_mask.shape)}")
+        raise ValueError(
+            f"Expected 2D attention_mask (B, L), got shape {tuple(attention_mask.shape)}"
+        )
     b, seq_len = int(attention_mask.shape[0]), int(attention_mask.shape[1])
     device = attention_mask.device
 
@@ -66,7 +68,9 @@ def build_prefix_causal_modernbert_masks(
     radius = max(1, int(local_attention_size) // 2)
     pos = torch.arange(seq_len, device=attention_mask.device, dtype=torch.long)
     outside_window = (pos.view(seq_len, 1) - pos.view(1, seq_len)).abs() > radius
-    sliding_mask = full_mask.masked_fill(outside_window.view(1, 1, seq_len, seq_len), float(mask_value))
+    sliding_mask = full_mask.masked_fill(
+        outside_window.view(1, 1, seq_len, seq_len), float(mask_value)
+    )
     return {
         "full_attention": full_mask,
         "sliding_attention": sliding_mask,

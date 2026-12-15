@@ -7,10 +7,9 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Dict, List
 
-from spancall.infer.base import BaseResolveResult, BaseResolver
+from spancall.infer.base import BaseResolver, BaseResolveResult
 from spancall.policy import PolicyConfig, ToolRule, classify_tools
 from spancall.runtime import SpanCallEngine
 from spancall.telemetry import CallbackSink, JsonlEventSink, ShadowAggregator, SpanCallEvent
@@ -21,9 +20,13 @@ class _FakeResolver(BaseResolver):
         self.calls: List[Dict[str, Any]] = []
 
     def try_resolve(self, schema, utterance, recent_context=None, now=None, **kwargs):
-        return self.try_resolve_candidates([schema], utterance, recent_context=recent_context, now=now, **kwargs)
+        return self.try_resolve_candidates(
+            [schema], utterance, recent_context=recent_context, now=now, **kwargs
+        )
 
-    def try_resolve_candidates(self, candidate_schemas, utterance, recent_context=None, now=None, **kwargs):
+    def try_resolve_candidates(
+        self, candidate_schemas, utterance, recent_context=None, now=None, **kwargs
+    ):
         self.calls.append(
             {
                 "tools": [t.name for t in candidate_schemas],
@@ -61,7 +64,11 @@ def test_policy_classification_priority_and_annotations() -> None:
             "function": {
                 "name": "get_order",
                 "description": "Fetch order",
-                "parameters": {"type": "object", "properties": {"order_id": {"type": "string"}}, "required": ["order_id"]},
+                "parameters": {
+                    "type": "object",
+                    "properties": {"order_id": {"type": "string"}},
+                    "required": ["order_id"],
+                },
             },
             "annotations": {"readOnlyHint": True},
         },
@@ -70,7 +77,11 @@ def test_policy_classification_priority_and_annotations() -> None:
             "function": {
                 "name": "refund_order",
                 "description": "Issue refund",
-                "parameters": {"type": "object", "properties": {"order_id": {"type": "string"}}, "required": ["order_id"]},
+                "parameters": {
+                    "type": "object",
+                    "properties": {"order_id": {"type": "string"}},
+                    "required": ["order_id"],
+                },
                 "x-spancall": {"risk_tier": "low"},
             },
             "annotations": {"destructiveHint": True},
@@ -117,7 +128,11 @@ def test_engine_sync_async_and_remote_default_single_pass() -> None:
             "type": "function",
             "function": {
                 "name": "search_docs",
-                "parameters": {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]},
+                "parameters": {
+                    "type": "object",
+                    "properties": {"q": {"type": "string"}},
+                    "required": ["q"],
+                },
             },
         }
     ]
@@ -129,7 +144,9 @@ def test_engine_sync_async_and_remote_default_single_pass() -> None:
     r2 = asyncio.run(engine.aresolve("async hello", tools))
     assert r2.hit is True
     batch = asyncio.run(
-        engine.aresolve_batch([{"utterance": "b1", "tools": tools}, {"utterance": "b2", "tools": tools}])
+        engine.aresolve_batch(
+            [{"utterance": "b1", "tools": tools}, {"utterance": "b2", "tools": tools}]
+        )
     )
     assert len(batch) == 2
 

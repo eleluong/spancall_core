@@ -114,7 +114,10 @@ class ScriptedResolver(BaseResolver):
 
     def __init__(
         self,
-        fn: Callable[[List[ToolDefinition], str, Optional[List[Dict[str, Any]]], Optional[date]], BaseResolveResult],
+        fn: Callable[
+            [List[ToolDefinition], str, Optional[List[Dict[str, Any]]], Optional[date]],
+            BaseResolveResult,
+        ],
     ) -> None:
         self._fn = fn
 
@@ -213,4 +216,3 @@ def _backbone_max_seq_len(
         if ml and int(ml) > 0:
             return int(ml)
     return fallback
-

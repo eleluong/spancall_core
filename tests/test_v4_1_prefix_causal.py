@@ -111,7 +111,9 @@ def test_prefix_causal_mask_causality_and_encoder_invariance() -> None:
             self.tokenizer = None
 
         def forward(self, input_ids, attention_mask=None):
-            return self.backbone(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
+            return self.backbone(
+                input_ids=input_ids, attention_mask=attention_mask
+            ).last_hidden_state
 
     enc = ModernBertPrefixCausalEncoder(_BaseWrap(backbone)).eval()  # type: ignore[arg-type]
     # Sequence length 34 (> local_attention//2) with P=24
@@ -134,7 +136,14 @@ def test_prefix_causal_mask_causality_and_encoder_invariance() -> None:
 
 
 def test_prefix_causal_tensorize_collate_and_train_step() -> None:
-    from spancall.data.schema import GroundTruthCall, ParameterSchema, SpanTarget, Stratum, ToolDefinition, UnifiedSample
+    from spancall.data.schema import (
+        GroundTruthCall,
+        ParameterSchema,
+        SpanTarget,
+        Stratum,
+        ToolDefinition,
+        UnifiedSample,
+    )
     from spancall.lean.model import LeanSpanCallModel
     from spancall.v4_1 import collate_prefix_causal, tensorize_prefix_causal_sample
     from spancall.v4_1.train import prefix_causal_forward_and_loss
@@ -145,7 +154,9 @@ def test_prefix_causal_tensorize_collate_and_train_step() -> None:
     class _CharTok:
         pad_token_id = 0
 
-        def __call__(self, text: str, return_offsets_mapping: bool = True, add_special_tokens: bool = False):
+        def __call__(
+            self, text: str, return_offsets_mapping: bool = True, add_special_tokens: bool = False
+        ):
             del return_offsets_mapping, add_special_tokens
             # Split into whitespace-delimited tokens while keeping exact char offsets
             ids = []
@@ -178,14 +189,18 @@ def test_prefix_causal_tensorize_collate_and_train_step() -> None:
                 name="get_weather",
                 description="Weather lookup",
                 parameters=[
-                    ParameterSchema(name="city", description="City name", param_type="string", required=True)
+                    ParameterSchema(
+                        name="city", description="City name", param_type="string", required=True
+                    )
                 ],
             ),
             ToolDefinition(
                 name="book_hotel",
                 description="Book hotel",
                 parameters=[
-                    ParameterSchema(name="city", description="City", param_type="string", required=True)
+                    ParameterSchema(
+                        name="city", description="City", param_type="string", required=True
+                    )
                 ],
             ),
         ],
@@ -206,7 +221,9 @@ def test_prefix_causal_tensorize_collate_and_train_step() -> None:
     )
 
     tok = _CharTok()
-    row = tensorize_prefix_causal_sample(sample, tok, max_seq_len=256, max_span_width=8, max_cands=64)
+    row = tensorize_prefix_causal_sample(
+        sample, tok, max_seq_len=256, max_span_width=8, max_cands=64
+    )
     assert row is not None
     assert int(row["prefix_len"]) > 0
     assert int(row["tool_targets"]) == 0
@@ -243,7 +260,9 @@ def test_prefix_causal_tensorize_collate_and_train_step() -> None:
             self.tokenizer = tok
 
         def forward(self, input_ids, attention_mask=None):
-            return self.backbone(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
+            return self.backbone(
+                input_ids=input_ids, attention_mask=attention_mask
+            ).last_hidden_state
 
     base = _BaseWrap(bb)
     kv_enc = ModernBertPrefixCausalEncoder(base)  # type: ignore[arg-type]

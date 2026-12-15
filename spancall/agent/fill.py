@@ -98,9 +98,9 @@ def restrict_tool_to_params(tool: ToolDefinition, names: Sequence[str]) -> ToolD
     object_paths = None
     if tool.object_paths:
         object_paths = {
-            str(root): [str(l) for l in (leaves or ()) if str(l) in wanted]
+            str(root): [str(leaf) for leaf in (leaves or ()) if str(leaf) in wanted]
             for root, leaves in tool.object_paths.items()
-            if any(str(l) in wanted for l in (leaves or ()))
+            if any(str(leaf) in wanted for leaf in (leaves or ()))
         } or None
     # A restricted param is by definition required: we are asking for a value,
     # and an optional "you may omit this" would allow an empty answer.

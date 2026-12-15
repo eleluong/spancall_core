@@ -31,8 +31,6 @@ import re
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
-from .sanitize import MARKER_TOKENS  # single authoritative vocabulary (R7, P6)
-
 # Marker grammar — must match template.jinja / template_multi.jinja. The
 # ``<|...|>`` forms are the Qwen-native atomic special tokens; the parser is
 # deliberately strict here (it never falls back to the legacy ``[X]`` forms).
@@ -60,16 +58,16 @@ _SEP = " | "
 class Entry:
     """One atomic unit in the legend."""
 
-    kind: str                    # param_anchor | bridge_text | enum | date | bool
-                                 #   | null | unresolved | string | key
-    segment: str                 # schema | ctx_meta | ctx_time | ctx_enum | utterance | recent
-    value: object                # canonical value this span yields
+    kind: str  # param_anchor | bridge_text | enum | date | bool
+    #   | null | unresolved | string | key
+    segment: str  # schema | ctx_meta | ctx_time | ctx_enum | utterance | recent
+    value: object  # canonical value this span yields
     char_start: int
     char_end: int
     selectable: bool
-    key: Optional[str] = None    # for key/value pairs (date/string): the key string
+    key: Optional[str] = None  # for key/value pairs (date/string): the key string
     text: str = ""
-    tool: Optional[str] = None   # owning tool name (multi-tool packing, P5)
+    tool: Optional[str] = None  # owning tool name (multi-tool packing, P5)
 
     def span(self) -> Tuple[int, int]:
         return (self.char_start, self.char_end)
@@ -116,21 +114,36 @@ def _make_add(result: ParseResult, line_offset: int, tool: Optional[str]):
     text must be the raw substring of the line (so the char-offset contract
     holds); value is the canonical value (may differ, e.g. unescaped).
     """
-    def add(rel_start: int, text: str, value: object, segment: str,
-            selectable: bool, key: Optional[str] = None,
-            kind: str = "string") -> None:
+
+    def add(
+        rel_start: int,
+        text: str,
+        value: object,
+        segment: str,
+        selectable: bool,
+        key: Optional[str] = None,
+        kind: str = "string",
+    ) -> None:
         start = line_offset + rel_start
         end = start + len(text)
-        result.entries.append(Entry(
-            kind=kind, segment=segment, value=value,
-            char_start=start, char_end=end, selectable=selectable,
-            key=key, text=text, tool=tool,
-        ))
+        result.entries.append(
+            Entry(
+                kind=kind,
+                segment=segment,
+                value=value,
+                char_start=start,
+                char_end=end,
+                selectable=selectable,
+                key=key,
+                text=text,
+                tool=tool,
+            )
+        )
+
     return add
 
 
-def _parse_line(result: ParseResult, line: str, line_offset: int,
-                tool: Optional[str]) -> None:
+def _parse_line(result: ParseResult, line: str, line_offset: int, tool: Optional[str]) -> None:
     """Parse one line of rendered text into entries."""
     stripped = line.strip()
     if not stripped:
@@ -146,8 +159,7 @@ def _parse_line(result: ParseResult, line: str, line_offset: int,
     # Tool line: "<|tool|> name (desc)" — bridge anchor tagged with the tool.
     m = TOOL_RE.search(line)
     if m:
-        add(m.start(1), m.group(1), m.group(1), "schema", False,
-            kind="bridge_text")
+        add(m.start(1), m.group(1), m.group(1), "schema", False, kind="bridge_text")
         return
 
     # "<|none|>" anchor line — bridge (multi-tool packing, pipeline_io P5).
@@ -159,8 +171,7 @@ def _parse_line(result: ParseResult, line: str, line_offset: int,
     # Param line(s): "<|param|> name (desc)" — question anchors (bridge).
     if PARAM_RE.search(line):
         for m in PARAM_RE.finditer(line):
-            add(m.start(1), m.group(1), m.group(1), "schema", False,
-                kind="param_anchor")
+            add(m.start(1), m.group(1), m.group(1), "schema", False, kind="param_anchor")
         return
 
     # CTX_META line: "<|ctx_meta|> <|null|> | true | false | <|unresolved|>"
@@ -185,7 +196,7 @@ def _parse_line(result: ParseResult, line: str, line_offset: int,
 
     # CTX_TIME line: "<|ctx_time|> key=2026-10-23 | ..."
     if stripped.startswith("<|ctx_time|>"):
-        body = line[len("<|ctx_time|>"):]
+        body = line[len("<|ctx_time|>") :]
         base = line.index("<|ctx_time|>") + len("<|ctx_time|>")
         for m in TIME_ENTRY_RE.finditer(body):
             key, value = m.group("key"), m.group("value")
@@ -246,7 +257,7 @@ def _parse_line(result: ParseResult, line: str, line_offset: int,
 
     # CTX_RECENT line: "<|ctx_recent|> key="escaped value" | ..."
     if stripped.startswith("<|ctx_recent|>"):
-        body = line[len("<|ctx_recent|>"):]
+        body = line[len("<|ctx_recent|>") :]
         base = line.index("<|ctx_recent|>") + len("<|ctx_recent|>")
         for m in RECENT_ENTRY_RE.finditer(body):
             key, quoted = m.group("key"), m.group("value")
@@ -258,8 +269,7 @@ def _parse_line(result: ParseResult, line: str, line_offset: int,
             # key spans [idx, idx+len(key)); '=' at idx+len(key); '"' at +1
             interior_start = idx + len(key) + 2
             raw = quoted[1:-1]
-            add(interior_start, raw, _unescape(quoted), "recent", True,
-                key=key, kind="string")
+            add(interior_start, raw, _unescape(quoted), "recent", True, key=key, kind="string")
         return
 
 

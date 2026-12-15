@@ -12,7 +12,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import torch
 from torch.utils.data import Dataset
 
-from spancall.data.schema import GroundTruthCall, SpanTarget, Stratum, ToolDefinition, UnifiedSample
+from spancall.data.align import tooldef_to_template_tool
+from spancall.data.schema import GroundTruthCall, Stratum, UnifiedSample
 from spancall.lean.tensorize import (
     PAD_INDEX,
     LeanBatchCollate,
@@ -23,7 +24,6 @@ from spancall.lean.tensorize import (
 )
 from spancall.model.masks import CandidateMaskBuilder, _RowCtx
 from spancall.v4_1.template_prefix_causal import build_input_prefix_causal
-from spancall.data.align import tooldef_to_template_tool
 
 __all__ = [
     "tensorize_prefix_causal_sample",
@@ -96,7 +96,12 @@ def _match_param_positives(
                 _add(ci)
 
     # 3. Optional absent param with no value -> <|null|> slot if rendered
-    if not matched and arg_val is None and not getattr(param, "required", True) and null_ci is not None:
+    if (
+        not matched
+        and arg_val is None
+        and not getattr(param, "required", True)
+        and null_ci is not None
+    ):
         _add(null_ci)
 
     return matched
@@ -129,31 +134,47 @@ def tensorize_prefix_causal_sample(
         native_tools = list(sample.tools)
         gt_tool = native_tools[0]
         row_pack = (
-            jitter_pack_tools(int(pack_tools), sample.sample_id or gt_tool.name, seed=jitter_seed, min_tools=jitter_min_tools)
+            jitter_pack_tools(
+                int(pack_tools),
+                sample.sample_id or gt_tool.name,
+                seed=jitter_seed,
+                min_tools=jitter_min_tools,
+            )
             if (jitter and tool_pool is not None)
             else int(pack_tools)
         )
         if tool_pool is not None:
-            tool_candidates, _ = tool_pool.candidates_for(sample, gt_tool, row_pack, max_tools=max_tools)
+            tool_candidates, _ = tool_pool.candidates_for(
+                sample, gt_tool, row_pack, max_tools=max_tools
+            )
         else:
             tool_candidates = native_tools[:max_tools] if max_tools else native_tools
         gt_call = None
         gt_idx = PAD_INDEX
     else:
         gt_call = sample.ground_truth_calls[0]
-        src_gt_idx = next((i for i, t in enumerate(sample.tools) if t.name == gt_call.tool_name), None)
+        src_gt_idx = next(
+            (i for i, t in enumerate(sample.tools) if t.name == gt_call.tool_name), None
+        )
         if src_gt_idx is None:
             return None
         gt_tool = sample.tools[src_gt_idx]
         if not gt_tool.parameters:
             return None
         row_pack = (
-            jitter_pack_tools(int(pack_tools), sample.sample_id or gt_tool.name, seed=jitter_seed, min_tools=jitter_min_tools)
+            jitter_pack_tools(
+                int(pack_tools),
+                sample.sample_id or gt_tool.name,
+                seed=jitter_seed,
+                min_tools=jitter_min_tools,
+            )
             if (jitter and tool_pool is not None)
             else int(pack_tools)
         )
         if tool_pool is not None:
-            tool_candidates, gt_idx = tool_pool.candidates_for(sample, gt_tool, row_pack, max_tools=max_tools)
+            tool_candidates, gt_idx = tool_pool.candidates_for(
+                sample, gt_tool, row_pack, max_tools=max_tools
+            )
         else:
             tool_candidates = list(sample.tools)
             gt_idx = src_gt_idx
@@ -198,7 +219,8 @@ def tensorize_prefix_causal_sample(
 
     row_ctx = _RowCtx.for_row(out.entries, offsets, max_seq_len)
     t_entries = [
-        e for e in out.entries
+        e
+        for e in out.entries
         if getattr(e, "kind", None) == "bridge_text" and getattr(e, "tool", None) is not None
     ]
     tool_positions: List[int] = []
@@ -225,7 +247,8 @@ def tensorize_prefix_causal_sample(
 
     # Param anchors belonging to the GT tool in suffix
     p_entries = [
-        e for e in out.entries
+        e
+        for e in out.entries
         if getattr(e, "kind", None) == "param_anchor"
         and getattr(e, "tool", None) == gt_tool.name
         and getattr(e, "text", "") != "<|none|>"
@@ -255,7 +278,8 @@ def tensorize_prefix_causal_sample(
     )
 
     utt_entries = [
-        e for e in out.entries
+        e
+        for e in out.entries
         if getattr(e, "segment", None) == "utterance" and getattr(e, "selectable", False)
     ]
     utt_char_start = min((e.char_start for e in utt_entries), default=None)
@@ -303,7 +327,9 @@ def tensorize_prefix_causal_sample(
     if stats is not None:
         stats["kept_rows"] = int(stats.get("kept_rows", 0)) + 1
         stats["prefix_tokens_sum"] = int(stats.get("prefix_tokens_sum", 0)) + prefix_len
-        stats["suffix_tokens_sum"] = int(stats.get("suffix_tokens_sum", 0)) + (len(ids) - prefix_len)
+        stats["suffix_tokens_sum"] = int(stats.get("suffix_tokens_sum", 0)) + (
+            len(ids) - prefix_len
+        )
 
     return {
         "input_ids": torch.tensor(ids, dtype=torch.long),

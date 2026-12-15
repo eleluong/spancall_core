@@ -37,10 +37,12 @@ def test_normalize_bfcl_types() -> None:
 
 
 def test_extract_bfcl_utterance_with_system() -> None:
-    q = [[
-        {"role": "system", "content": "You are a helpful assistant."},
-        {"role": "user", "content": "Book a flight to Hanoi."},
-    ]]
+    q = [
+        [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "Book a flight to Hanoi."},
+        ]
+    ]
     utt, sys_prompt = extract_bfcl_utterance(q)
     assert sys_prompt == "You are a helpful assistant."
     assert "You are a helpful assistant." in utt
@@ -50,36 +52,42 @@ def test_extract_bfcl_utterance_with_system() -> None:
 def test_openai_tool_name_sanitization_roundtrip(tmp_path: Path) -> None:
     _write_jsonl(
         tmp_path / "BFCL_v3_live_multiple.json",
-        [{
-            "id": "live_multiple_0",
-            "question": [[{"role": "user", "content": "Change my latte to large."}]],
-            "function": [
-                {
-                    "name": "ChaDri.change_drink",
-                    "description": "Change drink",
-                    "parameters": {
-                        "type": "dict",
-                        "properties": {
-                            "drink_id": {"type": "string"},
-                            "prefs": {"type": "dict"},
+        [
+            {
+                "id": "live_multiple_0",
+                "question": [[{"role": "user", "content": "Change my latte to large."}]],
+                "function": [
+                    {
+                        "name": "ChaDri.change_drink",
+                        "description": "Change drink",
+                        "parameters": {
+                            "type": "dict",
+                            "properties": {
+                                "drink_id": {"type": "string"},
+                                "prefs": {"type": "dict"},
+                            },
+                            "required": ["drink_id"],
                         },
-                        "required": ["drink_id"],
-                    },
-                }
-            ],
-        }],
+                    }
+                ],
+            }
+        ],
     )
     _write_jsonl(
         tmp_path / "possible_answer" / "BFCL_v3_live_multiple.json",
-        [{
-            "id": "live_multiple_0",
-            "ground_truth": [{
-                "ChaDri.change_drink": {
-                    "drink_id": ["latte"],
-                    "prefs": [{"size": ["large"]}, ""],
-                }
-            }],
-        }],
+        [
+            {
+                "id": "live_multiple_0",
+                "ground_truth": [
+                    {
+                        "ChaDri.change_drink": {
+                            "drink_id": ["latte"],
+                            "prefs": [{"size": ["large"]}, ""],
+                        }
+                    }
+                ],
+            }
+        ],
     )
 
     samples = list(BFCLLoader(str(tmp_path), category="live_multiple").load())
@@ -95,18 +103,26 @@ def test_openai_tool_name_sanitization_roundtrip(tmp_path: Path) -> None:
     assert s2o[safe] == "ChaDri.change_drink"
 
     # Optional prefs omitted -> should pass
-    v_ok = score_bfcl_prediction(s, {"hit": True, "tool_name": "ChaDri.change_drink", "payload": {"drink_id": "Latte"}})
+    v_ok = score_bfcl_prediction(
+        s, {"hit": True, "tool_name": "ChaDri.change_drink", "payload": {"drink_id": "Latte"}}
+    )
     assert v_ok["passed"] is True
 
     # Nested dict prefs provided -> should pass
     v_nested = score_bfcl_prediction(
         s,
-        {"hit": True, "tool_name": "ChaDri.change_drink", "payload": {"drink_id": "latte", "prefs": {"size": "large"}}},
+        {
+            "hit": True,
+            "tool_name": "ChaDri.change_drink",
+            "payload": {"drink_id": "latte", "prefs": {"size": "large"}},
+        },
     )
     assert v_nested["passed"] is True
 
     # Wrong value -> value_mismatch
-    v_bad = score_bfcl_prediction(s, {"hit": True, "tool_name": "ChaDri.change_drink", "payload": {"drink_id": "mocha"}})
+    v_bad = score_bfcl_prediction(
+        s, {"hit": True, "tool_name": "ChaDri.change_drink", "payload": {"drink_id": "mocha"}}
+    )
     assert v_bad["passed"] is False
     assert v_bad["error_type"] == "value_mismatch"
 
@@ -114,48 +130,64 @@ def test_openai_tool_name_sanitization_roundtrip(tmp_path: Path) -> None:
 def test_bfcl_loader_and_evaluator_simple_and_irrelevance(tmp_path: Path) -> None:
     _write_jsonl(
         tmp_path / "BFCL_v3_simple.json",
-        [{
-            "id": "simple_0",
-            "question": [[{"role": "user", "content": "Area of triangle base 10 height 5."}]],
-            "function": [{
-                "name": "calculate_triangle_area",
-                "description": "Area",
-                "parameters": {
-                    "type": "dict",
-                    "properties": {
-                        "base": {"type": "integer"},
-                        "height": {"type": "float"},
-                        "unit": {"type": "string"},
-                    },
-                    "required": ["base", "height"],
-                },
-            }],
-        }],
+        [
+            {
+                "id": "simple_0",
+                "question": [[{"role": "user", "content": "Area of triangle base 10 height 5."}]],
+                "function": [
+                    {
+                        "name": "calculate_triangle_area",
+                        "description": "Area",
+                        "parameters": {
+                            "type": "dict",
+                            "properties": {
+                                "base": {"type": "integer"},
+                                "height": {"type": "float"},
+                                "unit": {"type": "string"},
+                            },
+                            "required": ["base", "height"],
+                        },
+                    }
+                ],
+            }
+        ],
     )
     _write_jsonl(
         tmp_path / "possible_answer" / "BFCL_v3_simple.json",
-        [{
-            "id": "simple_0",
-            "ground_truth": [{
-                "calculate_triangle_area": {
-                    "base": [10],
-                    "height": [5],
-                    "unit": ["units", ""],
-                }
-            }],
-        }],
+        [
+            {
+                "id": "simple_0",
+                "ground_truth": [
+                    {
+                        "calculate_triangle_area": {
+                            "base": [10],
+                            "height": [5],
+                            "unit": ["units", ""],
+                        }
+                    }
+                ],
+            }
+        ],
     )
     _write_jsonl(
         tmp_path / "BFCL_v3_irrelevance.json",
-        [{
-            "id": "irrel_0",
-            "question": [[{"role": "user", "content": "What is the capital of France?"}]],
-            "function": [{
-                "name": "calculate_triangle_area",
-                "description": "Area",
-                "parameters": {"type": "dict", "properties": {"base": {"type": "integer"}}, "required": ["base"]},
-            }],
-        }],
+        [
+            {
+                "id": "irrel_0",
+                "question": [[{"role": "user", "content": "What is the capital of France?"}]],
+                "function": [
+                    {
+                        "name": "calculate_triangle_area",
+                        "description": "Area",
+                        "parameters": {
+                            "type": "dict",
+                            "properties": {"base": {"type": "integer"}},
+                            "required": ["base"],
+                        },
+                    }
+                ],
+            }
+        ],
     )
 
     simple = list(BFCLLoader(str(tmp_path), category="simple").load())
@@ -165,16 +197,28 @@ def test_bfcl_loader_and_evaluator_simple_and_irrelevance(tmp_path: Path) -> Non
     # Float 5.0 matches int 5, optional unit omitted
     res_simple = evaluate_bfcl_predictions(
         simple,
-        {"simple_0": {"hit": True, "tool_name": "calculate_triangle_area", "payload": {"base": 10, "height": 5.0}, "latency_ms": 12.5}},
+        {
+            "simple_0": {
+                "hit": True,
+                "tool_name": "calculate_triangle_area",
+                "payload": {"base": 10, "height": 5.0},
+                "latency_ms": 12.5,
+            }
+        },
     )
     assert res_simple["accuracy"] == 1.0
     assert res_simple["normal_n"] == 1
     assert res_simple["complex_n"] == 0
 
     # Irrelevance abstention passes; false hit fails
-    res_irrel_ok = evaluate_bfcl_predictions(irrel, {"irrel_0": {"hit": False, "tool_name": None, "payload": None}})
+    res_irrel_ok = evaluate_bfcl_predictions(
+        irrel, {"irrel_0": {"hit": False, "tool_name": None, "payload": None}}
+    )
     assert res_irrel_ok["accuracy"] == 1.0
-    res_irrel_bad = evaluate_bfcl_predictions(irrel, {"irrel_0": {"hit": True, "tool_name": "calculate_triangle_area", "payload": {"base": 1}}})
+    res_irrel_bad = evaluate_bfcl_predictions(
+        irrel,
+        {"irrel_0": {"hit": True, "tool_name": "calculate_triangle_area", "payload": {"base": 1}}},
+    )
     assert res_irrel_bad["accuracy"] == 0.0
     assert res_irrel_bad["error_counts"]["false_hit_on_irrelevance"] == 1
 
@@ -184,7 +228,7 @@ def test_bfcl_loader_and_evaluator_simple_and_irrelevance(tmp_path: Path) -> Non
 
 
 def test_bfcl_notebook_exists_and_valid_json() -> None:
-    nb_path = Path("notebooks/spancall_bfcl_eval.ipynb")
+    nb_path = Path("notebooks/eval/spancall_bfcl_eval.ipynb")
     assert nb_path.is_file()
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     assert nb["nbformat"] == 4
@@ -207,34 +251,40 @@ def test_bfcl_combination_pipeline_end_to_end(tmp_path: Path) -> None:
             {
                 "id": "s_scalar",
                 "question": [[{"role": "user", "content": "Area of triangle base 10 height 5."}]],
-                "function": [{
-                    "name": "calc_area",
-                    "description": "Area",
-                    "parameters": {
-                        "type": "dict",
-                        "properties": {
-                            "base": {"type": "integer"},
-                            "height": {"type": "integer"},
+                "function": [
+                    {
+                        "name": "calc_area",
+                        "description": "Area",
+                        "parameters": {
+                            "type": "dict",
+                            "properties": {
+                                "base": {"type": "integer"},
+                                "height": {"type": "integer"},
+                            },
+                            "required": ["base", "height"],
                         },
-                        "required": ["base", "height"],
-                    },
-                }],
+                    }
+                ],
             },
             {
                 "id": "s_complex",
-                "question": [[{"role": "user", "content": "Filter items ['a', 'b'] with limit 2."}]],
-                "function": [{
-                    "name": "filter_items",
-                    "description": "Filter",
-                    "parameters": {
-                        "type": "dict",
-                        "properties": {
-                            "items": {"type": "array", "items": {"type": "string"}},
-                            "limit": {"type": "integer"},
+                "question": [
+                    [{"role": "user", "content": "Filter items ['a', 'b'] with limit 2."}]
+                ],
+                "function": [
+                    {
+                        "name": "filter_items",
+                        "description": "Filter",
+                        "parameters": {
+                            "type": "dict",
+                            "properties": {
+                                "items": {"type": "array", "items": {"type": "string"}},
+                                "limit": {"type": "integer"},
+                            },
+                            "required": ["items", "limit"],
                         },
-                        "required": ["items", "limit"],
-                    },
-                }],
+                    }
+                ],
             },
         ],
     )
@@ -242,7 +292,10 @@ def test_bfcl_combination_pipeline_end_to_end(tmp_path: Path) -> None:
         tmp_path / "possible_answer" / "BFCL_v3_simple.json",
         [
             {"id": "s_scalar", "ground_truth": [{"calc_area": {"base": [10], "height": [5]}}]},
-            {"id": "s_complex", "ground_truth": [{"filter_items": {"items": [["a", "b"]], "limit": [2]}}]},
+            {
+                "id": "s_complex",
+                "ground_truth": [{"filter_items": {"items": [["a", "b"]], "limit": [2]}}],
+            },
         ],
     )
 
@@ -289,7 +342,9 @@ def test_bfcl_combination_pipeline_end_to_end(tmp_path: Path) -> None:
         "s_complex": llm_pred_row(
             "s_complex",
             LLMResponse(
-                tool_calls=[{"tool_name": "filter_items", "payload": {"items": ["a", "b"], "limit": 2}}],
+                tool_calls=[
+                    {"tool_name": "filter_items", "payload": {"items": ["a", "b"], "limit": 2}}
+                ],
                 prompt_tokens=320,
                 completion_tokens=60,
                 latency_ms=600.0,
@@ -348,18 +403,20 @@ def test_bfcl_empty_list_optional_and_array_of_dicts(tmp_path: Path) -> None:
             {
                 "id": "simple_arr_dict",
                 "question": [[{"role": "user", "content": "Query users age > 25"}]],
-                "function": [{
-                    "name": "database.query",
-                    "description": "Query",
-                    "parameters": {
-                        "type": "dict",
-                        "properties": {
-                            "conditions": {"type": "array"},
-                            "unused_opt": {"type": "array"},
+                "function": [
+                    {
+                        "name": "database.query",
+                        "description": "Query",
+                        "parameters": {
+                            "type": "dict",
+                            "properties": {
+                                "conditions": {"type": "array"},
+                                "unused_opt": {"type": "array"},
+                            },
+                            "required": ["conditions"],
                         },
-                        "required": ["conditions"],
-                    },
-                }],
+                    }
+                ],
             },
             {
                 "id": "simple_missing_gt",
@@ -370,15 +427,21 @@ def test_bfcl_empty_list_optional_and_array_of_dicts(tmp_path: Path) -> None:
     )
     _write_jsonl(
         tmp_path / "possible_answer" / "BFCL_v3_simple.json",
-        [{
-            "id": "simple_arr_dict",
-            "ground_truth": [{
-                "database.query": {
-                    "conditions": [[{"field": ["age"], "operation": [">"], "value": ["25"]}]],
-                    "unused_opt": [],
-                }
-            }],
-        }],
+        [
+            {
+                "id": "simple_arr_dict",
+                "ground_truth": [
+                    {
+                        "database.query": {
+                            "conditions": [
+                                [{"field": ["age"], "operation": [">"], "value": ["25"]}]
+                            ],
+                            "unused_opt": [],
+                        }
+                    }
+                ],
+            }
+        ],
     )
 
     samples = list(BFCLLoader(str(tmp_path), category="simple").load())
@@ -398,15 +461,31 @@ def test_strict_type_caster_si_unit_guard() -> None:
     caster = StrictTypeCaster()
 
     # Physical SI unit params -> strip unit, do NOT multiply
-    assert caster.cast_parameter("5000m", ParameterSchema("sea_level", "Sea level in meters", "integer")) == (True, 5000)
-    assert caster.cast_parameter("5m", ParameterSchema("base", "Base of triangle", "integer")) == (True, 5)
-    assert caster.cast_parameter("298K", ParameterSchema("temp", "Temperature in Kelvin", "integer")) == (True, 298)
-    assert caster.cast_parameter("298.5K", ParameterSchema("temp", "Temperature", "number")) == (True, 298.5)
+    assert caster.cast_parameter(
+        "5000m", ParameterSchema("sea_level", "Sea level in meters", "integer")
+    ) == (True, 5000)
+    assert caster.cast_parameter("5m", ParameterSchema("base", "Base of triangle", "integer")) == (
+        True,
+        5,
+    )
+    assert caster.cast_parameter(
+        "298K", ParameterSchema("temp", "Temperature in Kelvin", "integer")
+    ) == (True, 298)
+    assert caster.cast_parameter("298.5K", ParameterSchema("temp", "Temperature", "number")) == (
+        True,
+        298.5,
+    )
 
     # Financial/count params -> k/m/b multipliers still apply
-    assert caster.cast_parameter("5k", ParameterSchema("budget", "Budget in USD", "integer")) == (True, 5000)
-    assert caster.cast_parameter("2m", ParameterSchema("views", "View count", "integer")) == (True, 2_000_000)
-    assert caster.cast_parameter("1.5M", ParameterSchema("revenue", "Revenue", "number")) == (True, 1_500_000.0)
-
-
-
+    assert caster.cast_parameter("5k", ParameterSchema("budget", "Budget in USD", "integer")) == (
+        True,
+        5000,
+    )
+    assert caster.cast_parameter("2m", ParameterSchema("views", "View count", "integer")) == (
+        True,
+        2_000_000,
+    )
+    assert caster.cast_parameter("1.5M", ParameterSchema("revenue", "Revenue", "number")) == (
+        True,
+        1_500_000.0,
+    )

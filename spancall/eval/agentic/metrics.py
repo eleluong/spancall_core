@@ -11,6 +11,7 @@ from spancall.agent.trace import ExecutionTrace, RoutingDecision
 @dataclass
 class AgentMetrics:
     """End-to-end multi-turn agent evaluation metrics."""
+
     total_tasks: int = 0
     task_success_rate: float = 0.0
     average_turns_per_task: float = 0.0
@@ -70,12 +71,8 @@ def aggregate_metrics(traces: List[ExecutionTrace]) -> AgentMetrics:
             else:
                 bad_calls += 1
                 seen_bad_call = True
-    m.tool_call_accuracy_per_step = (
-        successful_tool_steps / tool_steps if tool_steps else 0.0
-    )
-    m.recovery_rate_after_bad_call = (
-        recovered_after_bad / bad_calls if bad_calls else 0.0
-    )
+    m.tool_call_accuracy_per_step = successful_tool_steps / tool_steps if tool_steps else 0.0
+    m.recovery_rate_after_bad_call = recovered_after_bad / bad_calls if bad_calls else 0.0
 
     # --- fast-path utilization ----------------------------------------------- #
     # HYBRID_FILL counts as eligible AND as a hit: the fast path produced the

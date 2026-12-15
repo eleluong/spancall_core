@@ -12,6 +12,7 @@ from typing import Any, Dict, List
 @dataclass
 class ToolCallMetrics:
     """Tool-call evaluation metrics reported across strata."""
+
     # Core performance
     total_samples: int = 0
     tool_accuracy: float = 0.0

@@ -195,14 +195,12 @@ def plan_hybrid_fill(
     # required params; if it was a low-margin/confidence gate abstain (no missing
     # required params), ask the LLM via plain JSON to fill all params of this
     # single selected tool (still zero distractor tools, zero tools=[] wrapper).
-    known = {
-        k: v
-        for k, v in dict(lean_pred.get("payload_partial") or {}).items()
-        if v is not None
-    }
+    known = {k: v for k, v in dict(lean_pred.get("payload_partial") or {}).items() if v is not None}
     miss_opt = None
     if fill_optional:
-        miss_opt = [p.name for p in (schema.parameters or ()) if not p.required and p.name not in known]
+        miss_opt = [
+            p.name for p in (schema.parameters or ()) if not p.required and p.name not in known
+        ]
 
     if miss_req or miss_opt:
         missing = unresolved_param_names(schema, known, miss_req, miss_opt)
@@ -271,7 +269,9 @@ def build_hybrid_fill_request(
     OpenAI-compatible providers inject whenever ``tools`` is non-empty.
     """
     if plan.action != "fill" or plan.schema is None or not plan.missing:
-        raise ValueError(f"Plan for {plan.sample_id} is not a valid fill plan (action={plan.action}).")
+        raise ValueError(
+            f"Plan for {plan.sample_id} is not a valid fill plan (action={plan.action})."
+        )
 
     parts: List[str] = [sample.utterance]
     recent = [r for r in (sample.recent_context or []) if isinstance(r, dict)]
@@ -283,8 +283,7 @@ def build_hybrid_fill_request(
 
     param_by_name = {p.name: p for p in (plan.schema.parameters or ())}
     specs = [
-        _format_param_spec(param_by_name[m]) if m in param_by_name else m
-        for m in plan.missing
+        _format_param_spec(param_by_name[m]) if m in param_by_name else m for m in plan.missing
     ]
     known_line = (
         f"Known: {json.dumps(plan.known, ensure_ascii=False, sort_keys=True)}\n"
@@ -372,7 +371,7 @@ def call_json_fill_sdk(
                 continue
             if attempt >= max_retries or not _is_retryable_error(exc):
                 break
-            delay = base_backoff * (2 ** attempt) + random.uniform(0.0, 0.5)
+            delay = base_backoff * (2**attempt) + random.uniform(0.0, 0.5)
             sleep_fn(delay)
 
     latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -553,7 +552,11 @@ def finalize_hybrid_fill_row(
             "abstain_reason": "missing_fill_response",
             "routed_from": f"{plan.mode}_abstain",
             "latency_ms": lean_lat,
-            "features": {"prompt_tokens": 0, "completion_tokens": 0, "llm_error": "missing_fill_response"},
+            "features": {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "llm_error": "missing_fill_response",
+            },
         }
 
     filled_args = _flatten_matching_dotted(

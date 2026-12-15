@@ -102,11 +102,13 @@ class ReActAgentLoop(BaseAgentLoop):
         """
         t0 = time.perf_counter()
         mode: RouterMode = (
-            self.router.mode if isinstance(self.router.mode, RouterMode)
+            self.router.mode
+            if isinstance(self.router.mode, RouterMode)
             else RouterMode(self.router.mode)
         )
         variant: IntegrationVariant = (
-            self.router.variant if isinstance(self.router.variant, IntegrationVariant)
+            self.router.variant
+            if isinstance(self.router.variant, IntegrationVariant)
             else IntegrationVariant(self.router.variant)
         )
 
@@ -136,7 +138,6 @@ class ReActAgentLoop(BaseAgentLoop):
                 recent_features = {}
             else:
                 from spancall.agent.context import (
-                    extract_output_keys,
                     latest_user_utterance,
                     rows_from_messages,
                     select_recent_context,
@@ -200,8 +201,10 @@ class ReActAgentLoop(BaseAgentLoop):
                     chain_keys = set(pending_chain_keys)
                     pending_chain_keys.clear()
                     unlocked = [
-                        t for t in available_tools
-                        if str(getattr(t, "risk_tier", "low") or "low").lower() in ("low", "read_only", "")
+                        t
+                        for t in available_tools
+                        if str(getattr(t, "risk_tier", "low") or "low").lower()
+                        in ("low", "read_only", "")
                         and any(
                             getattr(p, "required", False) and p.name in chain_keys
                             for p in (t.parameters or ())
@@ -255,6 +258,7 @@ class ReActAgentLoop(BaseAgentLoop):
                 # Now let the LLM handle policy, confirmation, high-risk writes, or prose.
                 if self.router.virtual_routing_tools:
                     from spancall.agent.router import make_virtual_routing_tools
+
                     v_tools = make_virtual_routing_tools()
                     v_res = self.router.resolver.try_resolve_candidates(
                         v_tools, turn_utterance, recent_context=turn_context
@@ -272,7 +276,8 @@ class ReActAgentLoop(BaseAgentLoop):
                         turn_utterance, messages, available_tools
                     )
             elif (
-                mode in (
+                mode
+                in (
                     RouterMode.ROUTER,
                     RouterMode.ROUTER_SCHEMA,
                     RouterMode.HYBRID_FILL,
@@ -305,13 +310,17 @@ class ReActAgentLoop(BaseAgentLoop):
             if isinstance(step.spancall_features, dict):
                 step.spancall_features.update(recent_features)
                 step.spancall_features["context_trimmed"] = trimmed_count
-                resolver_max_seq = getattr(getattr(self.router, "resolver", None), "max_seq_len", None)
+                resolver_max_seq = getattr(
+                    getattr(self.router, "resolver", None), "max_seq_len", None
+                )
                 seq_tok = (
                     step.spancall_features.get("seq_tokens")
                     or step.spancall_features.get("seq_len")
                     or step.spancall_features.get("num_tokens")
                 )
-                abstain_str = str(step.spancall_features.get("spancall_abstain_reason") or "").lower()
+                abstain_str = str(
+                    step.spancall_features.get("spancall_abstain_reason") or ""
+                ).lower()
                 if (
                     step.spancall_features.get("context_overflow_seq")
                     or "overflow" in abstain_str
@@ -348,13 +357,18 @@ class ReActAgentLoop(BaseAgentLoop):
                         messages.append({"role": "user", "content": str(user_reply)})
 
             trace.steps.append(step)
-            trace.total_llm_calls += 1 if step.decision in (
-                RoutingDecision.LLM_FALLBACK,
-                RoutingDecision.SHADOW_COMPARISON,
-                RoutingDecision.HYBRID_FILL,
-                RoutingDecision.SPANCALL_REPLY_ROUTE,
-                RoutingDecision.SPANCALL_DELEGATE_ROUTE,
-            ) else 0
+            trace.total_llm_calls += (
+                1
+                if step.decision
+                in (
+                    RoutingDecision.LLM_FALLBACK,
+                    RoutingDecision.SHADOW_COMPARISON,
+                    RoutingDecision.HYBRID_FILL,
+                    RoutingDecision.SPANCALL_REPLY_ROUTE,
+                    RoutingDecision.SPANCALL_DELEGATE_ROUTE,
+                )
+                else 0
+            )
             if step.decision in (
                 RoutingDecision.SPANCALL_HIT,
                 RoutingDecision.SPANCALL_ABSTAIN,
@@ -411,7 +425,8 @@ class ReActAgentLoop(BaseAgentLoop):
         step.tool_arguments = dict(arguments)
         step.tool_execution_success = True
         step.tool_output = (
-            exec_result.output if isinstance(exec_result.output, str)
+            exec_result.output
+            if isinstance(exec_result.output, str)
             else _stringify(exec_result.output)
         )
         content = step.tool_output if step.tool_output else ""
@@ -464,9 +479,12 @@ class ReActAgentLoop(BaseAgentLoop):
                 for t in available_tools
                 if str(getattr(t, "risk_tier", "low") or "low").lower() == "high"
             }
-            executed_calls.intersection_update({ck for ck in executed_calls if ck[0] in high_risk_names})
+            executed_calls.intersection_update(
+                {ck for ck in executed_calls if ck[0] in high_risk_names}
+            )
         step.tool_output = (
-            exec_result.output if isinstance(exec_result.output, str)
+            exec_result.output
+            if isinstance(exec_result.output, str)
             else _stringify(exec_result.output)
         )
         content = step.tool_output if step.tool_output else ""
@@ -485,8 +503,7 @@ class ReActAgentLoop(BaseAgentLoop):
             turn_index=turn,
             user_input=user_input,
             decision=(
-                RoutingDecision.SPANCALL_HIT if result.get("hit")
-                else RoutingDecision.LLM_FALLBACK
+                RoutingDecision.SPANCALL_HIT if result.get("hit") else RoutingDecision.LLM_FALLBACK
             ),
             selected_tool=result.get("tool_name"),
             tool_arguments=result.get("arguments"),
@@ -501,6 +518,7 @@ def _stringify(value: Any) -> str:
         return value
     try:
         import json
+
         return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
     except (TypeError, ValueError):
         return str(value)

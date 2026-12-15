@@ -22,14 +22,14 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Sequence, Tuple
 
 from spancall.agent.trace import ExecutionTrace
-from spancall.eval.agentic.metrics import AgentMetrics
-from spancall.eval.agentic.metrics import aggregate_metrics
+from spancall.eval.agentic.metrics import AgentMetrics, aggregate_metrics
 from spancall.eval.cost import CostMetrics, CostModel
 
 
 @dataclass
 class ComparativeStudyResult:
     """Formal research comparison between baseline normal agent and SpanCall agent."""
+
     baseline_metrics: AgentMetrics
     spancall_metrics: AgentMetrics
     task_success_delta: float = 0.0

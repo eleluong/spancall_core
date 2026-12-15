@@ -55,7 +55,7 @@ class OptimizationConfig:
     batch_size: int = 64
     num_epochs: int = 4
     mixed_precision: str = "bf16"
-    max_pos: int = 3              # T3: positive slots per param (1 = top-1 only)
+    max_pos: int = 3  # T3: positive slots per param (1 = top-1 only)
 
     # ---- Optimizer / schedule / batching (measured on the 0.2-fraction runs) --
     #
@@ -76,13 +76,13 @@ class OptimizationConfig:
     #
     # `optimizer`/`scheduler` are strings so a new choice fails loudly rather
     # than being silently ignored.
-    optimizer: str = "adamw"          # adamw | adamw_8bit (needs bitsandbytes)
+    optimizer: str = "adamw"  # adamw | adamw_8bit (needs bitsandbytes)
     scheduler: str = "cosine_warmup"  # cosine_warmup | constant | linear
-    effective_batch_size: int = 128   # rows per OPTIMIZER step (micro x accum)
+    effective_batch_size: int = 128  # rows per OPTIMIZER step (micro x accum)
     max_tokens_per_batch: int = 4096  # length-bucketed token cap for a micro-batch
-    min_lr_ratio: float = 0.10        # cosine floor as a fraction of the peak LR
-    label_smoothing: float = 0.0      # 0 disables; >0 smooths the tool CE
-    dropout: Optional[float] = None   # head dropout override (None => model.dropout)
+    min_lr_ratio: float = 0.10  # cosine floor as a fraction of the peak LR
+    label_smoothing: float = 0.0  # 0 disables; >0 smooths the tool CE
+    dropout: Optional[float] = None  # head dropout override (None => model.dropout)
     # Early stopping on the first eval split. `patience=0` disables it (old
     # behaviour: always run every epoch). `restore_best_on_exit` puts the best
     # epoch's weights back so the stage checkpoint is NOT the overfit final epoch.
@@ -173,8 +173,8 @@ class DataConfig:
     # inclusive; pack_tools is the CEILING of that draw (see class docstring).
     jitter_pack_tools: bool = True
     max_tools: Optional[int] = None  # R0.1: hard ceiling on rendered tools
-    max_calls: int = 4               # R0.4: resolver call budget (1 = single call)
-    call_min_prob: float = 0.25      # R0.4: H1 prob floor for an extra call
+    max_calls: int = 4  # R0.4: resolver call budget (1 = single call)
+    call_min_prob: float = 0.25  # R0.4: H1 prob floor for an extra call
     call_min_prob_ratio: float = 0.5  # R0.4: extra-call prob / top tool prob
     recent: RecentConfig = field(default_factory=RecentConfig)
 
@@ -192,6 +192,7 @@ class DataConfig:
 @dataclass
 class AgentConfig:
     """Agent runtime configuration."""
+
     mode: str = "router"
     integration: str = "s_skip"
     # Hugging Face Inference Providers router (OpenAI-compatible, keyed by
@@ -221,25 +222,25 @@ class TrainingConfig:
     data_dir: str = "data/processed"
     # ---- VRAM levers (notebook-friendly; all default OFF so existing
     # ---- configs/behavior are unchanged unless explicitly enabled) ----------
-    gradient_checkpointing: bool = False   # backbone.gradient_checkpointing_enable
+    gradient_checkpointing: bool = False  # backbone.gradient_checkpointing_enable
     freeze_encoder_stages: List[str] = field(default_factory=list)  # e.g. ["T0", "T1"]
     eval_splits: List[str] = field(default_factory=list)  # A6: per-epoch held-out evaluation splits
-    eval_limit: int = 500                  # row cap per eval split to keep epoch wall-time bounded
+    eval_limit: int = 500  # row cap per eval split to keep epoch wall-time bounded
     # ---- Lean v3: mid-training probe eval (T13) -----------------------------
     # Per-epoch scoring gives 3 points for a 3-epoch run, so the overfit knee
     # between two of them is invisible. A SMALL probe split (disjoint from the
     # large evaluation set, which is scored once at the end) sampled every
     # `probe_every_steps` optimiser steps turns that into a curve.
-    probe_split: str = ""                  # tensorized split to score (e.g. "probe"); "" disables
-    probe_every_steps: int = 0             # cadence in OPTIMISER steps; 0 => use probe_percent
-    probe_percent: float = 0.0             # fallback cadence: fraction of total optimiser steps
-    probe_limit: int = 300                 # row cap per probe pass (must stay small)
+    probe_split: str = ""  # tensorized split to score (e.g. "probe"); "" disables
+    probe_every_steps: int = 0  # cadence in OPTIMISER steps; 0 => use probe_percent
+    probe_percent: float = 0.0  # fallback cadence: fraction of total optimiser steps
+    probe_limit: int = 300  # row cap per probe pass (must stay small)
     # ---- Lean v3: W&B logging (T13) ----------------------------------------
     # Empty project => wandb is never imported, so the trainer stays
     # bit-identical and key-free for every existing caller.
     wandb_project: str = ""
     wandb_run_name: str = ""
-    wandb_mode: str = "online"             # "online" | "offline" | "disabled"
+    wandb_mode: str = "online"  # "online" | "offline" | "disabled"
     # ---- LoRA ablation (T10; default OFF so nothing changes unless asked) -----
     # Motivation (investigation §10.3): at the 0.2 data fraction only the two
     # heads were effectively being trained and the frozen encoder could never
@@ -248,8 +249,8 @@ class TrainingConfig:
     # it is missing, enabling this must FAIL LOUDLY rather than silently
     # train a full model (that is the `freeze_encoder_stages` bug all over again).
     use_lora: bool = False
-    lora_r: int = 16                       # rank of the low-rank update
-    lora_alpha: int = 32                   # LoRA scaling numerator (alpha / r)
+    lora_r: int = 16  # rank of the low-rank update
+    lora_alpha: int = 32  # LoRA scaling numerator (alpha / r)
     lora_dropout: float = 0.05
     # Adapters usually want a much higher LR than a full fine-tune of the same
     # block, so this gets its OWN optimizer group rather than sharing lr_encoder.

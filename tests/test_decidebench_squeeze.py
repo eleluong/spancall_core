@@ -4,13 +4,8 @@
 from __future__ import annotations
 
 import math
-import sys
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
-
-from decidebench_lib import (  # noqa: E402
+from scripts.decidebench.decidebench_lib import (
     aggregate_scores,
     apply_pmi,
     build_request,
@@ -112,8 +107,16 @@ def test_loo_prior_and_pmi_determinism():
     assert math.isclose(priors[0]["opt_a"], 0.2, rel_tol=1e-9)
     assert math.isclose(priors[1]["opt_a"], 0.8, rel_tol=1e-9)
 
-    s1 = apply_pmi({"opt_a": math.log(0.8), "opt_b": math.log(0.1), "opt_c": math.log(0.1)}, priors[0], alpha=0.5)
-    s2 = apply_pmi({"opt_a": math.log(0.8), "opt_b": math.log(0.1), "opt_c": math.log(0.1)}, priors[0], alpha=0.5)
+    s1 = apply_pmi(
+        {"opt_a": math.log(0.8), "opt_b": math.log(0.1), "opt_c": math.log(0.1)},
+        priors[0],
+        alpha=0.5,
+    )
+    s2 = apply_pmi(
+        {"opt_a": math.log(0.8), "opt_b": math.log(0.1), "opt_c": math.log(0.1)},
+        priors[0],
+        alpha=0.5,
+    )
     assert s1 == s2
 
     res = evaluate_predictions([it1, it2], [s1, s1])

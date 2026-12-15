@@ -24,6 +24,7 @@ class RoutingDecision(str, Enum):
 @dataclass
 class StepTrace:
     """Telemetry recorded for a single agent turn."""
+
     turn_index: int
     user_input: str
     decision: RoutingDecision
@@ -42,6 +43,7 @@ class StepTrace:
 @dataclass
 class ExecutionTrace:
     """Full task trajectory trace."""
+
     task_id: str
     environment_name: str
     mode: str  # "normal_agent", "spancall_agent", "shadow"

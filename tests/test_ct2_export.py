@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 import torch
 
-
 ctranslate2 = pytest.importorskip("ctranslate2")
 
 

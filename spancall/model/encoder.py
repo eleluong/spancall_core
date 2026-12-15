@@ -18,14 +18,13 @@ Implementation notes (plan §3.2.1):
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
 import importlib.util
+from abc import ABC, abstractmethod
 from typing import Any, List, Optional, Union
 
 import torch
 import torch.nn as nn
 from transformers import AutoModel
-
 
 _DTYPE_MAP = {
     "bf16": torch.bfloat16,
@@ -97,7 +96,10 @@ def resolve_torch_dtype(
     if torch_dtype is None or str(torch_dtype).strip() == "":
         # FlashAttention-2 requires fp16 or bf16; pick bf16 on Ampere+ CUDA.
         if attn_implementation == "flash_attention_2":
-            if torch.cuda.is_available() and getattr(torch.cuda, "is_bf16_supported", lambda: False)():
+            if (
+                torch.cuda.is_available()
+                and getattr(torch.cuda, "is_bf16_supported", lambda: False)()
+            ):
                 return torch.bfloat16
             return torch.float16
         return None
@@ -105,7 +107,10 @@ def resolve_torch_dtype(
     if val == "auto":
         use_cuda = torch.cuda.is_available() and (device is None or str(device).startswith("cuda"))
         if attn_implementation == "flash_attention_2" or use_cuda:
-            if torch.cuda.is_available() and getattr(torch.cuda, "is_bf16_supported", lambda: False)():
+            if (
+                torch.cuda.is_available()
+                and getattr(torch.cuda, "is_bf16_supported", lambda: False)()
+            ):
                 return torch.bfloat16
             if use_cuda:
                 return torch.float16
@@ -113,8 +118,7 @@ def resolve_torch_dtype(
     if val in _DTYPE_MAP:
         return _DTYPE_MAP[val]
     raise ValueError(
-        f"Unsupported torch_dtype {torch_dtype!r}; "
-        "expected one of 'auto', 'bf16', 'fp16', 'fp32'."
+        f"Unsupported torch_dtype {torch_dtype!r}; expected one of 'auto', 'bf16', 'fp16', 'fp32'."
     )
 
 
@@ -201,7 +205,11 @@ class SpanCallTransformerEncoder(BaseEncoder, nn.Module):
                 load_kwargs["trust_remote_code"] = True
             if resolved_attn is not None and "attn_implementation" not in load_kwargs:
                 load_kwargs["attn_implementation"] = resolved_attn
-            if resolved_dtype is not None and "torch_dtype" not in load_kwargs and "dtype" not in load_kwargs:
+            if (
+                resolved_dtype is not None
+                and "torch_dtype" not in load_kwargs
+                and "dtype" not in load_kwargs
+            ):
                 load_kwargs["torch_dtype"] = resolved_dtype
             self.backbone = AutoModel.from_pretrained(model_name_or_path, **load_kwargs)
             if self.attn_implementation is None:
@@ -324,9 +332,7 @@ class SpanCallTransformerEncoder(BaseEncoder, nn.Module):
                 "pass `tokenizer=` to the constructor or set `self.tokenizer`."
             )
 
-        added = self.tokenizer.add_special_tokens(
-            {"additional_special_tokens": list(tokens)}
-        )
+        added = self.tokenizer.add_special_tokens({"additional_special_tokens": list(tokens)})
 
         emb = self.backbone.get_input_embeddings()
         old_num = int(emb.num_embeddings)

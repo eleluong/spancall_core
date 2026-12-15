@@ -154,15 +154,17 @@ def compute_lean_pointer_loss(
     # ``logsumexp(z) - mean(pos_logits)`` keeps a positive gradient until every
     # element span carries mass, which is what the list decoder needs.
     n_valid = valid.sum(-1).clamp(min=1)  # (B, K), avoid div-by-0 on empty rows
-    multi = (n_pos > 1).unsqueeze(-1)     # (B, K, 1)
+    multi = (n_pos > 1).unsqueeze(-1)  # (B, K, 1)
     # zero (NOT -inf) on invalid slots before summing: -inf * 0 = NaN.
-    mean_pos = torch.where(valid, pos_logits, torch.zeros_like(pos_logits)).sum(-1) / n_valid  # (B, K)
+    mean_pos = (
+        torch.where(valid, pos_logits, torch.zeros_like(pos_logits)).sum(-1) / n_valid
+    )  # (B, K)
     # On no-positive rows pos_logits is all zeros and mean is 0; the final
     # masking below zeroes those rows anyway.
-    marginal = torch.logsumexp(pos_logits, dim=-1)   # (B, K)
+    marginal = torch.logsumexp(pos_logits, dim=-1)  # (B, K)
     numerator = torch.where(multi.squeeze(-1), mean_pos, marginal)
-    denominator = torch.logsumexp(z, dim=-1)           # (B, K)
-    losses = denominator - numerator                   # (B, K)
+    denominator = torch.logsumexp(z, dim=-1)  # (B, K)
+    losses = denominator - numerator  # (B, K)
 
     # Zero out rows with no positive groundings
     losses = torch.where(n_pos > 0, losses, torch.zeros_like(losses))
@@ -205,7 +207,9 @@ class LeanLossContainer(nn.Module):
             dict containing "loss" and detached scalar components.
         """
         out: Dict[str, Any] = {}
-        total_loss = torch.tensor(0.0, device=predictions["span_logits"].device if "span_logits" in predictions else "cpu")
+        total_loss = torch.tensor(
+            0.0, device=predictions["span_logits"].device if "span_logits" in predictions else "cpu"
+        )
 
         # NOTE on the reported `*_sum` / `*_count` pairs below.
         #
@@ -290,4 +294,3 @@ class LeanLossContainer(nn.Module):
 
         out["loss"] = total_loss
         return out
-

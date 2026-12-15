@@ -5,12 +5,14 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
+
 from spancall.data.schema import ToolDefinition
 
 
 @dataclass
 class ToolExecutionResult:
     """Output of executing a tool in the environment."""
+
     success: bool
     output: Any
     error: Optional[str] = None

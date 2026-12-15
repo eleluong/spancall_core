@@ -19,6 +19,7 @@ from span_template.sanitize import check_recent_value
 
 class ContextBudgetError(ValueError):
     """Raised when context/transcript length exceeds safety limits."""
+
     pass
 
 
@@ -102,19 +103,25 @@ def flatten_tool_output(
     if isinstance(parsed, (dict, list)):
         leaves = _recurse(parsed, "")
         for path, val_str in leaves:
-            key = sanitize_key(f"t{turn_idx}_{base_name}_{path}" if path else f"t{turn_idx}_{base_name}")
-            rows.append({
-                "key": key,
-                "value": val_str,
-                "source": "tool_output",
-            })
+            key = sanitize_key(
+                f"t{turn_idx}_{base_name}_{path}" if path else f"t{turn_idx}_{base_name}"
+            )
+            rows.append(
+                {
+                    "key": key,
+                    "value": val_str,
+                    "source": "tool_output",
+                }
+            )
     else:
         key = sanitize_key(f"t{turn_idx}_{base_name}")
-        rows.append({
-            "key": key,
-            "value": _normalize_recent_value(parsed),
-            "source": "tool_output",
-        })
+        rows.append(
+            {
+                "key": key,
+                "value": _normalize_recent_value(parsed),
+                "source": "tool_output",
+            }
+        )
 
     return rows
 
@@ -150,11 +157,13 @@ def rows_from_messages(
                 key = sanitize_key(f"turn_{turn_idx}_{role}")
                 norm_val = _normalize_recent_value(content)
                 if norm_val:
-                    rows.append({
-                        "key": key,
-                        "value": norm_val,
-                        "source": "conversation",
-                    })
+                    rows.append(
+                        {
+                            "key": key,
+                            "value": norm_val,
+                            "source": "conversation",
+                        }
+                    )
     return rows
 
 
@@ -171,7 +180,9 @@ def estimate_tokens(text_or_rows: Any, tokenizer: Optional[Any] = None) -> int:
             if isinstance(text_or_rows, str):
                 return len(tokenizer.encode(text_or_rows))
             if isinstance(text_or_rows, (list, tuple)):
-                rendered = " ".join(f"{_row_field(r, 'key')} {_row_field(r, 'value')}" for r in text_or_rows)
+                rendered = " ".join(
+                    f"{_row_field(r, 'key')} {_row_field(r, 'value')}" for r in text_or_rows
+                )
                 return len(tokenizer.encode(rendered))
         except Exception:
             pass
@@ -179,7 +190,9 @@ def estimate_tokens(text_or_rows: Any, tokenizer: Optional[Any] = None) -> int:
     if isinstance(text_or_rows, str):
         return max(1, len(text_or_rows) // 4)
     if isinstance(text_or_rows, (list, tuple)):
-        total_chars = sum(len(_row_field(r, "key")) + len(_row_field(r, "value")) + 8 for r in text_or_rows)
+        total_chars = sum(
+            len(_row_field(r, "key")) + len(_row_field(r, "value")) + 8 for r in text_or_rows
+        )
         return max(1, total_chars // 4)
     return 1
 
@@ -189,7 +202,9 @@ def _extract_tool_keywords(tools: Sequence[Any]) -> Set[str]:
     keywords: Set[str] = set()
     for t in tools:
         name = getattr(t, "name", None) or (t.get("name") if isinstance(t, dict) else "")
-        desc = getattr(t, "description", None) or (t.get("description") if isinstance(t, dict) else "")
+        desc = getattr(t, "description", None) or (
+            t.get("description") if isinstance(t, dict) else ""
+        )
         params = (
             getattr(t, "parameters", None)
             or getattr(t, "params", None)
@@ -205,7 +220,9 @@ def _extract_tool_keywords(tools: Sequence[Any]) -> Set[str]:
         if isinstance(params, list):
             for p in params:
                 p_name = getattr(p, "name", None) or (p.get("name") if isinstance(p, dict) else "")
-                p_desc = getattr(p, "description", None) or (p.get("description") if isinstance(p, dict) else "")
+                p_desc = getattr(p, "description", None) or (
+                    p.get("description") if isinstance(p, dict) else ""
+                )
                 for text in (p_name, p_desc):
                     if text:
                         for word in re.findall(r"[A-Za-z0-9_]+", text.lower()):
@@ -331,7 +348,11 @@ def select_recent_context(
             # Prioritize relevant rows first, then shorter scalar values, preserving order.
             ranked = sorted(
                 idxs,
-                key=lambda i: (0 if _is_relevant(valid_rows[i]) else 1, len(valid_rows[i].get("value", "")), i),
+                key=lambda i: (
+                    0 if _is_relevant(valid_rows[i]) else 1,
+                    len(valid_rows[i].get("value", "")),
+                    i,
+                ),
             )
             kept = set(ranked[:max_rows_per_tool])
             for i in idxs:
@@ -349,7 +370,9 @@ def select_recent_context(
     final_tokens = 0
     if candidate_rows:
         # Fast O(N) token budgeting: avoid redundant tokenizer.encode calls.
-        total_chars = sum(len(r.get("key", "")) + len(r.get("value", "")) + 2 for r in candidate_rows)
+        total_chars = sum(
+            len(r.get("key", "")) + len(r.get("value", "")) + 2 for r in candidate_rows
+        )
         if tokenizer is None:
             while candidate_rows and estimate_tokens(candidate_rows, None) > context_budget_tokens:
                 candidate_rows.pop(0)
@@ -447,10 +470,13 @@ def trim_messages(
         return estimate_tokens(raw, tokenizer)
 
     tool_unit_indices = [
-        idx for idx, u in enumerate(units)
+        idx
+        for idx, u in enumerate(units)
         if any(m.get("role") == "tool" or m.get("tool_calls") for m in u)
     ]
-    protected_tool_indices = set(tool_unit_indices[-keep_last_tool_turns:]) if keep_last_tool_turns > 0 else set()
+    protected_tool_indices = (
+        set(tool_unit_indices[-keep_last_tool_turns:]) if keep_last_tool_turns > 0 else set()
+    )
 
     current_units = list(units)
     trimmed_count = 0
