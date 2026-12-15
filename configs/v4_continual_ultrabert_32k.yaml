@@ -1,0 +1,81 @@
+# SpanCall v4 Continual Training — UltraBERT-32K (Warm-Start from v4)
+#
+# Adapts `convoicon/spancall-lean-v4-ultrabert` on the <=3,000-sample continual
+# mix (600 DecideBench examples + 1,050 multi-hop agent traces + 1,350 v4 replay)
+# without training from scratch.
+
+experiment:
+  name: "spancall_v4_continual_ultrabert_32k"
+  seed: 42
+  output_dir: "results/v4_continual_ultrabert_32k"
+  data_dir: "data/tensorized_v4_continual_ultrabert"
+
+data:
+  fraction: 1.0
+  pack_tools: 6
+  jitter_pack_tools: true
+  max_calls: 1
+  call_min_prob: 0.25
+  call_min_prob_ratio: 0.5
+  recent:
+    k_recent: 64
+    context_budget_tokens: 6144
+
+model:
+  backbone_name: "dmis-lab/UltraBERT-380M"
+  init_from: "convoicon/spancall-lean-v4-ultrabert"
+  trust_remote_code: true
+  head_dim: 256
+  max_seq_len: 16384
+  max_span_width: 16
+  dropout: 0.1
+  attn_implementation: "auto"
+  torch_dtype: "bf16"
+
+optimization:
+  learning_rate_encoder: 5.0e-6
+  learning_rate_head: 2.0e-5
+  weight_decay: 0.01
+  warmup_ratio: 0.10
+  layerwise_decay: 1.0
+  batch_size: 4
+  effective_batch_size: 32
+  max_tokens_per_batch: 12288
+  optimizer: "adamw"
+  scheduler: "cosine_warmup"
+  min_lr_ratio: 0.10
+  label_smoothing: 0.05
+  num_epochs: 3
+  mixed_precision: "bf16"
+  early_stopping_patience: 2
+  early_stopping_min_delta: 1.0e-4
+  early_stopping_agg: "macro_mean"
+  restore_best_on_exit: true
+  max_pos: 1
+  lambda_pointer: 1.5
+  lambda_tool: 1.0
+  pointer_focal_gamma: 1.0
+  multi_pos_slot_weight: 1.5
+
+training:
+  gradient_accumulation_steps: 8
+  gradient_checkpointing: true
+  eval_splits:
+    - "dev_decide_unseen"
+    - "dev_agent"
+    - "dev_replay"
+  eval_limit: 500
+  probe_split: "dev_replay"
+  probe_every_steps: 30
+  probe_limit: 300
+  # Optional anti-forgetting LoRA arm (toggle true if dev_replay drops > 1.0 pp)
+  use_lora: false
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  lora_lr: 2.0e-4
+
+calibration:
+  target_precision: 0.95
+  confidence_level: 0.95
+  temperature_scaling: true
