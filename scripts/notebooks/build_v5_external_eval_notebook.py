@@ -249,7 +249,7 @@ if RUN_BFCL_V3:
             latencies = []
             for s in tqdm(samples, desc=f"bfcl:{slug}:{cat}"):
                 t0 = time.perf_counter()
-                res = resolver.resolve(s.utterance, s.tools, recent_context=s.recent_context, now=s.current_time_iso)
+                res = resolver.try_resolve_candidates(s.tools, s.utterance, recent_context=s.recent_context, now=s.current_time_iso)
                 latencies.append((time.perf_counter() - t0) * 1000.0)
                 preds.append({
                     "sample_id": s.sample_id,

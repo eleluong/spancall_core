@@ -480,7 +480,7 @@ for src in DATA_SOURCES:
     calib_samples = [UnifiedSample.from_hf_row(r) for r in v5_train_ds[f"{src}_calib"]]
     preds = []
     for s in tqdm(calib_samples, desc=f"calib:{src}"):
-        res = resolver.resolve(s.utterance, s.tools, recent_context=s.recent_context, now=s.current_time_iso)
+        res = resolver.try_resolve_candidates(s.tools, s.utterance, recent_context=s.recent_context, now=s.current_time_iso)
         preds.append({
             "sample_id": s.sample_id,
             "hit": bool(res.hit),

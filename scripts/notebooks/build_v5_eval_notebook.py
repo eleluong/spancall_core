@@ -226,9 +226,9 @@ for mcfg in SPANCALL_MODELS:
         with pred_path.open("w", encoding="utf-8") as fh:
             for s in tqdm(samples, desc=f"{slug}:{sp}"):
                 t0 = time.perf_counter()
-                res = resolver.resolve(
-                    s.utterance,
+                res = resolver.try_resolve_candidates(
                     s.tools,
+                    s.utterance,
                     recent_context=s.recent_context,
                     now=s.current_time_iso,
                 )
