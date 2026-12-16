@@ -248,11 +248,11 @@ from spancall.lean.tensorize import (
     has_positive_targets,
     tensorize_sample_lean,
 )
-from spancall.model.masks import TypeFilteredMaskBuilder
+from spancall.model.masks import CandidateMaskBuilder
 
 tok = AutoTokenizer.from_pretrained(BACKBONE, use_fast=True, trust_remote_code=TRUST_REMOTE_CODE)
 tok.add_special_tokens({"additional_special_tokens": list(SPECIAL_MARKER_TOKENS)})
-mask_builder = TypeFilteredMaskBuilder(max_span_width=MAX_SPAN_WIDTH)
+mask_builder = CandidateMaskBuilder(max_span_width=MAX_SPAN_WIDTH)
 
 
 def _upsample_with_copy_idx(lines, target_n, seed):
