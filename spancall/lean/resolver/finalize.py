@@ -32,6 +32,43 @@ from spancall.lean.resolver.types import (
 )
 
 
+def _coerce_default_value(val: Any, param_type: str) -> Any:
+    """Coerce schema default to declared JSON type without raising on invalid input."""
+    if val is None:
+        return None
+    pt = (param_type or "string").lower()
+    if pt == "integer" and not isinstance(val, bool):
+        if isinstance(val, int):
+            return val
+        if isinstance(val, float) and val.is_integer():
+            return int(val)
+        if isinstance(val, str):
+            try:
+                return int(val.strip())
+            except ValueError:
+                return val
+    elif pt == "number" and not isinstance(val, bool):
+        if isinstance(val, (int, float)):
+            return float(val)
+        if isinstance(val, str):
+            try:
+                return float(val.strip())
+            except ValueError:
+                return val
+    elif pt == "boolean":
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low in ("true", "1", "yes"):
+                return True
+            if low in ("false", "0", "no"):
+                return False
+    elif pt == "string" and not isinstance(val, str):
+        return str(val)
+    return val
+
+
 class _LeanResolverFinalizeMixin:
     def _finalize_param_resolve(
         self,
@@ -215,8 +252,9 @@ class _LeanResolverFinalizeMixin:
                     if value is None:
                         if not p.required:
                             if p.default is not None:
-                                payload[p.name] = p.default
-                                payload_partial[p.name] = p.default
+                                coerced_def = _coerce_default_value(p.default, getattr(p, "param_type", "string"))
+                                payload[p.name] = coerced_def
+                                payload_partial[p.name] = coerced_def
                             else:
                                 missing_optional.append(p.name)
                         elif is_nullable:
@@ -259,8 +297,9 @@ class _LeanResolverFinalizeMixin:
                     missing_required.append(p.name)
                 else:
                     if p.default is not None:
-                        payload[p.name] = p.default
-                        payload_partial[p.name] = p.default
+                        coerced_def = _coerce_default_value(p.default, getattr(p, "param_type", "string"))
+                        payload[p.name] = coerced_def
+                        payload_partial[p.name] = coerced_def
                     else:
                         missing_optional.append(p.name)
                 # Distinguish "the decoder refused to pick" from "there was no

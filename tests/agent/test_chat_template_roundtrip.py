@@ -23,7 +23,7 @@ from jinja2 import Environment, FileSystemLoader
 from spancall.agent.router import ToolCallRouter
 from spancall.agent.tools.mock import MockBookingEnvironment
 
-_DOCS_DIR = Path(__file__).resolve().parents[2] / "docs"
+_DOCS_DIR = Path(__file__).resolve().parents[2] / "docs" / "templates"
 _TEMPLATE = "chat_template_gemma4.jinja"
 
 

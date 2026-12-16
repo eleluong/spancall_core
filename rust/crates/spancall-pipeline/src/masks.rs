@@ -83,7 +83,7 @@ fn date_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?:(?:19|20)\d{2}[-/](?:0?[1-9]|1[0-2])[-/](?:0?[1-9]|[12]\d|3[01])|(?:0?[1-9]|1[0-2])[-/](?:0?[1-9]|[12]\d|3[01])[-/](?:19|20)\d{2}|(?:0?[1-9]|[12]\d|3[01])\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(?:19|20)\d{2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(?:0?[1-9]|[12]\d|3[01]),?\s+(?:19|20)\d{2})",
+            r"(?:(?:19|20)\d{2}[-/](?:1[0-2]|0?[1-9])[-/](?:3[01]|[12]\d|0?[1-9])|(?:1[0-2]|0?[1-9])[-/](?:3[01]|[12]\d|0?[1-9])[-/](?:19|20)\d{2}|(?:3[01]|[12]\d|0?[1-9])\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(?:19|20)\d{2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(?:3[01]|[12]\d|0?[1-9]),?\s+(?:19|20)\d{2})",
         )
         .expect("date re")
     })
@@ -1268,5 +1268,24 @@ fn value_as_string(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_full_date_match;
+
+    #[test]
+    fn date_regex_matches_all_days_and_months() {
+        for m in 1..=12 {
+            for d in 1..=31 {
+                let iso = format!("2026-{m:02}-{d:02}");
+                assert!(is_full_date_match(&iso), "failed on {iso}");
+                let us = format!("{m:02}/{d:02}/2026");
+                assert!(is_full_date_match(&us), "failed on {us}");
+            }
+        }
+        assert!(is_full_date_match("25 Dec 2026"));
+        assert!(is_full_date_match("Dec 25, 2026"));
     }
 }

@@ -347,8 +347,8 @@ def test_multi_call_set_match_scores_every_gt_call() -> None:
     assert m.call_count_acc == pytest.approx(1.0)
     assert m.n_calls_hist == {"2": 1}
     assert m.pred_n_calls_hist == {"2": 1}
-    # the historical call-0 view is untouched: call 0 matched exactly.
-    assert m.exact_payload_match == pytest.approx(1.0)
+    # v5: abstained call-0 (hit=False) must NOT receive exact_payload_match credit
+    assert m.exact_payload_match == pytest.approx(0.0)
 
 
 def test_multi_call_set_match_is_order_insensitive() -> None:

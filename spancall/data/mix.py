@@ -15,12 +15,15 @@ Data flow (`scripts/prepare_data.py`):
 
 from __future__ import annotations
 
+from dataclasses import replace
 import random
+from dataclasses import replace
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from spancall.data.augment import DataAugmenter
 from spancall.data.partition import partition_schema_groups
 from spancall.data.schema import Split, Stratum, UnifiedSample
+
 
 class DatasetMixer:
     """Manages sampling ratios across data strata and augmentation categories.
@@ -94,8 +97,21 @@ class DatasetMixer:
             if len(pool) >= count:
                 out.extend(rng.sample(pool, count))
             else:
-                # sample with replacement to reach target
-                out.extend(rng.choices(pool, k=count))
+                # sample with replacement to reach target; assign unique sample_ids
+                # to repeated draws while preserving root_sample_id for leakage checks.
+                drawn = rng.choices(pool, k=count)
+                seen_counts: Dict[str, int] = {}
+                for s in drawn:
+                    c = seen_counts.get(s.sample_id, 0)
+                    seen_counts[s.sample_id] = c + 1
+                    if c == 0:
+                        out.append(s)
+                    else:
+                        meta = dict(s.metadata or {})
+                        meta.setdefault("root_sample_id", s.sample_id)
+                        out.append(
+                            replace(s, sample_id=f"{s.sample_id}::rep_{c}", metadata=meta)
+                        )
         rng.shuffle(out)
         return out
 
@@ -152,6 +168,7 @@ class DatasetMixer:
         train_mix: bool = True,
         augmenter: Optional[DataAugmenter] = None,
         seed: int = 42,
+        v5_mode: bool = False,
     ) -> Dict[Split, List[UnifiedSample]]:
         """Expand the 4-way schema split into the full 7 canonical splits.
 
@@ -181,8 +198,22 @@ class DatasetMixer:
             seed=seed,
         )
 
-        # test_id: 10% utterance holdout within train schemas (schema-stable)
+        # test_id: 10% utterance holdout within train schemas (schema-stable, conversation-atomic)
         train_part, test_id = _split_within_schema(train, holdout_ratio=0.10, seed=seed)
+
+        if v5_mode:
+            train_pool = list(train_part)
+            if augmenter is not None:
+                for s in train_part:
+                    train_pool.extend(augmenter.augment(s))
+            mixed_train = self.mix(train_pool) if train_mix else train_pool
+            return {
+                Split.TRAIN: mixed_train,
+                Split.DEV: list(dev),
+                Split.CALIB: list(calib),
+                Split.TEST_ID: test_id,
+                Split.TEST_OOD_SCHEMA: list(ood),
+            }
 
         mixed_train = self.mix(train_part) if train_mix else list(train_part)
 
@@ -259,23 +290,34 @@ def _split_within_schema(
     holdout_ratio: float = 0.10,
     seed: int = 42,
 ) -> Tuple[List[UnifiedSample], List[UnifiedSample]]:
-    """Stable within-schema utterance holdout for TEST_ID (schema-stable)."""
+    """Stable within-schema holdout for TEST_ID, atomic by conversation/root ID."""
     rng = random.Random(seed + 1)
     from spancall.data.partition import schema_key
 
-    by_schema: Dict[Tuple[str, ...], List[UnifiedSample]] = {}
+    by_schema: Dict[Tuple[str, ...], Dict[str, List[UnifiedSample]]] = {}
     for s in samples:
-        by_schema.setdefault(schema_key(s), []).append(s)
+        meta = s.metadata or {}
+        unit_id = str(
+            meta.get("source_conversation_id")
+            or meta.get("root_sample_id")
+            or s.sample_id
+        )
+        by_schema.setdefault(schema_key(s), {}).setdefault(unit_id, []).append(s)
+
     main: List[UnifiedSample] = []
     holdout: List[UnifiedSample] = []
-    for group in by_schema.values():
-        if len(group) == 1:
-            main.extend(group)
+    for unit_map in by_schema.values():
+        units = list(unit_map.values())
+        if len(units) == 1:
+            main.extend(units[0])
             continue
-        k = max(1, round(len(group) * holdout_ratio))
-        sampled = rng.sample(group, k)
-        holdout.extend(sampled)
-        main.extend(s for s in group if s not in sampled)
+        k = max(1, round(len(units) * holdout_ratio))
+        holdout_idx = set(rng.sample(range(len(units)), k))
+        for i, grp in enumerate(units):
+            if i in holdout_idx:
+                holdout.extend(grp)
+            else:
+                main.extend(grp)
     return main, holdout
 
 

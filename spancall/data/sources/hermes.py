@@ -70,6 +70,17 @@ _TOOLS_BLOCK_RE = re.compile(r"<tools>\s*(.*?)\s*</tools>", re.DOTALL | re.IGNOR
 _SCHEMA_BLOCK_RE = re.compile(r"<schema>\s*(.*?)\s*</schema>", re.DOTALL | re.IGNORECASE)
 _JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
 _TOOL_CALL_OPEN_RE = re.compile(r"<tool_call>", re.IGNORECASE)
+_TOOL_CALL_STRIP_RE = re.compile(r"<tool_call>.*?</tool_call>", re.DOTALL | re.IGNORECASE)
+
+
+def _strip_tool_calls(text: str) -> str:
+    """Remove <tool_call>...</tool_call> blocks and glaive bare-function JSON from context."""
+    cleaned = _TOOL_CALL_STRIP_RE.sub("", text).strip()
+    if cleaned.startswith("{"):
+        parsed = _safe_json_loads(cleaned)
+        if isinstance(parsed, dict) and "function" in parsed and "arguments" in parsed:
+            return ""
+    return cleaned
 
 
 def _strip_code_fences(text: str) -> str:
@@ -383,124 +394,142 @@ class HermesLoader(BaseDatasetLoader):
                 by_role.setdefault(role, []).append(value)
         return by_role
 
-    def _build_sample(
+    def _build_samples_per_turn(
         self,
         row: Dict[str, Any],
         conversations: List[Dict[str, str]],
         tools: List[ToolDefinition],
-        gt_calls: List[GroundTruthCall],
         metadata_extra: Optional[Dict[str, Any]] = None,
         json_tool_name: Optional[str] = None,
-    ) -> Optional[UnifiedSample]:
-        """Assemble a UnifiedSample from parsed pieces; None if not processable."""
-        self.stats["rows_yielded"] += 1
+    ) -> List[UnifiedSample]:
+        """Emit one UnifiedSample per user turn, paired strictly with that turn's assistant reply."""
         mid = row.get("id") or f"row-{self.stats['rows_seen']}"
-        sample_id = f"{self.config_name}::{mid}"
-        by_role = self._conversation_by_role(conversations)
-        humans = by_role.get("human", [])
-        if not humans:
+        conv_id = f"{self.config_name}::{mid}"
+
+        # Normalize turns into (role, value) pairs, skipping empty/non-dict entries.
+        turns: List[tuple[str, str]] = []
+        for turn in conversations or []:
+            if not isinstance(turn, dict):
+                continue
+            role = (turn.get("from") or turn.get("role") or "").strip().lower()
+            value = turn.get("value") if turn.get("value") is not None else turn.get("content")
+            if role and isinstance(value, str):
+                turns.append((role, value))
+
+        human_indices = [i for i, (r, _) in enumerate(turns) if r in ("human", "user")]
+        if not human_indices:
             self.stats["dropped_no_human_turn"] += 1
-            return None
+            return []
 
-        # GT calls supplied by the caller are authoritative; else fall back to
-        # scanning ALL assistant turns for <tool_call> blocks. Multi-turn rows
-        # (func_calling / glaive_func_calling) end with a natural-language
-        # summary, so the tags live in earlier assistant turns.
-        assistant_roles = [r for r in ("gpt", "assistant", "bot") if r in by_role]
-        assistant_texts = by_role[assistant_roles[-1]] if assistant_roles else []
-        if not gt_calls:
-            for a_text in assistant_texts:
-                for parsed in _iter_tool_call_payloads(a_text):
-                    # T7: fall back to the same json-mode name the tool list
-                    # uses, never a hardcoded literal that may not exist there.
-                    name = (
-                        parsed.get("name")
-                        or parsed.get("function")
-                        or json_tool_name
-                        or JSON_MODE_TOOL_NAME
-                    )
-                    args = parsed.get("arguments")
-                    if isinstance(args, str):
-                        args = _safe_json_loads(args) or {}
-                    gt_calls.append(GroundTruthCall(tool_name=str(name), arguments=args or {}))
-                if gt_calls:
-                    break  # first assistant turn that carries tool calls wins
+        assistant_role_set = {"gpt", "assistant", "bot"}
+        is_json_mode = self.config_name in _JSON_MODE_CONFIGS
+        out: List[UnifiedSample] = []
 
-        if not gt_calls and self.config_name not in _JSON_MODE_CONFIGS:
-            # A function-calling row MUST have a GT call; json-mode rows fall
-            # back to the synthetic json_output GT below.
-            self.stats["dropped_no_gt"] += 1
-            return None
+        for turn_idx, h_pos in enumerate(human_indices):
+            next_h_pos = human_indices[turn_idx + 1] if turn_idx + 1 < len(human_indices) else len(turns)
+            utterance = turns[h_pos][1]
+            seg_assistants = [
+                val for r, val in turns[h_pos + 1 : next_h_pos] if r in assistant_role_set
+            ]
 
-        if not gt_calls:
-            # json-mode: GT is the final assistant JSON (single-turn) or the
-            # last JSON-producing assistant turn (agentic multi-turn). The hub
-            # also ships ARRAY-typed outputs (e.g. flight/booking lists) which
-            # we wrap under "items" to fit the GroundTruthCall.arguments dict
-            # contract rather than dropping the row.
-            #
-            # T7: the GT tool name must be the SAME name the tool list carries.
-            # Hardcoding "json_output" here while ``load`` named the tool from
-            # ``schema.title`` made the GT unreachable by construction.
-            gt_name = json_tool_name or JSON_MODE_TOOL_NAME
-            obj = None
-            for a_text in reversed(assistant_texts):
-                obj = _safe_json_loads(a_text)
-                if isinstance(obj, (dict, list)):
-                    break
-            if isinstance(obj, dict):
-                gt_calls = [GroundTruthCall(tool_name=gt_name, arguments=obj)]
-            elif isinstance(obj, list):
-                gt_calls = [GroundTruthCall(tool_name=gt_name, arguments={"items": obj})]
+            gt_calls: List[GroundTruthCall] = []
+            if is_json_mode:
+                gt_name = json_tool_name or JSON_MODE_TOOL_NAME
+                obj = None
+                for a_text in reversed(seg_assistants):
+                    obj = _safe_json_loads(a_text)
+                    if isinstance(obj, (dict, list)):
+                        break
+                if isinstance(obj, dict):
+                    gt_calls = [GroundTruthCall(tool_name=gt_name, arguments=obj)]
+                elif isinstance(obj, list):
+                    gt_calls = [GroundTruthCall(tool_name=gt_name, arguments={"items": obj})]
+                else:
+                    self.stats["dropped_no_gt"] += 1
+                    continue
             else:
-                self.stats["dropped_no_gt"] += 1
-                return None
+                for a_text in seg_assistants:
+                    for parsed in _iter_tool_call_payloads(a_text):
+                        name = (
+                            parsed.get("name")
+                            or parsed.get("function")
+                            or json_tool_name
+                            or JSON_MODE_TOOL_NAME
+                        )
+                        args = parsed.get("arguments")
+                        if isinstance(args, str):
+                            args = _safe_json_loads(args) or {}
+                        gt_calls.append(GroundTruthCall(tool_name=str(name), arguments=args or {}))
+                    if gt_calls:
+                        break
+                    if self.config_name == "glaive_func_calling":
+                        parsed = _safe_json_loads(a_text)
+                        if isinstance(parsed, dict) and "function" in parsed:
+                            name = parsed.get("function")
+                            args = parsed.get("arguments") or {}
+                            if name:
+                                gt_calls.append(GroundTruthCall(tool_name=str(name), arguments=args))
+                                break
 
-        utterance = humans[-1]
-        recent_context: List[Dict[str, Any]] = []
-        if len(humans) > 1:
-            for i, h in enumerate(humans[:-1]):
-                recent_context.append({"key": f"turn_{i}", "value": h, "source": "conversation"})
-            replies = by_role[assistant_roles[-1]][:-1] if assistant_roles else []
-            for i, a in enumerate(replies):
-                recent_context.append({"key": f"reply_{i}", "value": a, "source": "conversation"})
+            # Build leak-free recent_context strictly from turns prior to h_pos.
+            recent_context: List[Dict[str, Any]] = []
+            h_cnt = 0
+            a_cnt = 0
+            for r, val in turns[:h_pos]:
+                if r in ("human", "user"):
+                    recent_context.append({"key": f"turn_{h_cnt}", "value": val, "source": "conversation"})
+                    h_cnt += 1
+                elif r in assistant_role_set:
+                    cleaned = _strip_tool_calls(val)
+                    if cleaned:
+                        recent_context.append({"key": f"reply_{a_cnt}", "value": cleaned, "source": "conversation"})
+                        a_cnt += 1
 
-        metadata: Dict[str, Any] = {
-            "config": self.config_name,
-            "category": row.get("category"),
-            "subcategory": row.get("subcategory"),
-            "task": row.get("task"),
-            "mode": "json" if self.config_name in _JSON_MODE_CONFIGS else "function",
-            "turns": len(humans),
-            "source_style": "glaive" if self.config_name == "glaive_func_calling" else "hermes",
-        }
-        if metadata_extra:
-            metadata.update(metadata_extra)
+            is_true_neg = len(gt_calls) == 0
+            sample_id = f"{conv_id}::turn_{turn_idx}" if len(human_indices) > 1 else conv_id
+            metadata: Dict[str, Any] = {
+                "config": self.config_name,
+                "category": row.get("category"),
+                "subcategory": row.get("subcategory"),
+                "task": row.get("task"),
+                "mode": "json" if is_json_mode else "function",
+                "turns": turn_idx + 1,
+                "total_turns": len(human_indices),
+                "source_conversation_id": conv_id,
+                "root_sample_id": sample_id,
+                "is_true_negative": is_true_neg,
+                "source_style": "glaive" if self.config_name == "glaive_func_calling" else "hermes",
+            }
+            if metadata_extra:
+                metadata.update(metadata_extra)
 
-        if self.config_name in _JSON_MODE_CONFIGS:
-            self.stats["json_mode_rows"] += 1
+            if is_json_mode:
+                self.stats["json_mode_rows"] += 1
+            if len(gt_calls) > 1:
+                self.stats["multi_call_rows"] += 1
+            self.stats["parsed_gt_calls"] += len(gt_calls)
+            self.stats["rows_yielded"] += 1
 
-        if len(gt_calls) > 1:
-            self.stats["multi_call_rows"] += 1
-        self.stats["parsed_gt_calls"] += len(gt_calls)
-
-        return UnifiedSample(
-            sample_id=sample_id,
-            source_dataset="hermes-function-calling-v1",
-            utterance=utterance,
-            tools=tools or [ToolDefinition(
-                name=json_tool_name or JSON_MODE_TOOL_NAME,
-                description="Structured JSON output",
-            )],
-            ground_truth_calls=gt_calls,
-            recent_context=recent_context,
-            stratum=Stratum.F,
-            metadata=metadata,
-        )
+            out.append(
+                UnifiedSample(
+                    sample_id=sample_id,
+                    source_dataset="hermes-function-calling-v1",
+                    utterance=utterance,
+                    tools=tools or [ToolDefinition(
+                        name=json_tool_name or JSON_MODE_TOOL_NAME,
+                        description="Structured JSON output",
+                    )],
+                    ground_truth_calls=gt_calls,
+                    recent_context=recent_context,
+                    stratum=Stratum.A if is_true_neg else Stratum.F,
+                    metadata=metadata,
+                )
+            )
+        return out
 
     # ------------------------------------------------------------------ load
     def load(self, split: Optional[str] = None) -> Iterator[UnifiedSample]:
-        """Stream rows of the configured config into UnifiedSample records."""
+        """Stream rows of the configured config into per-turn UnifiedSample records."""
         del split  # Hermes V1 ships a single 'train' split per config
         for row in self._iter_raw_rows():
             self.stats["rows_seen"] += 1
@@ -512,17 +541,12 @@ class HermesLoader(BaseDatasetLoader):
                 continue
 
             tools: List[ToolDefinition] = []
-            gt_calls: List[GroundTruthCall] = []
             metadata_extra: Optional[Dict[str, Any]] = None
-            # T7: one name decides BOTH the json-mode tool and its synthetic GT.
             json_tool_name: Optional[str] = None
 
             if self.config_name in _JSON_MODE_CONFIGS:
-                # json-mode: no OpenAI tools; use the `schema` field if present,
-                # else the synthetic json_output tool.
                 schema_raw = row.get("schema")
                 if not schema_raw:
-                    # fall back to the <schema> block inside the system turn
                     by_role = self._conversation_by_role(conversations)
                     system = (by_role.get("system") or [""])[0]
                     schema_raw = _parse_schema_block(system)
@@ -541,42 +565,23 @@ class HermesLoader(BaseDatasetLoader):
                     json_tool_name = JSON_MODE_TOOL_NAME
                 metadata_extra = {"agentic": self.config_name == "json_mode_agentic"}
             else:
-                # function-calling configs: prefer the `tools` column.
                 tools_raw = row.get("tools")
                 if isinstance(tools_raw, str):
                     tools = _parse_tools_json(tools_raw)
                 elif isinstance(tools_raw, list):
                     tools = _parse_tools_json(json.dumps(tools_raw))
                 if not tools:
-                    # fall back to <tools> block inside the system turn
                     by_role = self._conversation_by_role(conversations)
                     system = (by_role.get("system") or [""])[0]
                     block = _parse_schema_block(system)
                     if block:
                         tools = _parse_tools_json(block)
 
-                # Glaive config: assistant answers are
-                # "{\"function\":...,\"arguments\":{...}}" — scan ALL assistant
-                # turns (multi-turn rows interleave tool calls + summaries).
-                if self.config_name == "glaive_func_calling":
-                    by_role = self._conversation_by_role(conversations)
-                    assistant_roles = [r for r in ("gpt", "assistant") if r in by_role]
-                    for a_text in by_role.get(assistant_roles[0], []) if assistant_roles else []:
-                        parsed = _safe_json_loads(a_text)
-                        if isinstance(parsed, dict) and "function" in parsed:
-                            name = parsed.get("function")
-                            args = parsed.get("arguments") or {}
-                            if name:
-                                gt_calls.append(GroundTruthCall(tool_name=str(name), arguments=args))
-                                break  # first tool-carrying assistant turn wins
-
-            sample = self._build_sample(
+            for sample in self._build_samples_per_turn(
                 row,
                 conversations,
                 tools,
-                gt_calls,
                 metadata_extra=metadata_extra,
                 json_tool_name=json_tool_name,
-            )
-            if sample is not None:
+            ):
                 yield sample

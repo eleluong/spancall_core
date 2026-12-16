@@ -156,7 +156,9 @@ Connect Python agents to `spancall-server` with zero `torch` dependency via `Spa
 
 ---
 
-## Evaluation Results
+## Evaluation Results (Historical v4 — Superseded by SpanCall v5)
+
+> **v5 Audit Notice:** The v4 benchmark tables below were affected by data-loader, swap-augmentation, and evaluator bugs identified in the v4 audit (Hermes multi-turn first-call leakage, swap `g is gt` bug, abstention credit in `exact_payload_match`, pre-split augmentation, and Stratum A false-hit aggregation). All active benchmarks and upcoming v5 checkpoints follow the clean zero-contamination standard in [`docs/spec/v5_spec.md`](docs/spec/v5_spec.md) (`convoicon/spancall` configs `v5_train` and `v5_eval`).
 
 ### 1. Tier 1 Matched Fair Eval (`data/eval_v4/`, $n=1{,}735$ per corpus: $n_F=1{,}277$, $n_A=458$)
 

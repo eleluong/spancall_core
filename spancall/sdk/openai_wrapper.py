@@ -469,7 +469,12 @@ def wrap_openai(
         create_fn = getattr(
             getattr(getattr(client, "chat", None), "completions", None), "create", None
         )
-        is_async = inspect.iscoroutinefunction(create_fn)
+        unwrapped = inspect.unwrap(create_fn) if create_fn is not None else None
+        is_async = (
+            inspect.iscoroutinefunction(create_fn)
+            or inspect.iscoroutinefunction(unwrapped)
+            or "async" in type(client).__name__.lower()
+        )
     completions_inner = client.chat.completions
     comp_proxy = (
         _AsyncCompletionsProxy(completions_inner, router, shadow_inline)

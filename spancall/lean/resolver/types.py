@@ -146,17 +146,17 @@ def _to_recent_rows(raw: Optional[Sequence[Any]]) -> List[RecentRow]:
 
 
 def _to_date(val: Any) -> date:
-    """Coerce now (date | ISO string | None) to a date."""
+    """Coerce now (date | ISO string | None) to a date (defaults to today)."""
     if val is None:
-        return date(2026, 1, 1)
+        return date.today()
     if isinstance(val, date):
         return val
     if isinstance(val, str):
         try:
             return date.fromisoformat(val[:10])
         except ValueError:
-            return date(2026, 1, 1)
-    return date(2026, 1, 1)
+            return date.today()
+    return date.today()
 
 
 #: One parity entry, normalised. ``rel`` means "offset into the utterance TEXT";

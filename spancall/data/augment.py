@@ -128,6 +128,7 @@ class DataAugmenter(BaseAugmenter):
         if not _order_changed(sample.tools, tools) and recent == list(sample.recent_context):
             return None  # nothing to shuffle -> skip (keep natural_f budget intact)
         variant = _copy_for_aug(sample, aug_type="shuffle_f")
+        variant.sample_id = f"{sample.sample_id}::shuf"
         variant.tools = tools
         variant.recent_context = recent
         # clear stale groundings; offsets change with the new render
@@ -200,10 +201,7 @@ class DataAugmenter(BaseAugmenter):
             v.utterance = _swap_ranges(sample.utterance, lo, hi)
             args = dict(gt.arguments)
             args[p_a.name], args[p_b.name] = args[p_b.name], args[p_a.name]
-            v.ground_truth_calls = [
-                replace(g, arguments=args) if g is gt else g
-                for g in v.ground_truth_calls
-            ]
+            v.ground_truth_calls[0] = replace(v.ground_truth_calls[0], arguments=args)
             v.target_spans = {}
             v.metadata.pop("h4_reasons", None)
             # H7: pre-swap layout — for each param the wrong span is where ITS
@@ -315,6 +313,10 @@ def _copy_for_aug(sample: UnifiedSample, aug_type: str) -> UnifiedSample:
         recent_context=list(sample.recent_context),
         target_spans={k: list(v) for k, v in sample.target_spans.items()},
         metadata={k: v for k, v in sample.metadata.items() if k not in ("h4_reasons",)},
+    )
+    out.metadata.setdefault(
+        "root_sample_id",
+        sample.metadata.get("root_sample_id") or sample.sample_id,
     )
     augs = out.metadata.get("aug_chain", [])
     if not isinstance(augs, list):

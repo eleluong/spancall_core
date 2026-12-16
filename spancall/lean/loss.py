@@ -178,12 +178,14 @@ class LeanLossContainer(nn.Module):
         self,
         lambda_pointer: float = 1.0,
         lambda_tool: float = 1.0,
+        lambda_abstain: float = 0.5,
         pointer_focal_gamma: float = 0.0,
         multi_pos_slot_weight: float = 1.0,
     ) -> None:
         super().__init__()
         self.lambda_pointer = lambda_pointer
         self.lambda_tool = lambda_tool
+        self.lambda_abstain = float(lambda_abstain)
         self.pointer_focal_gamma = float(pointer_focal_gamma)
         self.multi_pos_slot_weight = float(multi_pos_slot_weight)
 
@@ -291,6 +293,25 @@ class LeanLossContainer(nn.Module):
                     total_loss = total_loss + self.lambda_tool * t_loss
                 else:
                     out["tool"] = torch.zeros((), device=tool_logits.device)
+
+            # 3. Abstain supervision on natural no-tool turns (abstain_mask == True):
+            # push H1 toward a uniform (low-confidence / low-margin) distribution across
+            # live candidate tools so confidence gating cleanly abstains on no-tool turns.
+            abstain_mask = targets.get("abstain_mask")
+            if self.lambda_abstain > 0.0 and abstain_mask is not None and abstain_mask.any():
+                ab_logits = tool_logits[abstain_mask]
+                live = ab_logits > -1e3
+                n_live = live.sum(dim=-1)
+                valid_ab = n_live > 1
+                if valid_ab.any():
+                    ab_l = ab_logits[valid_ab]
+                    ab_live = live[valid_ab]
+                    log_p = F.log_softmax(ab_l, dim=-1)
+                    # Cross-entropy against uniform target 1 / n_live over live tools
+                    unif_ce = -(log_p.masked_fill(~ab_live, 0.0).sum(dim=-1) / ab_live.sum(dim=-1).float())
+                    ab_loss = unif_ce.mean()
+                    out["abstain"] = ab_loss.detach()
+                    total_loss = total_loss + self.lambda_abstain * ab_loss
 
         out["loss"] = total_loss
         return out

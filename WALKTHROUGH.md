@@ -215,7 +215,7 @@ When `client.chat.completions.create(messages=..., tools=...)` (or `spancall-ser
   --out results/v4_parity_check \
   --strict
 ```
-See [`docs/rust_python_parity_walkthrough.md`](docs/rust_python_parity_walkthrough.md) for Metal/CUDA server commands and tolerance gates.
+See [`docs/runtime/rust_python_parity_walkthrough.md`](docs/runtime/rust_python_parity_walkthrough.md) for Metal/CUDA server commands and tolerance gates.
 
 ### Profile & Benchmark the Rust Engine (`spancall-bench`)
 ```bash
@@ -258,4 +258,4 @@ PYTHONPATH=. python scripts/run_ct2_spancall.py --bundle results/ct2_v4_fp16 --d
 4. [`spancall/runtime.py`](spancall/runtime.py), [`spancall/policy.py`](spancall/policy.py), & [`spancall/sdk/router.py`](spancall/sdk/router.py) — `SpanCallEngine`, `PolicyConfig`, and message-native `SpanCallRouter`
 5. [`rust/crates/spancall-model/src/engine.rs`](rust/crates/spancall-model/src/engine.rs) & [`rust/crates/spancall-server/src/openai.rs`](rust/crates/spancall-server/src/openai.rs) — Candle engine, KV pool, and OpenAI gateway
 
-For deeper design details, see [`docs/architecture.md`](docs/architecture.md), [`docs/agentic_interface_design.md`](docs/agentic_interface_design.md), [`docs/deployment_candle.md`](docs/deployment_candle.md), and [`PROJECT_STATE.md`](PROJECT_STATE.md).
+For deeper design details, see [`docs/spec/v5_spec.md`](docs/spec/v5_spec.md), [`docs/spec/architecture.md`](docs/spec/architecture.md), [`docs/runtime/agentic_interface_design.md`](docs/runtime/agentic_interface_design.md), and [`docs/runtime/deployment_candle.md`](docs/runtime/deployment_candle.md).

@@ -52,6 +52,7 @@ import yaml
 from span_template.stamp import write_stamp
 from spancall.data.align import ReverseAligner
 from spancall.data.augment import DataAugmenter
+from spancall.data.contamination import verify_no_contamination, write_v5_manifest
 from spancall.data.mix import DatasetMixer
 from spancall.data.partition import write_splits_jsonl
 from spancall.data.schema import Split, Stratum, UnifiedSample
@@ -257,11 +258,12 @@ def ingest_hermes_agent_traces(source_cfg: Dict[str, object]) -> List[UnifiedSam
 
 
 def _stratum_mix_from_yaml(cfg_yaml: Dict[str, Any]) -> Dict[str, float]:
-    """Read the 55/20/10/15 mix shares from ``data.stratum_mix``."""
+    """Read v5 mix shares from ``data.stratum_mix`` (fold any legacy paraphrase_f into natural_f)."""
     mix = (cfg_yaml.get("data") or {}).get("stratum_mix") or {}
+    nat = float(mix.get("natural_f", 0.55)) + float(mix.get("paraphrase_f", 0.20))
     return {
-        "share_natural_f": float(mix.get("natural_f", 0.55)),
-        "share_paraphrase_f": float(mix.get("paraphrase_f", 0.20)),
+        "share_natural_f": nat,
+        "share_paraphrase_f": 0.0,
         "share_swap_distractors": float(mix.get("swap_distractor_f", 0.10)),
         "share_abstention_a": float(mix.get("abstention_a", 0.15)),
     }
@@ -388,60 +390,33 @@ def _process_source(
         flag = "PASS" if share >= 0.50 else "---"
         print(f"  {cfg:<28} F={f:>6} A={a:>6} F_share={share:.3f}  {flag}")
 
-    # ---- 2. augmentation ----------------------------------------------------
-    t_aug = time.perf_counter()
-    aug_stats: Dict[str, Any] = {"total_augmented": 0}
-    if args.skip_augment:
-        augmented = aligned
+    # Stamp root_sample_id and deduplicate exact (normalized_utterance, gt_tools) pairs
+    # (e.g. Hermes func_calling vs func_calling_singleturn duplicate conversations).
+    deduped: List[UnifiedSample] = []
+    seen_utt_tool: set[tuple[str, tuple[str, ...]]] = set()
+    for s in aligned:
+        s.metadata.setdefault("root_sample_id", s.sample_id)
+        norm_u = (s.utterance or "").strip().lower()
+        gt_t = tuple(sorted({c.tool_name for c in (s.ground_truth_calls or []) if c.tool_name}))
+        key = (norm_u, gt_t)
+        if norm_u and key in seen_utt_tool:
+            continue
+        if norm_u:
+            seen_utt_tool.add(key)
+        deduped.append(s)
+    if len(deduped) < len(aligned):
         print(
-            f"[SpanCall Data] [{source_name}] Stage 2/5 augment skipped (--skip_augment)",
+            f"[SpanCall Data] [{source_name}] Deduplicated {len(aligned) - len(deduped)} "
+            f"exact (utterance, gt_tool) duplicates ({len(aligned)} -> {len(deduped)})",
             flush=True,
         )
-    else:
-        print(
-            f"[SpanCall Data] [{source_name}] Stage 2/5 augment: {len(aligned)} samples (workers={workers})...",
-            flush=True,
-        )
-        augmented = list(aligned)
-        aug_by_type: Counter = Counter()
-        if workers > 1 and len(aligned) >= 256:
-            chunk_size = max(64, min(256, len(aligned) // (workers * 6) or 64))
-            aug_tasks = [(idx, seed, ch) for idx, ch in enumerate(_chunks(aligned, chunk_size))]
-            with ProcessPoolExecutor(**_pool_kwargs(workers)) as ex:
-                for variants, counts in tqdm(
-                    ex.map(_augment_chunk, aug_tasks),
-                    total=len(aug_tasks),
-                    desc=f"{source_name}:augment ({workers}w)",
-                    unit="chunk",
-                ):
-                    aug_by_type.update(counts)
-                    augmented.extend(variants)
-        else:
-            augmenter = DataAugmenter(
-                enable_shuffling=True,
-                enable_paraphrase=True,
-                enable_swaps=True,
-                enable_distractors=True,
-                enable_adversarial_markers=True,
-                seed=seed,
-            )
-            for s in tqdm(aligned, desc=f"{source_name}:augment", unit="row"):
-                variants = augmenter.augment(s)
-                aug_by_type.update(v.metadata.get("aug_type") for v in variants)
-                augmented.extend(variants)
-        aug_stats["total_augmented"] = len(augmented) - len(aligned)
-        aug_stats["by_type"] = dict(aug_by_type)
-        print(
-            f"[SpanCall Data] [{source_name}] Stage 2/5 augment done in {time.perf_counter() - t_aug:.1f}s: "
-            f"+{aug_stats['total_augmented']} variants {dict(aug_by_type)}",
-            flush=True,
-        )
+    aligned = deduped
 
-    # ---- 3. schema-disjoint partition (train/dev/calib/test_ood_schema) ----
+    # ---- 2. schema-disjoint partition on unaugmented samples ----------------
     t_part = time.perf_counter()
     mixer = DatasetMixer(pack_tools=pack_tools, seed=seed, **mix_kwargs)
     schema_splits = mixer.partition_by_schema(
-        augmented,
+        aligned,
         test_schema_ratio=float(schema_split.get("test_ood_schema_ratio", 0.10)),
         calib_ratio=float(schema_split.get("calib_ratio", 0.05)),
         dev_ratio=float(schema_split.get("dev_ratio", 0.05)),
@@ -449,20 +424,20 @@ def _process_source(
         group_by=group_by,
     )
     print(
-        f"[SpanCall Data] [{source_name}] Stage 3/5 partition ({time.perf_counter() - t_part:.1f}s, group_by={group_by}): "
+        f"[SpanCall Data] [{source_name}] Stage 2/5 partition ({time.perf_counter() - t_part:.1f}s, group_by={group_by}): "
         + ", ".join(f"{k.value}={len(v)}" for k, v in schema_splits.items()),
         flush=True,
     )
 
-    # ---- 4. finalize into 7 canonical splits --------------------------------
+    # ---- 3. finalize into 5 v5 splits (split BEFORE train-only augment) -----
     t_fin = time.perf_counter()
-    augmenter_final = (
+    augmenter_v5 = (
         DataAugmenter(
-            enable_shuffling=False,
-            enable_paraphrase=True,
-            enable_swaps=False,
+            enable_shuffling=True,
+            enable_paraphrase=False,
+            enable_swaps=True,
             enable_distractors=False,
-            enable_adversarial_markers=True,
+            enable_adversarial_markers=False,
             seed=seed,
         )
         if not args.skip_augment
@@ -471,17 +446,53 @@ def _process_source(
     final = mixer.finalize_splits(
         schema_splits,
         train_mix=not args.skip_mix,
-        augmenter=augmenter_final,
+        augmenter=augmenter_v5,
         seed=seed,
+        v5_mode=True,
     )
+    # Remove any residual exact normalized utterance overlap between train and held-out splits
+    # (e.g. generic conversational turns like "Thank you!" appearing across different conversations).
+    train_utts = {
+        (s.utterance or "").strip().lower()
+        for s in final.get(Split.TRAIN, [])
+        if (s.utterance or "").strip()
+    }
+    for sp in (Split.DEV, Split.CALIB, Split.TEST_ID, Split.TEST_OOD_SCHEMA):
+        before = len(final.get(sp, []))
+        final[sp] = [
+            s for s in final.get(sp, [])
+            if (s.utterance or "").strip().lower() not in train_utts
+        ]
+        dropped = before - len(final[sp])
+        if dropped:
+            print(
+                f"[SpanCall Data] [{source_name}] Removed {dropped} train-overlapping utterance(s) from {sp.value}",
+                flush=True,
+            )
+    aug_by_type = Counter(
+        s.metadata.get("aug_type") for s in final.get(Split.TRAIN, []) if s.metadata.get("aug_type")
+    )
+    aug_stats: Dict[str, Any] = {
+        "total_augmented": sum(aug_by_type.values()),
+        "by_type": dict(aug_by_type),
+    }
     print(
-        f"[SpanCall Data] [{source_name}] Stage 4/5 finalize done in {time.perf_counter() - t_fin:.1f}s:",
+        f"[SpanCall Data] [{source_name}] Stage 3/5 finalize + train-only augment done in {time.perf_counter() - t_fin:.1f}s "
+        f"(train_aug={aug_stats['by_type']}):",
         flush=True,
     )
-    for sp in Split:
+    for sp in (Split.TRAIN, Split.DEV, Split.CALIB, Split.TEST_ID, Split.TEST_OOD_SCHEMA):
         n = len(final.get(sp, []))
         f_n = sum(1 for s in final.get(sp, []) if s.stratum == Stratum.F)
         print(f"  final/{sp.value:<18}: n={n:6d} F={f_n:6d} A={n - f_n:6d}", flush=True)
+
+    # ---- 4. blocking contamination gate ------------------------------------
+    gate_report = verify_no_contamination(final, source_name=source_name)
+    print(
+        f"[SpanCall Data] [{source_name}] Stage 4/5 contamination gate PASSED "
+        f"(ood_args={gate_report['test_ood_schema_arg_breakdown']})",
+        flush=True,
+    )
 
     # ---- 5. write JSONL + report -------------------------------------------
     t_wr = time.perf_counter()
@@ -489,6 +500,8 @@ def _process_source(
     report = build_report(final, align_stats, aug_stats, pack_tools, seed)
     report["source"] = source_name
     report["group_by"] = group_by
+    report["contamination_gate"] = gate_report
+    report["_written_paths"] = paths
     print(
         f"[SpanCall Data] [{source_name}] Stage 5/5 wrote {len(paths)} files in {time.perf_counter() - t_wr:.1f}s",
         flush=True,
@@ -509,7 +522,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     base_seed = args.seed if args.seed is not None else int(schema_split.get("seed", 42))
 
     ingestors = {
-        "hermes": (ingest_hermes, "schema"),
+        "hermes": (ingest_hermes, "gt_tool"),
         "xlam": (ingest_xlam, "gt_tool"),
         "hermes_agent_traces": (ingest_hermes_agent_traces, "trajectory"),
     }
@@ -566,7 +579,22 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         )
         sys.exit(1)
 
+    written_paths_by_source: Dict[str, Dict[str, str]] = {}
+    gate_reports: Dict[str, Dict[str, Any]] = {}
+    for src_name, rep in reports.items():
+        if "_written_paths" in rep:
+            written_paths_by_source[src_name] = rep.pop("_written_paths")
+        if "contamination_gate" in rep:
+            gate_reports[src_name] = rep["contamination_gate"]
+
     os.makedirs(args.output_dir, exist_ok=True)
+    manifest_path = write_v5_manifest(
+        args.output_dir,
+        written_paths_by_source=written_paths_by_source,
+        gate_reports=gate_reports,
+        seed=base_seed,
+    )
+    print(f"[SpanCall Data] Manifest -> {manifest_path}")
     for src_name, rep in reports.items():
         if len(reports) == 1 and src_name == "hermes":
             continue

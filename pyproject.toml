@@ -38,7 +38,7 @@ include = ["span_template*", "spancall*"]
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
-norecursedirs = ["archive", ".git", ".venv", "data", "results"]
+norecursedirs = ["archive", ".git", ".venv", "results"]
 
 [tool.ruff]
 line-length = 100

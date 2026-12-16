@@ -314,10 +314,15 @@ def compute_record_features(
 
 
 def analyze_gates(
-    records: list[dict[str, Any]], spancall_cost_1m: float = 12.0, spancall_p50_ms: float = 35.0
+    records: list[dict[str, Any]],
+    spancall_cost_1m: float = 0.0,
+    spancall_p50_ms: float | None = None,
 ) -> dict[str, Any]:
-    """Sweep zero-training confidence gates and compute Pareto frontiers."""
+    """Sweep zero-training confidence gates and compute simulated Pareto frontiers."""
     n = len(records)
+    if spancall_p50_ms is None:
+        wall_times = [float(r["wall_ms"]) for r in records if "wall_ms" in r]
+        spancall_p50_ms = statistics.median(wall_times) if wall_times else 0.0
 
     def summarize_standalone(pred_key: str, corr_key: str) -> dict[str, Any]:
         acc = sum(1 for r in records if r[corr_key]) / n
@@ -436,6 +441,9 @@ def analyze_gates(
 
     return {
         "n_items": n,
+        "llm_escalation_mode": "simulated_category_avg",
+        "gate_selection": "diagnostic_sweep_only_tune_on_examples_jsonl",
+        "measured_spancall_p50_ms": spancall_p50_ms,
         "standalone": standalone,
         "schema_self_acc_by_cat": schema_self_by_cat,
         "sweeps": sweeps,

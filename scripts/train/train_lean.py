@@ -9,7 +9,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import random
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -115,6 +118,45 @@ def build_encoder(cfg: TrainingConfig, tokenizer: Any):
     return enc
 
 
+def _seed_everything(seed: int) -> None:
+    """Fix Python, NumPy, PyTorch, and CUDA RNG seeds for reproducible v5 training."""
+    random.seed(seed)
+    try:
+        import numpy as np
+
+        np.random.seed(seed)
+    except ImportError:
+        pass
+    try:
+        import torch
+
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+    except ImportError:
+        pass
+
+
+def _git_sha() -> str:
+    try:
+        return (
+            subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=_ROOT, stderr=subprocess.DEVNULL)
+            .decode("utf-8")
+            .strip()
+        )
+    except Exception:
+        return "unknown"
+
+
+def _manifest_sha256(data_dir: Optional[str]) -> Optional[str]:
+    if not data_dir:
+        return None
+    mpath = Path(data_dir) / "v5_manifest.json"
+    if not mpath.is_file():
+        return None
+    return hashlib.sha256(mpath.read_bytes()).hexdigest()
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
     cfg = TrainingConfig.from_yaml(args.config)
@@ -126,6 +168,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cfg.data_dir = args.data_dir
     if args.seed is not None:
         cfg.seed = int(args.seed)
+
+    _seed_everything(int(cfg.seed))
 
     print(f"[SpanCall Lean Train] config: {args.config}")
     print(f"[SpanCall Lean Train] backbone={cfg.model.backbone_name}")
@@ -194,6 +238,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     with open(out_dir / "summary.json", "w", encoding="utf-8") as fh:
         json.dump(summary, fh, indent=2, default=str)
+
+    train_log_entry = {
+        "spec_version": "v5",
+        "experiment_name": cfg.experiment_name,
+        "backbone_name": cfg.model.backbone_name,
+        "seed": int(cfg.seed),
+        "git_sha": _git_sha(),
+        "v5_manifest_sha256": _manifest_sha256(cfg.data_dir),
+        "stages": list(stages),
+        "summary": summary,
+    }
+    with open(out_dir / "train_log.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(train_log_entry, default=str) + "\n")
 
     print(f"[SpanCall Lean Train] done. summary -> {out_dir / 'summary.json'}")
     print(json.dumps(summary, indent=2, default=str))

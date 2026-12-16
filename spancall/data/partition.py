@@ -273,6 +273,41 @@ def partition_schema_groups(
     groups: Dict[Tuple[str, ...], List[UnifiedSample]] = {}
     for s in samples:
         groups.setdefault(key_fn(s), []).append(s)
+
+    # When grouping by gt_tool, merge groups that share ANY individual GT tool
+    # name (e.g. multi-call ('A', 'B') vs single-call ('A',)) OR share a
+    # source_conversation_id so neither gt_tool nor source_conversation_id can
+    # leak across splits.
+    if group_by == "gt_tool":
+        link_to_keys: Dict[str, List[Tuple[str, ...]]] = {}
+        for s in samples:
+            k = key_fn(s)
+            cid = (s.metadata or {}).get("source_conversation_id")
+            if cid:
+                link_to_keys.setdefault(f"conv::{cid}", []).append(k)
+            for c in s.ground_truth_calls or []:
+                if c.tool_name:
+                    link_to_keys.setdefault(f"tool::{c.tool_name}", []).append(k)
+        parent: Dict[Tuple[str, ...], Tuple[str, ...]] = {k: k for k in groups}
+
+        def _find(x: Tuple[str, ...]) -> Tuple[str, ...]:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for keys_list in link_to_keys.values():
+            if len(keys_list) > 1:
+                root = _find(keys_list[0])
+                for k in keys_list[1:]:
+                    rk = _find(k)
+                    if rk != root:
+                        parent[rk] = root
+        merged_groups: Dict[Tuple[str, ...], List[UnifiedSample]] = {}
+        for k, items in groups.items():
+            merged_groups.setdefault(_find(k), []).extend(items)
+        groups = merged_groups
+
     distinct_schemas = len(groups)
     rng = random.Random(seed)
     assigned: Dict[Split, List[UnifiedSample]] = {k: [] for k in requested}

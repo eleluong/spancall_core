@@ -146,16 +146,19 @@ def _write_config_rows(tmp_path, config: str, rows) -> str:
 
 @pytest.mark.parametrize("config", HERMES_CONFIGS)
 def test_load_each_config(tmp_path, config: str) -> None:
-    """Every config yields exactly one processable UnifiedSample from a local file."""
+    """Every config yields processable UnifiedSample records from a local file."""
     path = _write_config_rows(tmp_path, config, [FIXTURES[config]])
     loader = HermesLoader(config_name=config, local_path=path)
     samples = list(loader.load())
-    assert len(samples) == 1, f"config={config} stats={loader.stats}"
-    s = samples[0]
+    expected_n = 2 if config in ("func_calling", "json_mode_agentic") else 1
+    assert len(samples) == expected_n, f"config={config} stats={loader.stats}"
+    s = samples[-1]
     assert s.sample_id.startswith(config)
     assert s.source_dataset == "hermes-function-calling-v1"
     assert len(s.ground_truth_calls) >= 1
     assert s.metadata["config"] == config
+    assert s.metadata["source_conversation_id"] == f"{config}::{FIXTURES[config]['id']}"
+    assert s.metadata["root_sample_id"] == s.sample_id
 
     # function-calling configs must parse the tools into ToolDefinition
     if config not in ("json_mode_agentic", "json_mode_singleturn"):
@@ -190,14 +193,22 @@ def test_singleturn_tools_and_gt() -> None:
 def test_multiturn_recent_context(tmp_path) -> None:
     path = _write_config_rows(tmp_path, "func_calling", [MULTITURN_ROW])
     loader = HermesLoader(config_name="func_calling", local_path=path)
-    (s,) = list(loader.load())
-    # Earlier human turn + earlier assistant reply except the final GT pair
-    ctx = s.recent_context
+    samples = list(loader.load())
+    assert len(samples) == 2
+    s0, s1 = samples
+    assert s0.utterance == "List all cameras."
+    assert s0.ground_truth_calls == []
+    assert s0.recent_context == []
+
+    # Turn 1 has prior human turn in recent_context, with <tool_call> stripped
+    ctx = s1.recent_context
     assert len(ctx) >= 1
     assert any(row["source"] == "conversation" for row in ctx)
-    # The utterance is the LAST human turn
-    assert s.utterance == "Now show the 1080p feed of cam-2."
-    assert s.ground_truth_calls[0].tool_name == "get_camera_live_feed"
+    assert all("<tool_call>" not in row["value"] for row in ctx)
+    assert s1.utterance == "Now show the 1080p feed of cam-2."
+    assert s1.ground_truth_calls[0].tool_name == "get_camera_live_feed"
+    assert s0.metadata["source_conversation_id"] == s1.metadata["source_conversation_id"]
+    assert s0.sample_id != s1.sample_id
 
 
 def test_glaive_gt_parsing(tmp_path) -> None:
@@ -223,35 +234,42 @@ def test_json_singleturn_synthetic_gt(tmp_path) -> None:
 def test_json_agentic_uses_last_turn(tmp_path) -> None:
     path = _write_config_rows(tmp_path, "json_mode_agentic", [JSON_AGENTIC_ROW])
     loader = HermesLoader(config_name="json_mode_agentic", local_path=path)
-    (s,) = list(loader.load())
-    assert s.utterance == "Now update it to 'Published'."
-    assert s.ground_truth_calls[0].arguments["patentStatus"] == "Published"
+    samples = list(loader.load())
+    assert len(samples) == 2
+    assert samples[0].ground_truth_calls[0].arguments["patentStatus"] == "Filed"
+    assert samples[1].utterance == "Now update it to 'Published'."
+    assert samples[1].ground_truth_calls[0].arguments["patentStatus"] == "Published"
 
 
 def test_multiturn_tool_call_in_earlier_turn(tmp_path) -> None:
-    """func_calling rows end with a summary; the <tool_call> lives in an
-    earlier assistant turn — the loader must scan ALL assistant turns."""
+    """Turn 0 with <tool_call> + <tool_response> + summary emits Turn 0's tool call."""
     path = _write_config_rows(tmp_path, "func_calling", [MULTITURN_SUMMARY_ROW])
     loader = HermesLoader(config_name="func_calling", local_path=path)
     (s,) = list(loader.load())
     assert s.ground_truth_calls[0].tool_name == "get_camera_live_feed"
     assert s.ground_truth_calls[0].arguments["camera_id"] == "front_door"
-    # The last human turn is still the utterance
     assert s.utterance.startswith("I recently installed a new security system.")
 
 
 def test_glaive_summary_ends_conversation(tmp_path) -> None:
-    """glaive rows can end with a 'Thank you' human turn + closing assistant
-    turn; the <tool_call> is in an earlier assistant turn."""
+    """Turn 0 gets the tool call; Turn 1 ('Thank you') is a natural negative with no <tool_call> leak."""
     path = _write_config_rows(tmp_path, "glaive_func_calling", [GLAIVE_SUMMARY_ROW])
     loader = HermesLoader(config_name="glaive_func_calling", local_path=path)
-    (s,) = list(loader.load())
-    assert len(s.ground_truth_calls) >= 1
-    assert s.ground_truth_calls[0].tool_name == "get_camera_live_feed"
-    assert s.utterance == "Thank you for the information."
+    samples = list(loader.load())
+    assert len(samples) == 2
+    s0, s1 = samples
+    assert len(s0.ground_truth_calls) == 1
+    assert s0.ground_truth_calls[0].tool_name == "get_camera_live_feed"
+    assert s0.metadata["is_true_negative"] is False
+    # Turn 1: "Thank you" -> no tool call, Stratum A, and <tool_call> stripped from context
+    assert s1.utterance == "Thank you for the information."
+    assert s1.ground_truth_calls == []
+    assert s1.metadata["is_true_negative"] is True
+    assert s1.stratum.value == "A"
+    assert all("<tool_call>" not in row["value"] for row in s1.recent_context)
     # All earlier human/assistant turns populate recent context, so the model
     # still sees the actual request
-    assert any(row["value"].startswith("Hi, can you tell me") for row in s.recent_context)
+    assert any(row["value"].startswith("Hi, can you tell me") for row in s1.recent_context)
 
 
 def test_json_array_output_wrapped_as_items(tmp_path) -> None:

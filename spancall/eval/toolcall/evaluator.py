@@ -130,6 +130,29 @@ def payload_equal(
         return _deep_equal(expected, actual)
     exp = dict(expected)
     act = dict(actual)
+    # Re-nest dotted keys symmetrically when one side uses flattened dotted paths
+    # (e.g. "a.b": v) and the other uses nested dicts ({"a": {"b": v}}).
+    def _renest(d: Dict[str, Any]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for k, v in d.items():
+            if "." in k:
+                cur = out
+                parts = k.split(".")
+                for part in parts[:-1]:
+                    nxt = cur.get(part)
+                    if not isinstance(nxt, dict):
+                        nxt = {}
+                        cur[part] = nxt
+                    cur = nxt
+                cur[parts[-1]] = v
+            else:
+                out[k] = v
+        return out
+
+    if any("." in str(k) for k in act) and not any("." in str(k) for k in exp):
+        act = _renest(act)
+    elif any("." in str(k) for k in exp) and not any("." in str(k) for k in act):
+        exp = _renest(exp)
     if schema is not None:
         for p in getattr(schema, "parameters", []):
             name = getattr(p, "name", None)
@@ -351,9 +374,10 @@ class ToolCallEvaluator(BaseToolCallEvaluator):
         if gt_schema is None and sample.tools:
             gt_schema = sample.tools[0]
         equal = payload_equal(gt_payload, payload, gt_schema)
+        uncommitted_match = bool(equal and tool_name == gt_tool) if gt_tool is not None else bool(not hit and equal)
         if gt_tool is not None:
             tool_correct = bool(hit and tool_name == gt_tool)
-            correct = bool(equal and tool_name == gt_tool)
+            correct = bool(hit and equal and tool_name == gt_tool)
         else:
             tool_correct = bool(not hit)
             correct = bool(not hit and equal)
@@ -427,6 +451,7 @@ class ToolCallEvaluator(BaseToolCallEvaluator):
             "payload_equal": equal,
             "tool_correct": tool_correct,
             "correct": correct,
+            "uncommitted_payload_match": uncommitted_match,
             "gate_correct": gate_correct,
             "confidence": float(pred.get("confidence") or pred.get("accept_probability") or 0.0),
             "n_gt_params": n_gt_params,
@@ -536,6 +561,9 @@ class ToolCallEvaluator(BaseToolCallEvaluator):
                 "hit_rate": 0.0,
                 "precision_at_hit": 0.0,
                 "false_hit_rate_on_a": 0.0,
+                "stratum_a_correct_call_rate": 0.0,
+                "stratum_a_wrong_call_rate": 0.0,
+                "stratum_a_no_call_rate": 0.0,
                 "collapse_hits": 0.0,
                 "collapse_hit_rate": 0.0,
                 "partial_extraction_rate": 0.0,
@@ -557,6 +585,13 @@ class ToolCallEvaluator(BaseToolCallEvaluator):
         p_rec = (tot_corr / tot_gt) if tot_gt else 0.0
         p_f1 = (2 * p_prec * p_rec / (p_prec + p_rec)) if (p_prec + p_rec) > 0 else 0.0
         n_collapse = sum(1 for r in sel if r.get("collapse_hit"))
+        n_a_correct = sum(
+            1 for r in hits if r.get("gt_tool") is not None and r["correct"]
+        )
+        n_a_wrong = sum(
+            1 for r in hits if r.get("gt_tool") is None or not r["correct"]
+        )
+        n_a_nocall = n - n_hits
         return {
             "n": float(n),
             "tool_accuracy": sum(1.0 for r in sel if r.get("tool_correct")) / n,
@@ -566,6 +601,9 @@ class ToolCallEvaluator(BaseToolCallEvaluator):
             if n_hits
             else 0.0,
             "false_hit_rate_on_a": (n_hits / n) if (stratum == Stratum.A) else 0.0,
+            "stratum_a_correct_call_rate": (n_a_correct / n) if (stratum == Stratum.A) else 0.0,
+            "stratum_a_wrong_call_rate": (n_a_wrong / n) if (stratum == Stratum.A) else 0.0,
+            "stratum_a_no_call_rate": (n_a_nocall / n) if (stratum == Stratum.A) else 0.0,
             "collapse_hits": float(n_collapse),
             "collapse_hit_rate": n_collapse / n,
             "partial_extraction_rate": sum(1.0 for r in sel if r.get("has_partial")) / n,

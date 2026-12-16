@@ -189,18 +189,18 @@ def test_swap_negatives_no_leakage() -> None:
     assert sn["origin"]["correct_span_char"] == [19, 25]  # "london"
     assert sn["dest"]["wrong_span_char"] == [19, 25]
     assert sn["dest"]["correct_span_char"] == [10, 15]
-    # after swap, utterance says london->paris and GT is origin=paris, dest=london
+    # after swap, utterance says london->paris and GT is origin=london, dest=paris
     assert v.utterance.index("london") < v.utterance.index("paris")
-    assert v.ground_truth_calls[0].arguments == {"origin": "paris", "dest": "london"}
+    assert v.ground_truth_calls[0].arguments == {"origin": "london", "dest": "paris"}
     # re-aligned spans attach to the moved values in the NEW render
     _, output = _render_utterance_entry(v)
     assert any(
-        output.text[t.char_start:t.char_end] == "paris"
+        output.text[t.char_start:t.char_end] == "london"
         for t in v.target_spans.get("origin", [])
         if t.target_type == "utterance_span"
     ), "origin must re-align to the value now in its (swapped) home"
     assert any(
-        output.text[t.char_start:t.char_end] == "london"
+        output.text[t.char_start:t.char_end] == "paris"
         for t in v.target_spans.get("dest", [])
         if t.target_type == "utterance_span"
     ), "dest must re-align to the value now in its (swapped) home"

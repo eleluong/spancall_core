@@ -218,8 +218,10 @@ class LeanJointDecoder(BaseJointDecoder):
             return assignment, 0.0, chosen, 0
 
         best_score, _, best_combo = ranked[0]
-        second_score = ranked[1][0] if len(ranked) > 1 else best_score
-        delta = best_score - second_score
+        if len(ranked) > 1:
+            delta = best_score - ranked[1][0]
+        else:
+            delta = best_score - math.log(1e-12)
         assignment = {name: v.value for name, v in zip(active_names, best_combo)}
         chosen = {name: v for name, v in zip(active_names, best_combo)}
         return assignment, delta, chosen, len(ranked)
