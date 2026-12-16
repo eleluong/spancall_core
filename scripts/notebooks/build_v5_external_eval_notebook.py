@@ -82,17 +82,9 @@ GIT_REPO_URL = "https://github.com/eleluong/spancall_core.git"
 GIT_BRANCH   = "main"
 
 cwd = Path.cwd().resolve()
-if (cwd / "spancall" / "__init__.py").is_file():
-    PROJECT_ROOT = cwd
-elif (cwd.parent / "spancall" / "__init__.py").is_file():
-    PROJECT_ROOT = cwd.parent
-elif (cwd.parents[1] / "spancall" / "__init__.py").is_file():
-    PROJECT_ROOT = cwd.parents[1]
-elif (cwd / "spancall_core" / "spancall" / "__init__.py").is_file():
-    PROJECT_ROOT = cwd / "spancall_core"
-elif (cwd / "spancall" / "spancall" / "__init__.py").is_file():
-    PROJECT_ROOT = cwd / "spancall"
-else:
+_candidates = [cwd, *cwd.parents[:2], cwd / "spancall_core", cwd / "spancall"]
+PROJECT_ROOT = next((p for p in _candidates if (p / "spancall" / "__init__.py").is_file()), None)
+if PROJECT_ROOT is None:
     subprocess.check_call(["git", "clone", "--depth", "1", "--branch", GIT_BRANCH, GIT_REPO_URL])
     PROJECT_ROOT = cwd / "spancall_core"
 
