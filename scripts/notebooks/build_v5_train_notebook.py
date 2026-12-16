@@ -76,7 +76,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-GIT_REPO_URL = "https://github.com/eleluong/spancall.git"
+GIT_REPO_URL = "https://github.com/eleluong/spancall_core.git"
 GIT_BRANCH   = "main"
 INSTALL_FLASH_ATTN = True
 
@@ -87,12 +87,14 @@ elif (cwd.parent / "spancall" / "__init__.py").is_file():
     PROJECT_ROOT = cwd.parent
 elif (cwd.parents[1] / "spancall" / "__init__.py").is_file():
     PROJECT_ROOT = cwd.parents[1]
+elif (cwd / "spancall_core" / "spancall" / "__init__.py").is_file():
+    PROJECT_ROOT = cwd / "spancall_core"
 elif (cwd / "spancall" / "spancall" / "__init__.py").is_file():
     PROJECT_ROOT = cwd / "spancall"
 else:
     print(f"Cloning repository from {GIT_REPO_URL} (branch={GIT_BRANCH})...")
-    subprocess.check_call(["git", "clone", "--branch", GIT_BRANCH, GIT_REPO_URL])
-    PROJECT_ROOT = cwd / "spancall"
+    subprocess.check_call(["git", "clone", "--depth", "1", "--branch", GIT_BRANCH, GIT_REPO_URL])
+    PROJECT_ROOT = cwd / "spancall_core"
 
 os.chdir(PROJECT_ROOT)
 if str(PROJECT_ROOT) not in sys.path:
