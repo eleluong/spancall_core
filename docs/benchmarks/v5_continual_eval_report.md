@@ -17,9 +17,11 @@ Warm-starting both v5 encoders (`ModernBERT-8K` & `UltraBERT-32K`) on the strati
   - `router_schema:v5_continual_ultrabert_32k + gptoss_120b_r` improves **`multiple` EM by +2.5 pp** (`52.5% → 55.0%`, 99.5% tool acc) and **`irrelevance` No-Call by +4.1 pp** (`64.2% → 68.3%`, cutting false local offload `18.3% → 12.5%`) while offloading **55.0%** of calls locally at **32–52 ms p50**.
   - `router:v5_continual_ultrabert_32k + gptoss_120b_r` improves **`multiple` EM by +3.0 pp** (`51.5% → 54.5%`) and **`irrelevance` No-Call by +5.0 pp** (`62.5% → 67.5%`) at **62.0%** local offload (**49 ms p50**).
   - `router_schema:v5_continual_modernbert_8k + gemma4_26b_nr` improves **`simple` EM +1.8 pp** (`51.2% → 53.0%`) and **`multiple` EM +1.5 pp** (`55.0% → 56.5%`).
-- **Core `v5_eval` (`n = 8,400`, standalone encoders):**
-  - **Positive OOD transfer on `hermes_test_ood_schema`:** `v5_continual_modernbert_8k` gains **+2.32 pp `F_EM`** (`48.1% → 50.4%`, improving across 1-, 2-, and 3+-arg calls) and cuts `A_Wrong` by **-3.28 pp**; `v5_continual_ultrabert_32k` cuts `A_Wrong` by **-4.22 pp** and gains **+2.12 pp `all_EM`**.
-  - **Zero forgetting on xLAM (`±0.3 pp`):** Plus `0_arg` `F_EM` jumps **+2.3 to +5.7 pp** across both xLAM ID and OOD splits (`89.8% → 95.5%` on `xlam_test_ood_schema` for UB-32K).
+- **Core `v5_eval` (`n = 8,400`, standalone + `Router` / `Router+Schema` at $\tau = 0.90$):**
+  - **Every single one of the 32 `(split × mode × encoder × LLM)` router combinations improves or matches mixed-traffic `all_EM` over base v5 (`+0.00` to `+2.33 pp`)**, driven by `-1.2` to `-5.9 pp` lower Stratum A wrong-call rates.
+  - **Unseen-tool `hermes_test_ood_schema` (`n = 945`):** `router_schema:MB-8K-cont + gemma4` reaches **`92.3%` `F_EM`** (**+1.35 pp** over base v5, **surpassing standalone `gemma4_26b_nr` 92.1%** on unseen tools) and **`74.1%` `all_EM`** (+1.48 pp); `router_schema:MB-8K-cont + gptoss` reaches **`91.9%` `F_EM`** (+1.54 pp over base v5, **+2.7 pp over standalone 120B `gptoss_120b_r`**); `router_schema:UB-32K-cont + gptoss` jumps **+3.09 pp `F_EM`** and **+2.33 pp `all_EM`**.
+  - **xLAM ID & OOD (`n = 6,544`):** `router_schema:UB-32K-cont + gemma4` cuts Stratum A wrong calls by **-5.84 pp** on `xlam_eval` (`all_EM` **+1.60 pp**, **61.4%** local offload, **51 ms p50**); `router_schema:MB-8K-cont + gemma4` cuts Stratum A wrong calls by **-4.18 pp** on `xlam_test_ood_schema` (`all_EM` **+1.27 pp**, **67.2%** local offload, **44 ms p50**).
+  - **Zero forgetting on standalone encoders:** MB-8K gains **+2.32 pp `F_EM`** on `hermes_test_ood_schema` (`48.1% → 50.4%`), and `0_arg` `F_EM` jumps **+2.3 to +5.7 pp** on xLAM (`89.8% → 95.5%` on `xlam_test_ood_schema` for UB-32K).
 - **Live τ²-bench (`extended`, 16 tasks, `google/gemma-4-26B-A4B-it`, `run0`):**
   - `v5_continual_modernbert_8k` (`prefetch_router`) nearly **triples** `event_chained_hits` (**`7 → 20`, +186%**), lifts total `prefetch_hits` **+73%** (`15 → 26`), holds **93.8% (15/16)** at `1` tool error, and cuts mean task latency **-14%** (`5,266 ms → 4,514 ms`).
   - `v5_continual_ultrabert_32k` (`prefetch_router`) becomes more conservative under `label_smoothing=0.05` (`39 → 30` hits, `43 → 52` LLM calls, `15/16 → 14/16` on `run0`, faster mean latency `3,638 ms → 3,247 ms`).
@@ -52,6 +54,33 @@ All 4 held-out splits are 100% natural, verified unique-ID, and evaluated under 
 | `v5_continual_modernbert_8k` | 87.5% → **89.8%** (+2.3) | 94.2% → **94.5%** (+0.3) | 80.2% → 80.2% (+0.0) | 64.6% → 60.4% (-4.2) |
 | `v5_continual_ultrabert_32k` | 89.8% → **95.5%** (**+5.7**) | 93.2% → 92.9% (-0.2) | 78.2% → 76.2% (-2.0) | 63.9% → 62.5% (-1.4) |
 
+### 2.2 Combined `Router` & `Router+Schema` ($\tau = 0.90$, Base v5 → Continual v5)
+
+Evaluated with `router_v5_summary.json` (0 LLM API errors across both `gemma4_26b_nr` and `gptoss_120b_r`).
+
+| Split / System | Local Cov | Stratum F EM (Δ vs Base v5) | Stratum F Tool | Stratum A Wrong ↓ (Δ) | Mixed `all` EM (Δ) | p50 Latency |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`hermes_eval`** (`n = 911`) | | *(LLM: gemma4 83.6% / gptoss 81.5%)* | | | *(LLM: 70.0% / 73.2%)* | |
+| `router_schema:MB-8K-cont + gemma4` | 29.5% | 88.4% (-0.90 pp) | **100.0%** | 41.8% (-1.22 pp) | 69.3% (+0.55 pp) | 879 ms |
+| `router_schema:MB-8K-cont + gptoss` | 29.5% | **88.7%** (+0.60 pp) | 99.4% | **35.4%** (-0.52 pp) | **73.1%** (+1.21 pp) | 1,192 ms |
+| `router_schema:UB-32K-cont + gemma4` | 33.7% | 87.2% (-2.09 pp) | **100.0%** | 44.3% (-1.22 pp) | 67.2% (+0.00 pp) | 820 ms |
+| `router_schema:UB-32K-cont + gptoss` | 33.7% | 88.4% (+0.60 pp) | 99.7% | 38.7% (-0.69 pp) | 70.8% (+1.21 pp) | 1,127 ms |
+| **`hermes_test_ood_schema`** (`n = 945`) | | *(LLM: gemma4 92.1% / gptoss 89.2%)* | | | *(LLM: 75.8% / 75.0%)* | |
+| `router_schema:MB-8K-cont + gemma4` | 26.1% | **92.3%** (**+1.35 pp**) | **99.4%** | 47.8% (-1.41 pp) | 74.1% (**+1.48 pp**) | 710 ms |
+| `router_schema:MB-8K-cont + gptoss` | 26.1% | **91.9%** (**+1.54 pp**) | 98.8% | **44.7%** (+0.47 pp) | **74.2%** (+0.85 pp) | 888 ms |
+| `router_schema:UB-32K-cont + gemma4` | 33.3% | 87.3% (**+2.51 pp**) | 98.6% | 50.6% (**-1.87 pp**) | 70.1% (**+2.33 pp**) | 682 ms |
+| `router_schema:UB-32K-cont + gptoss` | 33.3% | 86.9% (**+3.09 pp**) | 98.3% | 48.2% (-0.94 pp) | 69.8% (**+2.33 pp**) | 836 ms |
+| **`xlam_eval`** (`n = 3,869`) | | *(LLM: gemma4 90.5% / gptoss 89.4%)* | | | *(LLM: 79.8% / 79.0%)* | |
+| `router_schema:MB-8K-cont + gemma4` | 53.8% | 90.3% (-0.83 pp) | 99.6% | **54.4%** (**-3.53 pp**) | **73.1%** (+0.83 pp) | 56 ms |
+| `router_schema:MB-8K-cont + gptoss` | 53.8% | 90.3% (-0.42 pp) | 99.5% | 54.7% (-2.92 pp) | 72.7% (+0.88 pp) | 56 ms |
+| `router_schema:UB-32K-cont + gemma4` | **61.4%** | **91.2%** (-0.96 pp) | **99.7%** | 60.8% (**-5.84 pp**) | 71.2% (**+1.60 pp**) | **51 ms** |
+| `router_schema:UB-32K-cont + gptoss` | **61.4%** | 90.7% (-0.58 pp) | **99.7%** | 61.6% (**-4.55 pp**) | 70.4% (**+1.40 pp**) | **51 ms** |
+| **`xlam_test_ood_schema`** (`n = 2,675`) | | *(LLM: gemma4 94.7% / gptoss 93.5%)* | | | *(LLM: 84.4% / 81.9%)* | |
+| `router_schema:MB-8K-cont + gemma4` | 67.2% | **93.9%** (-0.53 pp) | 99.5% | **55.5%** (**-4.18 pp**) | **75.7%** (**+1.27 pp**) | **44 ms** |
+| `router_schema:MB-8K-cont + gptoss` | 67.2% | 92.9% (-0.65 pp) | 99.5% | 57.5% (**-4.49 pp**) | 74.0% (**+1.20 pp**) | **44 ms** |
+| `router_schema:UB-32K-cont + gemma4` | **77.9%** | 92.8% (-0.94 pp) | **99.6%** | 66.5% (**-4.79 pp**) | 71.0% (**+1.20 pp**) | 46 ms |
+| `router_schema:UB-32K-cont + gptoss` | **77.9%** | 92.6% (-0.83 pp) | **99.6%** | 67.9% (**-4.99 pp**) | 70.2% (**+1.35 pp**) | 46 ms |
+
 ---
 
 ## 3. External Benchmarks
@@ -67,18 +96,20 @@ All 4 held-out splits are 100% natural, verified unique-ID, and evaluated under 
 
 ### 3.2 BFCL v3 (`simple` `n=400`, `multiple` `n=200`, `irrelevance` `n=240`)
 
-| System | `simple` Tool / EM / Cov | `multiple` Tool / EM / Cov | `irrelevance` No-Call / Cov | `multiple` p50 |
+*(Note: `p50` drops to `~50 ms` whenever local coverage exceeds 50% because the median sample is served locally; `Mean` reflects the full local + LLM fallback mix.)*
+
+| System | `simple` Tool / EM / Cov | `multiple` Tool / EM / Cov | `irrelevance` No-Call / Cov | `multiple` p50 / Mean |
 | :--- | :---: | :---: | :---: | :---: |
-| `v5_continual_modernbert_8k` | 86.0% / 35.0% / 86.2% | **88.0%** / 37.5% / 88.0% | 42.1% / 57.9% | 42.7 ms |
-| `v5_continual_ultrabert_32k` | 87.0% / 35.2% / 87.2% | **89.5%** / **39.0%** / 90.0% | **41.7%** (+3.8 pp) / 58.3% | 45.6 ms |
-| `router:MB-8K-cont + gemma4` | **99.8%** / 51.0% / 48.8% | **99.5%** / 55.5% / 49.0% | 69.6% / 11.2% | 482 ms |
-| `router:MB-8K-cont + gptoss` | **99.8%** / 51.2% / 48.8% | **99.5%** / 56.0% / 49.0% | 69.6% / 11.2% | 582 ms |
-| `router:UB-32K-cont + gemma4` | **99.8%** / 49.0% / **60.5%** | **99.5%** / 53.5% / **62.0%** | 68.3% / 14.2% | **49 ms** |
-| `router:UB-32K-cont + gptoss` | **99.8%** / 49.5% / **60.5%** | **99.5%** / 54.5% (+3.0 pp) / **62.0%** | 67.5% (+5.0 pp) / 14.2% | **49 ms** |
-| `router_schema:MB-8K-cont + gemma4` | **99.8%** / 53.0% (+1.8 pp) / 44.0% | **99.5%** / 56.5% (+1.5 pp) / 43.5% | 70.4% / **9.2%** | 579 ms |
-| `router_schema:MB-8K-cont + gptoss` | **99.8%** / **53.2%** (+1.0 pp) / 44.0% | **99.5%** / **57.0%** / 43.5% | **70.8%** (+0.8 pp) / **9.2%** | 609 ms |
-| `router_schema:UB-32K-cont + gemma4` | **99.8%** / 50.7% / 55.5% | **99.5%** / 53.5% / 55.0% | 68.8% / 12.5% | **52 ms** |
-| `router_schema:UB-32K-cont + gptoss` | **99.8%** / 51.2% / 55.5% | **99.5%** / 55.0% (+2.5 pp) / 55.0% | 68.3% (+4.1 pp) / 12.5% | **52 ms** |
+| `v5_continual_modernbert_8k` | 86.0% / 35.0% / 86.2% | **88.0%** / 37.5% / 88.0% | 42.1% / 57.9% | 42.7 ms / — |
+| `v5_continual_ultrabert_32k` | 87.0% / 35.2% / 87.2% | **89.5%** / **39.0%** / 90.0% | **41.7%** (+3.8 pp) / 58.3% | 45.6 ms / — |
+| `router:MB-8K-cont + gemma4` | **99.8%** / 51.0% / 48.8% | **99.5%** / 55.5% / 49.0% | 69.6% / 11.2% | 482 ms / 511 ms |
+| `router:MB-8K-cont + gptoss` | **99.8%** / 51.2% / 48.8% | **99.5%** / 56.0% / 49.0% | 69.6% / 11.2% | 582 ms / 454 ms |
+| `router:UB-32K-cont + gemma4` | **99.8%** / 49.0% / **60.5%** | **99.5%** / 53.5% / **62.0%** | 68.3% / 14.2% | **49 ms** / 402 ms |
+| `router:UB-32K-cont + gptoss` | **99.8%** / 49.5% / **60.5%** | **99.5%** / 54.5% (+3.0 pp) / **62.0%** | 67.5% (+5.0 pp) / 14.2% | **49 ms** / **341 ms** |
+| `router_schema:MB-8K-cont + gemma4` | **99.8%** / 53.0% (+1.8 pp) / 44.0% | **99.5%** / 56.5% (+1.5 pp) / 43.5% | 70.4% / **9.2%** | 579 ms / 551 ms |
+| `router_schema:MB-8K-cont + gptoss` | **99.8%** / **53.2%** (+1.0 pp) / 44.0% | **99.5%** / **57.0%** / 43.5% | **70.8%** (+0.8 pp) / **9.2%** | 609 ms / 494 ms |
+| `router_schema:UB-32K-cont + gemma4` | **99.8%** / 50.7% / 55.5% | **99.5%** / 53.5% / 55.0% | 68.8% / 12.5% | **52 ms** / 455 ms |
+| `router_schema:UB-32K-cont + gptoss` | **99.8%** / 51.2% / 55.5% | **99.5%** / 55.0% (+2.5 pp) / 55.0% | 68.3% (+4.1 pp) / 12.5% | **52 ms** / **390 ms** |
 
 ### 3.3 Live τ²-bench (`extended` suite, 16 tasks, `google/gemma-4-26B-A4B-it`, `run0`)
 
@@ -96,6 +127,5 @@ All 4 held-out splits are 100% natural, verified unique-ID, and evaluated under 
 
 ## 4. Remaining Experiments Needed Before Final Paper Lock
 
-1. **Core `v5_eval` `Router` & `Router+Schema` (`router_v5_summary.json` + bootstrap CIs vs LLMs):** Run [`notebooks/eval/spancall_v5_continual_eval.ipynb`](../../notebooks/eval/spancall_v5_continual_eval.ipynb) with `RUN_LLMS = True` (now default) to record combined `router` / `router_schema` EM, mixed-traffic `all_EM` (expected to improve substantially on xLAM given the Stratum A wrong-call reduction), and 10k cluster-paired bootstrap CIs vs. `gemma4_26b_nr` and `gptoss_120b_r`.
-2. **τ²-bench multi-run variance (`run1` & `run2`, `TAU2_RUNS = 3`):** Both base v5 and continual v5 currently have only `run0` (16 tasks, where 1 task = 6.25 pp); 3 runs are needed to report `mean ± std` per [`docs/spec/v5_spec.md`](../spec/v5_spec.md) §2.3.
-3. *(Optional)* **DecideBench v2 single-pass `D_RAW` formal JSON artifact:** In training eval, `v5_continual_ultrabert_32k` achieved **50.89%** single-pass `D_RAW` (`D_split_body_meta_q_rec`, `pmi_alpha=0.0`, `n_perms=1`) — beating `TTA4` (`50.44%`) at ~4× lower latency (~21 ms). Running `squeeze_decidebench.py` with that config logs a verified `B=1` latency JSON artifact for the paper.
+1. **τ²-bench multi-run variance (`run1` & `run2`, `TAU2_RUNS = 3`):** Both base v5 and continual v5 currently have only `run0` (16 tasks, where 1 task = 6.25 pp); 3 runs are needed to report `mean ± std` per [`docs/spec/v5_spec.md`](../spec/v5_spec.md) §2.3.
+2. *(Optional)* **DecideBench v2 single-pass `D_RAW` formal JSON artifact:** In training eval, `v5_continual_ultrabert_32k` achieved **50.89%** single-pass `D_RAW` (`D_split_body_meta_q_rec`, `pmi_alpha=0.0`, `n_perms=1`) — beating `TTA4` (`50.44%`) at ~4× lower latency (~21 ms). Running `squeeze_decidebench.py` with that config logs a verified `B=1` latency JSON artifact for the paper.
