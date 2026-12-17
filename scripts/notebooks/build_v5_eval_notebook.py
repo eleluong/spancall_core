@@ -144,19 +144,26 @@ RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
 LLM_BASE_URL      = "https://router.huggingface.co/v1"
 
-HF_TOKEN = getpass("Hugging Face Hub token (HF_TOKEN — Enter to skip): ").strip()
+HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
+if not HF_TOKEN:
+    HF_TOKEN = getpass("Hugging Face Hub token (HF_TOKEN — Enter to skip): ").strip()
 if HF_TOKEN:
     os.environ["HF_TOKEN"] = HF_TOKEN
     os.environ["HUGGING_FACE_HUB_TOKEN"] = HF_TOKEN
 
-LLM_API_KEY = ""
+HF_INFERENCE_TOKEN = ""
 if RUN_LLMS:
-    LLM_API_KEY = getpass("LLM / HF Inference API key (Enter to reuse HF_TOKEN): ").strip() or HF_TOKEN
+    HF_INFERENCE_TOKEN = os.environ.get("HF_INFERENCE_TOKEN", "").strip()
+    if not HF_INFERENCE_TOKEN:
+        HF_INFERENCE_TOKEN = getpass("Hugging Face Inference token (HF_INFERENCE_TOKEN): ").strip()
+    if HF_INFERENCE_TOKEN:
+        os.environ["HF_INFERENCE_TOKEN"] = HF_INFERENCE_TOKEN
+LLM_API_KEY = HF_INFERENCE_TOKEN
 print(
     "Splits:", EVAL_SPLITS,
     "| Results:", RESULTS_DIR,
     "| HF_TOKEN:", "set" if HF_TOKEN else "not set",
-    "| LLM_API_KEY:", "set" if LLM_API_KEY else "not set",
+    "| HF_INFERENCE_TOKEN:", "set" if HF_INFERENCE_TOKEN else "not set",
 )
 """
     ),
@@ -241,7 +248,7 @@ for mcfg in SPANCALL_MODELS:
                     "confidence": float(getattr(res, "confidence", 0.0)),
                     "latency_ms": wall_ms,
                 }
-                fh.write(json.dumps(rec, ensure_ascii=False) + "\\n")
+                fh.write(json.dumps(rec, ensure_ascii=False, default=str) + "\\n")
     del resolver
     gc.collect()
     if torch.cuda.is_available():
@@ -250,34 +257,64 @@ for mcfg in SPANCALL_MODELS:
     ),
     _md("## 4. Optional: Matched HF Inference LLM Baselines (ID + OOD-Schema)"),
     _code(
-        """LLM_PREDS = {sp: {} for sp in EVAL_SPLITS}
+        """import hashlib
+import json
+from getpass import getpass
+
+LLM_PREDS = {sp: {} for sp in EVAL_SPLITS}
+
 if RUN_LLMS:
-    for lcfg in LLM_MODELS:
-        if not lcfg["enabled"]:
-            continue
-        lslug = lcfg["slug"]
-        cmd = [
-            sys.executable, "scripts/eval/eval_llm_local.py",
-            "--eval-dir", str(EVAL_DATA_DIR),
-            "--results-dir", str(RESULTS_DIR),
-            "--splits", *EVAL_SPLITS,
-            "--model", lcfg["model"],
-            "--slug", lslug,
-            "--base-url", LLM_BASE_URL,
-            "--api-key-env", "API_KEY",
-        ]
-        if not lcfg["reasoning"]:
-            cmd.extend(["--reasoning-effort", "none"])
-        env = dict(os.environ)
-        if LLM_API_KEY:
-            env["API_KEY"] = LLM_API_KEY
-            env["OPENAI_API_KEY"] = LLM_API_KEY
-            env["HF_TOKEN"] = HF_TOKEN or LLM_API_KEY
-        subprocess.check_call(cmd, env=env)
+    HF_INFERENCE_TOKEN = os.environ.get("HF_INFERENCE_TOKEN", "").strip()
+    if not HF_INFERENCE_TOKEN:
+        HF_INFERENCE_TOKEN = getpass(
+            "Hugging Face Inference token (HF_INFERENCE_TOKEN): "
+        ).strip()
+
+    if not HF_INFERENCE_TOKEN:
+        print("HF_INFERENCE_TOKEN not provided; skipping live LLM API calls.")
+    else:
+        os.environ["HF_INFERENCE_TOKEN"] = HF_INFERENCE_TOKEN
+
+        # Write manifest.json in the format expected by eval_llm_local.py / verify_eval_manifest()
+        manifest_splits = {}
         for sp in EVAL_SPLITS:
-            cand_a = RESULTS_DIR / f"llm_{lslug}" / f"{sp}.jsonl"
-            cand_b = RESULTS_DIR / lslug / f"{sp}.jsonl"
-            LLM_PREDS[sp][lslug] = cand_a if cand_a.is_file() else cand_b
+            sp_file = EVAL_DATA_DIR / f"{sp}.jsonl"
+            assert sp_file.is_file(), f"Missing materialized split: {sp_file}"
+            manifest_splits[sp] = {
+                "filename": sp_file.name,
+                "sha256": hashlib.sha256(sp_file.read_bytes()).hexdigest(),
+            }
+        (EVAL_DATA_DIR / "manifest.json").write_text(
+            json.dumps({"version": "v5", "splits": manifest_splits}, indent=2) + "\\n",
+            encoding="utf-8",
+        )
+
+        for lcfg in LLM_MODELS:
+            if not lcfg["enabled"]:
+                continue
+            lslug = lcfg["slug"]
+            cmd = [
+                sys.executable, "scripts/eval/eval_llm_local.py",
+                "--eval-dir", str(EVAL_DATA_DIR),
+                "--results-dir", str(RESULTS_DIR),
+                "--splits", *EVAL_SPLITS,
+                "--model", lcfg["model"],
+                "--slug", lslug,
+                "--base-url", LLM_BASE_URL,
+                "--api-key-env", "HF_INFERENCE_TOKEN",
+            ]
+            if not lcfg["reasoning"]:
+                cmd.extend(["--reasoning-effort", "none"])
+            env = dict(os.environ)
+            env["HF_INFERENCE_TOKEN"] = HF_INFERENCE_TOKEN
+            subprocess.check_call(cmd, env=env)
+            for sp in EVAL_SPLITS:
+                candidates = [
+                    RESULTS_DIR / "llm" / lslug / f"{sp}_preds.jsonl",
+                    RESULTS_DIR / f"llm_{lslug}" / f"{sp}.jsonl",
+                    RESULTS_DIR / lslug / f"{sp}.jsonl",
+                ]
+                LLM_PREDS[sp][lslug] = next((p for p in candidates if p.is_file()), candidates[0])
 else:
     print("RUN_LLMS=False; skipping live LLM API calls (set RUN_LLMS=True to run matched LLM baselines).")
 """

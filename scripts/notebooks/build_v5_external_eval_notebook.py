@@ -127,25 +127,39 @@ SPANCALL_MODELS = [
 
 RUN_DECIDEBENCH = True
 RUN_BFCL_V3     = True
-RUN_TAU2_BENCH  = False   # Requires HF_TOKEN / OpenAI API key for live LLM baseline
+RUN_TAU2_BENCH  = False   # Requires HF_INFERENCE_TOKEN for live LLM baseline
 
 RESULTS_DIR = Path(PROJECT_ROOT) / "results" / "v5_external_eval"
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
 LLM_BASE_URL = "https://router.huggingface.co/v1"
 
-HF_TOKEN = getpass("Hugging Face Hub token (HF_TOKEN — Enter to skip): ").strip()
+# 1) Hub downloads only (datasets & checkpoints)
+HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
+if not HF_TOKEN:
+    HF_TOKEN = getpass("Hugging Face Hub token (HF_TOKEN — Enter to skip): ").strip()
 if HF_TOKEN:
     os.environ["HF_TOKEN"] = HF_TOKEN
     os.environ["HUGGING_FACE_HUB_TOKEN"] = HF_TOKEN
 
-LLM_API_KEY = ""
+# 2) Upstream LLM inference only (never mixed with HF_TOKEN)
+HF_INFERENCE_TOKEN = ""
 if RUN_TAU2_BENCH:
-    LLM_API_KEY = getpass("LLM / HF Inference API key for τ²-bench (Enter to reuse HF_TOKEN): ").strip() or HF_TOKEN
+    HF_INFERENCE_TOKEN = os.environ.get("HF_INFERENCE_TOKEN", "").strip()
+    if not HF_INFERENCE_TOKEN:
+        HF_INFERENCE_TOKEN = getpass(
+            "Hugging Face Inference token (HF_INFERENCE_TOKEN, for τ²-bench): "
+        ).strip()
+    if HF_INFERENCE_TOKEN:
+        os.environ["HF_INFERENCE_TOKEN"] = HF_INFERENCE_TOKEN
+
+# Keep alias for downstream cells (strictly HF_INFERENCE_TOKEN, never HF_TOKEN)
+LLM_API_KEY = HF_INFERENCE_TOKEN
+
 print(
     "External eval output dir:", RESULTS_DIR,
     "| HF_TOKEN:", "set" if HF_TOKEN else "not set",
-    "| LLM_API_KEY:", "set" if LLM_API_KEY else "not set",
+    "| HF_INFERENCE_TOKEN:", "set" if HF_INFERENCE_TOKEN else "not set",
 )
 """
     ),
@@ -205,35 +219,80 @@ else:
     print("RUN_DECIDEBENCH=False; skipping DecideBench v2.")
 """
     ),
-    _md("## 3. BFCL v3 (Fair Multi-Tool vs. Single-Tool Accuracy, Zero Abstention Credit)"),
+    _md("## 3. BFCL v3 (Fair Multi-Tool vs. Single-Tool Accuracy, Standalone LLMs & Combined Router)"),
     _code(
-        """import gc
+        """import concurrent.futures
+import gc
+import json
 import time
+from getpass import getpass
+import torch
+from openai import OpenAI
 from tqdm.auto import tqdm
+
 from spancall.data.sources.bfcl import BFCLLoader
+from spancall.eval.llm_parity import call_openai_sdk, llm_pred_row, messages_for, openai_tools
 from spancall.eval.toolcall.evaluator import ToolCallEvaluator
 from spancall.hub import load_resolver
+
+# Configure standalone LLM baselines for BFCL v3 (v5_spec.md §2.3)
+BFCL_LLM_MODELS = [
+    {"slug": "gemma4_26b_nr", "model": "google/gemma-4-26B-A4B-it", "reasoning": False, "enabled": True},
+    {"slug": "gptoss_120b_r", "model": "openai/gpt-oss-120b",       "reasoning": True,  "enabled": True},
+]
+RUN_BFCL_LLMS = True
+BFCL_LLM_WORKERS = 8
 
 if RUN_BFCL_V3:
     bfcl_out = RESULTS_DIR / "bfcl_v3"
     bfcl_out.mkdir(parents=True, exist_ok=True)
+    summary_path = bfcl_out / "bfcl_v5_summary.json"
+    bfcl_summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else {}
     ev = ToolCallEvaluator()
 
     # Load BFCL categories separately so single-tool ('simple') never inflates multi-tool ('multiple')
     bfcl_categories = {}
     for cat in ("simple", "multiple", "irrelevance"):
         try:
-            loader = BFCLLoader(categories=[cat])
+            loader = BFCLLoader(category=cat, token=HF_TOKEN or None)
             bfcl_categories[cat] = list(loader.load())
             print(f"[BFCL v3] loaded {cat:<12}: n={len(bfcl_categories[cat])}")
         except Exception as exc:
             print(f"[BFCL v3] skipping {cat}: {exc}")
 
-    bfcl_summary = {}
+    if not bfcl_categories:
+        raise RuntimeError("No BFCL v3 categories could be loaded; check network / HF_TOKEN.")
+
+    def _summarize(cat, samples, preds, latencies, n_errors=0):
+        # ToolCallEvaluator enforces hit=True for both tool_accuracy and exact_payload_match
+        m = ev.evaluate(samples, preds)
+        out = {
+            "n": len(samples),
+            "multi_tool_only": cat == "multiple",
+            "tool_accuracy_hit_gated": m.tool_accuracy,
+            "exact_payload_match_hit_gated": m.exact_payload_match,
+            "hit_rate": m.hit_rate,
+            "stratum_a_wrong_call_rate": m.metrics_by_stratum["A"]["stratum_a_wrong_call_rate"],
+            "stratum_a_no_call_rate": m.metrics_by_stratum["A"]["stratum_a_no_call_rate"],
+            "measured_b1_p50_ms": sorted(latencies)[len(latencies) // 2] if latencies else 0.0,
+        }
+        if n_errors:
+            out["n_errors"] = n_errors
+        return out
+
+    # 1) SpanCall v5 encoders (resumable per-sample JSONL cache + summary)
     for mcfg in SPANCALL_MODELS:
         if not mcfg["enabled"]:
             continue
         slug = mcfg["slug"]
+        bfcl_summary.setdefault(slug, {})
+        missing_cats = [
+            c for c in bfcl_categories
+            if c not in bfcl_summary[slug] or not (bfcl_out / f"preds_{slug}_{c}.jsonl").is_file()
+        ]
+        if not missing_cats:
+            print(f"[BFCL v3] {slug} already complete in {summary_path.name}; skipping.")
+            continue
         resolver = load_resolver(
             mcfg["source"],
             device=DEVICE,
@@ -241,88 +300,270 @@ if RUN_BFCL_V3:
             trust_remote_code=mcfg["trust_remote_code"],
             token=HF_TOKEN or None,
         )
-        bfcl_summary[slug] = {}
-        for cat, samples in bfcl_categories.items():
-            if not samples:
-                continue
-            preds = []
-            latencies = []
-            for s in tqdm(samples, desc=f"bfcl:{slug}:{cat}"):
-                t0 = time.perf_counter()
-                res = resolver.try_resolve_candidates(s.tools, s.utterance, recent_context=s.recent_context, now=s.current_time_iso)
-                latencies.append((time.perf_counter() - t0) * 1000.0)
-                preds.append({
-                    "sample_id": s.sample_id,
-                    "hit": bool(res.hit),
-                    "tool_name": res.tool_name,
-                    "payload": res.payload,
-                    "confidence": float(getattr(res, "confidence", 0.0)),
-                })
-            # ToolCallEvaluator enforces hit=True for both tool_accuracy and exact_payload_match
-            m = ev.evaluate(samples, preds)
-            bfcl_summary[slug][cat] = {
-                "n": len(samples),
-                "multi_tool_only": cat == "multiple",
-                "tool_accuracy_hit_gated": m.tool_accuracy,
-                "exact_payload_match_hit_gated": m.exact_payload_match,
-                "hit_rate": m.hit_rate,
-                "stratum_a_wrong_call_rate": m.metrics_by_stratum["A"]["stratum_a_wrong_call_rate"],
-                "stratum_a_no_call_rate": m.metrics_by_stratum["A"]["stratum_a_no_call_rate"],
-                "measured_b1_p50_ms": sorted(latencies)[len(latencies) // 2],
-            }
+        for cat in missing_cats:
+            samples = bfcl_categories[cat]
+            preds, latencies = [], []
+            cache_p = bfcl_out / f"preds_{slug}_{cat}.jsonl"
+            with cache_p.open("w", encoding="utf-8") as fh:
+                for s in tqdm(samples, desc=f"bfcl:{slug}:{cat}"):
+                    t0 = time.perf_counter()
+                    res = resolver.try_resolve_candidates(
+                        s.tools, s.utterance, recent_context=s.recent_context, now=s.current_time_iso
+                    )
+                    wall_ms = (time.perf_counter() - t0) * 1000.0
+                    latencies.append(wall_ms)
+                    row = {
+                        "sample_id": s.sample_id,
+                        "hit": bool(res.hit),
+                        "tool_name": res.tool_name,
+                        "payload": res.payload,
+                        "confidence": float(getattr(res, "confidence", 0.0)),
+                        "latency_ms": wall_ms,
+                    }
+                    preds.append(row)
+                    fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\\n")
+            bfcl_summary[slug][cat] = _summarize(cat, samples, preds, latencies)
             print(f"  [{slug} | {cat:<11}]", bfcl_summary[slug][cat])
         del resolver
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    (bfcl_out / "bfcl_v5_summary.json").write_text(
-        json.dumps(bfcl_summary, indent=2, sort_keys=True) + "\\n", encoding="utf-8"
-    )
+    # 2) Standalone LLM baselines on the exact same BFCL categories (resumable JSONL cache)
+    if RUN_BFCL_LLMS:
+        api_key = os.environ.get("HF_INFERENCE_TOKEN", "").strip()
+        if not api_key:
+            api_key = getpass("HF Inference token (HF_INFERENCE_TOKEN): ").strip()
+        if not api_key:
+            raise RuntimeError("HF_INFERENCE_TOKEN is required to run BFCL LLM baselines.")
+        os.environ["HF_INFERENCE_TOKEN"] = api_key
+        client = OpenAI(base_url=LLM_BASE_URL, api_key=api_key)
+
+        for lcfg in BFCL_LLM_MODELS:
+            if not lcfg["enabled"]:
+                continue
+            slug = lcfg["slug"]
+            bfcl_summary.setdefault(slug, {})
+            extra_body = None if lcfg["reasoning"] else {"reasoning_effort": "none"}
+
+            for cat, samples in bfcl_categories.items():
+                cache_path = bfcl_out / f"preds_{slug}_{cat}.jsonl"
+                cached = {}
+                if cache_path.is_file():
+                    for line in cache_path.read_text(encoding="utf-8").splitlines():
+                        if not line.strip():
+                            continue
+                        row = json.loads(line)
+                        if not (row.get("features") or {}).get("llm_error"):
+                            cached[str(row["sample_id"])] = row
+
+                todo = [s for s in samples if s.sample_id not in cached]
+                if todo:
+                    def _run_one(s):
+                        resp = call_openai_sdk(
+                            client,
+                            lcfg["model"],
+                            messages_for(s),
+                            openai_tools(s),
+                            temperature=0.0,
+                            extra_body=extra_body,
+                        )
+                        return llm_pred_row(s.sample_id, resp, model=lcfg["model"])
+
+                    with cache_path.open("a", encoding="utf-8") as fh:
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=BFCL_LLM_WORKERS) as ex:
+                            for row in tqdm(ex.map(_run_one, todo), total=len(todo), desc=f"bfcl:{slug}:{cat}"):
+                                cached[str(row["sample_id"])] = row
+                                fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\\n")
+                                fh.flush()
+
+                preds = [cached[s.sample_id] for s in samples]
+                latencies = [float(p.get("latency_ms", 0.0)) for p in preds]
+                n_errors = sum(1 for p in preds if (p.get("features") or {}).get("llm_error"))
+                bfcl_summary[slug][cat] = _summarize(cat, samples, preds, latencies, n_errors=n_errors)
+                print(f"  [{slug} | {cat:<11}]", bfcl_summary[slug][cat])
+
+    summary_path.write_text(json.dumps(bfcl_summary, indent=2, sort_keys=True) + "\\n", encoding="utf-8")
+    print("Saved BFCL v3 summary ->", summary_path)
 else:
     print("RUN_BFCL_V3=False; skipping BFCL v3.")
+"""
+    ),
+    _md("## 3b. BFCL v3 Combined `router` & `router_schema` (0 Extra API Calls)"),
+    _code(
+        """CALIB_TAU = 0.90  # Frozen gate (same as spancall_v5_eval.ipynb)
+
+if RUN_BFCL_V3:
+    bfcl_out = RESULTS_DIR / "bfcl_v3"
+    ev = ToolCallEvaluator()
+
+    def _is_complex_tool(sample, tool_name):
+        if not tool_name:
+            return False
+        for t in sample.tools or []:
+            if t.name == tool_name:
+                return any(getattr(p, "param_type", "") in ("array", "object") for p in (t.parameters or []))
+        return False
+
+    sc_preds_by_model = {}
+    for mcfg in SPANCALL_MODELS:
+        if not mcfg["enabled"]:
+            continue
+        slug = mcfg["slug"]
+        sc_preds_by_model[slug] = {}
+        for cat in bfcl_categories:
+            cache_p = bfcl_out / f"preds_{slug}_{cat}.jsonl"
+            if cache_p.is_file():
+                rows = [json.loads(l) for l in cache_p.read_text(encoding="utf-8").splitlines() if l.strip()]
+                sc_preds_by_model[slug][cat] = {str(r["sample_id"]): r for r in rows}
+
+    llm_preds_by_model = {}
+    for lcfg in BFCL_LLM_MODELS:
+        if not lcfg["enabled"]:
+            continue
+        lslug = lcfg["slug"]
+        llm_preds_by_model[lslug] = {}
+        for cat in bfcl_categories:
+            p = bfcl_out / f"preds_{lslug}_{cat}.jsonl"
+            if p.is_file():
+                rows = [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
+                llm_preds_by_model[lslug][cat] = {str(r["sample_id"]): r for r in rows}
+
+    router_summary = {}
+    for sc_slug, sc_cats in sc_preds_by_model.items():
+        for lslug, llm_cats in llm_preds_by_model.items():
+            for mode in ("router", "router_schema"):
+                key = f"{mode}:{sc_slug}+{lslug}"
+                router_summary[key] = {}
+                for cat, samples in bfcl_categories.items():
+                    if cat not in sc_cats or cat not in llm_cats:
+                        continue
+                    routed, latencies = [], []
+                    n_local = 0
+                    for s in samples:
+                        p_sc = sc_cats[cat][s.sample_id]
+                        p_llm = llm_cats[cat][s.sample_id]
+                        use_local = bool(p_sc.get("hit")) and float(p_sc.get("confidence", 0.0)) >= CALIB_TAU
+                        if mode == "router_schema" and use_local and _is_complex_tool(s, p_sc.get("tool_name")):
+                            use_local = False
+                        if use_local:
+                            n_local += 1
+                            routed.append(p_sc)
+                            latencies.append(float(p_sc.get("latency_ms", 0.0)))
+                        else:
+                            routed.append(p_llm)
+                            latencies.append(float(p_sc.get("latency_ms", 0.0)) + float(p_llm.get("latency_ms", 0.0)))
+                    m = ev.evaluate(samples, routed)
+                    router_summary[key][cat] = {
+                        "n": len(samples),
+                        "calib_tau": CALIB_TAU,
+                        "local_coverage": n_local / max(len(samples), 1),
+                        "tool_accuracy_hit_gated": m.tool_accuracy,
+                        "exact_payload_match_hit_gated": m.exact_payload_match,
+                        "stratum_a_no_call_rate": m.metrics_by_stratum["A"]["stratum_a_no_call_rate"],
+                        "stratum_a_wrong_call_rate": m.metrics_by_stratum["A"]["stratum_a_wrong_call_rate"],
+                        "measured_p50_ms": sorted(latencies)[len(latencies) // 2],
+                        "measured_mean_ms": sum(latencies) / max(len(latencies), 1),
+                    }
+                    print(f"  [{key:<46} | {cat:<11}] cov={n_local/len(samples):.2f} tool={m.tool_accuracy:.3f} em={m.exact_payload_match:.3f} p50={sorted(latencies)[len(latencies)//2]:.0f}ms")
+
+    out_path = bfcl_out / "bfcl_v5_router_summary.json"
+    out_path.write_text(json.dumps(router_summary, indent=2, sort_keys=True) + "\\n", encoding="utf-8")
+    print("Saved ->", out_path)
 """
     ),
     _md("## 4. τ²-bench (Locked Guardrails, Multi-Seed Variance & Tool-Error Reporting)"),
     _code(
         """import statistics
+from collections import defaultdict
+from getpass import getpass
 
 TAU2_RUNS = 3
 TAU2_MODEL = "google/gemma-4-26B-A4B-it"
+TAU2_SUITE = "extended"   # "extended" (16 tasks) or "simple" (10 tasks)
+TAU2_LIMIT = 0            # 0 = all tasks in suite
+TAU2_MODES = ["llm_only", "router_schema", "prefetch_router"]
+
 if RUN_TAU2_BENCH:
-    tau_dir = RESULTS_DIR / "tau2_bench"
-    tau_dir.mkdir(parents=True, exist_ok=True)
-    tau_runs = []
-    for mcfg in SPANCALL_MODELS:
-        if not mcfg["enabled"]:
-            continue
-        for run_idx in range(TAU2_RUNS):
-            run_out = tau_dir / f"{mcfg['slug']}_run{run_idx}"
-            env = dict(os.environ)
-            if HF_TOKEN:
-                env["HF_TOKEN"] = HF_TOKEN
-                env["HUGGING_FACE_HUB_TOKEN"] = HF_TOKEN
-            if LLM_API_KEY:
-                env["API_KEY"] = LLM_API_KEY
-                env["OPENAI_API_KEY"] = LLM_API_KEY
-            env["BASE_URL"] = LLM_BASE_URL
-            env["OPENAI_BASE_URL"] = LLM_BASE_URL
-            subprocess.check_call([
-                sys.executable, "scripts/eval/eval_tau_bench.py",
-                "--backend", "openai",
-                "--model", TAU2_MODEL,
-                "--spancall-checkpoint", mcfg["source"],
-                "--device", DEVICE,
-                "--dtype", TORCH_DTYPE,
-                "--suite", "extended",
-                "--skip-high-risk",
-                "--out-dir", str(run_out),
-            ], env=env)
-            if (run_out / "summary.json").is_file():
-                tau_runs.append({"model": mcfg["slug"], "run": run_idx, "path": str(run_out / "summary.json")})
-    print(f"[τ²-bench] completed {len(tau_runs)} multi-run evals -> {tau_dir}")
+    HF_INFERENCE_TOKEN = os.environ.get("HF_INFERENCE_TOKEN", "").strip()
+    if not HF_INFERENCE_TOKEN:
+        HF_INFERENCE_TOKEN = getpass(
+            "Hugging Face Inference token (HF_INFERENCE_TOKEN, for τ²-bench): "
+        ).strip()
+
+    if not HF_INFERENCE_TOKEN:
+        print("HF_INFERENCE_TOKEN not provided; skipping multi-seed τ²-bench.")
+    else:
+        os.environ["HF_INFERENCE_TOKEN"] = HF_INFERENCE_TOKEN
+        tau_dir = RESULTS_DIR / "tau2_bench"
+        tau_dir.mkdir(parents=True, exist_ok=True)
+        tau_runs = []
+        agg = defaultdict(lambda: defaultdict(list))
+
+        for mcfg in SPANCALL_MODELS:
+            if not mcfg["enabled"]:
+                continue
+            for run_idx in range(TAU2_RUNS):
+                run_out = tau_dir / f"{mcfg['slug']}_{TAU2_SUITE}_run{run_idx}"
+                env = dict(os.environ)
+                # Hub checkpoint downloads only
+                if HF_TOKEN:
+                    env["HF_TOKEN"] = HF_TOKEN
+                    env["HUGGING_FACE_HUB_TOKEN"] = HF_TOKEN
+                # Upstream LLM inference only (OpenAIAPIBackend.from_env reads these)
+                env["HF_INFERENCE_TOKEN"] = HF_INFERENCE_TOKEN
+                env["API_KEY"] = HF_INFERENCE_TOKEN
+                env["OPENAI_API_KEY"] = HF_INFERENCE_TOKEN
+                env["BASE_URL"] = LLM_BASE_URL
+                env["OPENAI_BASE_URL"] = LLM_BASE_URL
+
+                print(
+                    f"\\n=== [τ²-bench] {mcfg['slug']} | run {run_idx + 1}/{TAU2_RUNS} | "
+                    f"suite={TAU2_SUITE} limit={TAU2_LIMIT or 'all'} | modes={TAU2_MODES} ==="
+                )
+                subprocess.check_call([
+                    sys.executable, "scripts/eval/eval_tau_bench.py",
+                    "--backend", "openai",
+                    "--model", TAU2_MODEL,
+                    "--spancall-checkpoint", mcfg["source"],
+                    "--device", DEVICE,
+                    "--dtype", TORCH_DTYPE,
+                    "--suite", TAU2_SUITE,
+                    "--limit", str(TAU2_LIMIT),
+                    "--modes", *TAU2_MODES,
+                    "--skip-high-risk",
+                    "--out-dir", str(run_out),
+                ], env=env)
+
+                summary_path = run_out / "summary.json"
+                if summary_path.is_file():
+                    tau_runs.append({"model": mcfg["slug"], "run": run_idx, "path": str(summary_path)})
+                    for row in json.loads(summary_path.read_text(encoding="utf-8")):
+                        agg[(mcfg["slug"], row["mode"])]["success_rate"].append(float(row["success_rate"]))
+                        agg[(mcfg["slug"], row["mode"])]["total_llm_calls"].append(float(row["total_llm_calls"]))
+                        agg[(mcfg["slug"], row["mode"])]["total_spancall_hits"].append(float(row["total_spancall_hits"]))
+                        agg[(mcfg["slug"], row["mode"])]["mean_task_latency_ms"].append(float(row["mean_task_latency_ms"]))
+                        agg[(mcfg["slug"], row["mode"])]["prefetch_hits"].append(
+                            float((row.get("diagnostic_buckets") or {}).get("prefetch_hits", 0))
+                        )
+
+        print(f"\\n[τ²-bench] completed {len(tau_runs)} multi-run evals -> {tau_dir}")
+        print("\\n=== Multi-Run Summary (mean ± std) ===")
+        for (slug, mode), metrics in sorted(agg.items()):
+            def _fmt(vals):
+                mu = statistics.mean(vals)
+                sd = statistics.stdev(vals) if len(vals) > 1 else 0.0
+                return f"{mu:.3f}±{sd:.3f}" if mu <= 1.0 else f"{mu:.1f}±{sd:.1f}"
+            print(
+                f"  {slug:<18} | {mode:<16} | "
+                f"success={_fmt(metrics['success_rate'])} | "
+                f"llm_calls={_fmt(metrics['total_llm_calls'])} | "
+                f"sc_hits={_fmt(metrics['total_spancall_hits'])} | "
+                f"pf_hits={_fmt(metrics['prefetch_hits'])} | "
+                f"lat_ms={_fmt(metrics['mean_task_latency_ms'])}"
+            )
 else:
-    print("RUN_TAU2_BENCH=False; set RUN_TAU2_BENCH=True with HF_TOKEN to run multi-seed τ²-bench.")
+    print("RUN_TAU2_BENCH=False; set RUN_TAU2_BENCH=True with HF_INFERENCE_TOKEN to run multi-seed τ²-bench.")
 """
     ),
     _md("## 5. Bundle External Evaluation Results"),

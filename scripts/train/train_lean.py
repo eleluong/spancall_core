@@ -219,7 +219,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         weights_path = _resolve_file(init_src, "model.pt", args.hf_token)
         state = torch.load(weights_path, map_location="cpu", weights_only=True)
         model.load_state_dict(state, strict=True)
-        print(f"[SpanCall Lean Train] loaded v4 weights strictly ({len(state)} tensors)")
+        print(f"[SpanCall Lean Train] loaded init_from weights strictly ({len(state)} tensors)")
 
     trainer = LeanTrainer(
         model=model,
@@ -243,6 +243,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "spec_version": "v5",
         "experiment_name": cfg.experiment_name,
         "backbone_name": cfg.model.backbone_name,
+        "init_from": args.init_from,
         "seed": int(cfg.seed),
         "git_sha": _git_sha(),
         "v5_manifest_sha256": _manifest_sha256(cfg.data_dir),
