@@ -114,6 +114,11 @@ results/candle_*/
 results/ct2_*/
 results/fair_eval_rust_vs_py/
 results/*.tar.gz
+results/*.zip
+results/**/*.jsonl
+results/**/llm/
+results/archive/
+results/*.ipynb
 third_party/ctranslate2/
 
 # ML Experiment Tracking & Logging
