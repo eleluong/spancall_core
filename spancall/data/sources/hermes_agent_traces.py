@@ -132,6 +132,7 @@ class HermesAgentTracesLoader(BaseDatasetLoader):
         max_recent_rows: int = 64,
         max_turns_per_trajectory: int = 8,
         max_tool_value_chars: int = 512,
+        shuffle_seed: Optional[int] = None,
     ) -> None:
         self.data_path_or_hub_id = data_path_or_hub_id
         self.config_name = config_name
@@ -145,6 +146,7 @@ class HermesAgentTracesLoader(BaseDatasetLoader):
         self.max_recent_rows = int(max_recent_rows)
         self.max_turns_per_trajectory = int(max_turns_per_trajectory)
         self.max_tool_value_chars = int(max_tool_value_chars)
+        self.shuffle_seed = shuffle_seed
         self.stats: Dict[str, int] = {
             "rows_seen": 0,
             "samples_yielded": 0,
@@ -169,6 +171,8 @@ class HermesAgentTracesLoader(BaseDatasetLoader):
         from datasets import load_dataset
 
         ds = load_dataset(self.data_path_or_hub_id, self.config_name, split=self.split)
+        if self.shuffle_seed is not None:
+            ds = ds.shuffle(seed=int(self.shuffle_seed))
         for row in ds:
             yield dict(row)
 

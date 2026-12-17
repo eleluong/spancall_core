@@ -82,7 +82,7 @@ def _tensorize_one(task: Tuple[int, int, str, bool]) -> Tuple[Optional[str], int
             jitter=jitter,
             jitter_seed=(st["seed"] + int(copy_idx) * 1009 + idx) if jitter else st["seed"],
             jitter_min_tools=1,
-            include_abstain=False,
+            include_abstain=bool(st.get("include_abstain", False)),
         )
         if row is None:
             if ts_stats.get("dropped_over_length"):
@@ -140,6 +140,7 @@ def tensorize_jsonl_split(
     seed: int = 42,
     num_workers: int = 1,
     chunk_size: int = 128,
+    include_abstain: bool = False,
 ) -> Dict[str, Any]:
     """Tensorize ``(json_line, copy_idx)`` pairs to ``out_dir/{split_name}.jsonl``."""
     out_dir = Path(out_dir)
@@ -159,6 +160,7 @@ def tensorize_jsonl_split(
             "k_recent": int(k_recent),
             "context_budget_tokens": int(context_budget_tokens),
             "seed": int(seed),
+            "include_abstain": bool(include_abstain),
         }
     )
 

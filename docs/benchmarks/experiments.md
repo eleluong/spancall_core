@@ -290,8 +290,38 @@ Canonical specification: [`docs/spec/v5_spec.md`](../spec/v5_spec.md). Numbers p
 
 | Run ID | Date | Backbone | Manifest SHA-256 | Hermes `test_id` | xLAM `test_id` | Hermes `test_ood_schema` | xLAM `test_ood_schema` | DecideBench v2 (dev-frozen) | Notes |
 | :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| *(pending Phase 4)* | — | `v5-ultrabert-32k` | — | — | — | — | — | — | Awaiting GPU retrain & matched LLM eval |
-| *(pending Phase 4)* | — | `v5-modernbert-8k` | — | — | — | — | — | — | Awaiting GPU retrain & matched LLM eval |
+| `v5-ultrabert-32k-s42` | 2026-12-16 | `v5-ultrabert-32k` | — | — | — | — | — | — | Trained + `*_calib` sweep complete (§VI.1); awaiting held-out `v5_eval` & matched LLM eval |
+| `v5-modernbert-8k-s42` | 2026-12-16 | `v5-modernbert-8k` | — | — | — | — | — | — | Trained + `*_calib` sweep complete (§VI.1); awaiting held-out `v5_eval` & matched LLM eval |
+
+### VI.1 — `v5_train` Calibration Sweeps (`hermes_calib`, `xlam_calib`, seed 42)
+
+Measured strictly on the 100% natural, disjoint-tool `*_calib` splits (`hermes_calib`: $n_F = 245$, $n_A = 235$; `xlam_calib`: $n_F = 857$, $n_A = 482$; `two_step` resolver, `min_joint_margin = 0.02`).
+
+#### `calib:hermes` (Multi-Turn, Unseen Tools + Natural No-Tool Turns)
+
+| `tau` | MB `hit_rate_F` | MB `prec@hit_F` | MB `exact_F` | MB `A_wrong` ↓ | UB `hit_rate_F` | UB `prec@hit_F` | UB `exact_F` | UB `A_wrong` ↓ |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0.00 | 82.4% | 37.1% | 30.6% | 54.5% | 80.0% | 40.8% | 32.7% | 56.6% |
+| 0.50 | 75.1% | 39.1% | 29.4% | 40.4% | 74.3% | 42.3% | 31.4% | 52.8% |
+| 0.70 | 54.3% | 51.1% | 27.8% | 24.7% | 61.2% | 50.0% | 30.6% | 40.0% |
+| 0.80 | 39.2% | 61.5% | 24.1% | 13.6% | 49.8% | 59.0% | 29.4% | 26.0% |
+| 0.90 | 28.6% | 75.7% | 21.6% | 7.2% | 35.9% | 73.9% | 26.5% | 19.1% |
+| 0.95 | 21.6% | **86.8%** | 18.8% | **4.7%** | 30.6% | 81.3% | **24.9%** | 15.3% |
+
+#### `calib:xlam` (Single-Turn, Unseen Tools)
+
+| `tau` | MB `hit_rate_F` | MB `prec@hit_F` | MB `exact_F` | MB `A_wrong` ↓ | UB `hit_rate_F` | UB `prec@hit_F` | UB `exact_F` | UB `A_wrong` ↓ |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0.00 | 94.5% | 91.2% | 86.2% | 79.5% | 93.5% | 92.0% | 86.0% | 79.0% |
+| 0.50 | 93.1% | 91.7% | 85.4% | 73.0% | 93.0% | 92.3% | 85.9% | 74.7% |
+| 0.70 | 90.4% | 92.9% | 84.0% | 60.0% | 91.5% | 93.5% | 85.5% | 67.0% |
+| 0.80 | 87.0% | 94.2% | 82.0% | 50.0% | 90.2% | 93.8% | 84.6% | 58.3% |
+| 0.90 | 82.6% | 95.2% | 78.6% | 34.2% | 88.4% | 94.3% | 83.4% | 50.0% |
+| 0.95 | 76.9% | **96.1%** | 73.9% | **24.5%** | 87.3% | 94.5% | **82.5%** | 42.3% |
+
+- **Key Comparison (ModernBERT-8K vs. UltraBERT-32K):**
+  - **Ungated (`tau=0.0`):** UltraBERT leads slightly on unseen Hermes tools (`32.7%` vs. `30.6%` `exact_F`) and ties ModernBERT on unseen xLAM tools (`86.0%` vs. `86.2%` `exact_F`).
+  - **Calibration sharpness:** UltraBERT's confidence distribution is sharper/more overconfident near `1.0`, retaining higher coverage at `tau=0.95` (`+9.0 pp` on Hermes, `+10.4 pp` on xLAM) at the cost of lower precision (`-5.5 pp` Hermes, `-1.6 pp` xLAM) and substantially higher Stratum A wrong-call rates (`15.3%` vs. `4.7%` Hermes; `42.3%` vs. `24.5%` xLAM). ModernBERT's confidence scores separate errors and Stratum A abstentions more cleanly across `[0.7, 0.95]`; UltraBERT likely benefits from temperature scaling or a higher gate (`tau > 0.95`) for matched safety.
 
 ---
 

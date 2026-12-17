@@ -181,7 +181,9 @@ RESULTS_DIR            = str(PROJECT_ROOT / "results" / f"v5_{BACKBONE_PRESET}")
 COLAB_CFG_PATH         = str(Path(RESULTS_DIR) / "v5_train_config.yaml")
 PUSH_TO_HUB            = False
 HF_TARGET_REPO         = _P["hf_repo"]
-HF_TOKEN = getpass("Hugging Face token (HF_TOKEN — Enter to skip): ").strip()
+HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
+if not HF_TOKEN:
+    HF_TOKEN = getpass("Hugging Face token (HF_TOKEN — Enter to skip): ").strip()
 if HF_TOKEN:
     os.environ["HF_TOKEN"] = HF_TOKEN
     os.environ["HUGGING_FACE_HUB_TOKEN"] = HF_TOKEN
