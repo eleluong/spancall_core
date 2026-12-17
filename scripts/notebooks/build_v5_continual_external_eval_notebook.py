@@ -67,6 +67,14 @@ _REPLACEMENTS = [
         'RESULTS_DIR = Path(PROJECT_ROOT) / "results" / "v5_continual_external_eval"',
     ),
     (
+        'RUN_BFCL_LLMS = True',
+        'RUN_BFCL_LLMS = False  # Reuses cached base v5 LLM preds if present; flip True to run fresh LLM calls',
+    ),
+    (
+        '            p = bfcl_out / f"preds_{lslug}_{cat}.jsonl"\n            if p.is_file():',
+        '            _shared_bfcl = Path(PROJECT_ROOT) / "results" / "v5_external_eval" / "bfcl_v3"\n            p = bfcl_out / f"preds_{lslug}_{cat}.jsonl"\n            if not p.is_file():\n                p = _shared_bfcl / f"preds_{lslug}_{cat}.jsonl"\n            if p.is_file():',
+    ),
+    (
         'bundle_path = RESULTS_DIR / "v5_external_eval_pull.tar.gz"',
         'bundle_path = RESULTS_DIR / "v5_continual_external_eval_pull.tar.gz"',
     ),
