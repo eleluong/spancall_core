@@ -74,8 +74,8 @@ _REPLACEMENTS = [
         '    for sp, p in SUMMARY_FILES.items():\n        tar.add(p, arcname=p.name)\n    router_json = RESULTS_DIR / "router_v5_summary.json"\n    if router_json.is_file():\n        tar.add(router_json, arcname=router_json.name)',
     ),
     (
-        'else:\n    print("RUN_LLMS=False; skipping live LLM API calls (set RUN_LLMS=True to run matched LLM baselines).")',
-        'else:\n    # Reuse cached base v5 LLM predictions if present on disk (0 API calls)\n    _shared_llm_dirs = [RESULTS_DIR, Path(PROJECT_ROOT) / "results" / "v5_eval"]\n    _reused = 0\n    for lcfg in LLM_MODELS:\n        if not lcfg["enabled"]:\n            continue\n        lslug = lcfg["slug"]\n        for sp in EVAL_SPLITS:\n            cands = [\n                d / p\n                for d in _shared_llm_dirs\n                for p in (f"llm/{lslug}/{sp}_preds.jsonl", f"llm_{lslug}/{sp}.jsonl", f"{lslug}/{sp}.jsonl")\n            ]\n            hit = next((p for p in cands if p.is_file()), None)\n            if hit is not None:\n                LLM_PREDS[sp][lslug] = hit\n                _reused += 1\n    if _reused:\n        print(f"RUN_LLMS=False; reused {_reused} cached LLM prediction file(s) for Router / Router+Schema (0 API calls).")\n    else:\n        print("RUN_LLMS=False; no cached LLM predictions found (set RUN_LLMS=True to run matched LLM baselines).")',
+        'RUN_LLMS          = False   # Flip True when HF_TOKEN API budget is configured',
+        'RUN_LLMS          = True    # Run matched HF Inference LLM baselines for Router & Router+Schema',
     ),
     (
         "## 1. Configure v5 Checkpoints, LLM Baselines & Splits",
