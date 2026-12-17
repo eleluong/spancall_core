@@ -321,7 +321,7 @@ if RUN_BFCL_V3:
                         "latency_ms": wall_ms,
                     }
                     preds.append(row)
-                    fh.write(json.dumps(row, ensure_ascii=False) + "\\n")
+                    fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\\n")
             bfcl_summary[slug][cat] = _summarize(cat, samples, preds, latencies)
             print(f"  [{slug} | {cat:<11}]", bfcl_summary[slug][cat])
         del resolver
@@ -374,7 +374,7 @@ if RUN_BFCL_V3:
                         with concurrent.futures.ThreadPoolExecutor(max_workers=BFCL_LLM_WORKERS) as ex:
                             for row in tqdm(ex.map(_run_one, todo), total=len(todo), desc=f"bfcl:{slug}:{cat}"):
                                 cached[str(row["sample_id"])] = row
-                                fh.write(json.dumps(row, ensure_ascii=False) + "\\n")
+                                fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\\n")
                                 fh.flush()
 
                 preds = [cached[s.sample_id] for s in samples]

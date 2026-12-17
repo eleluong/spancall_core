@@ -248,7 +248,7 @@ for mcfg in SPANCALL_MODELS:
                     "confidence": float(getattr(res, "confidence", 0.0)),
                     "latency_ms": wall_ms,
                 }
-                fh.write(json.dumps(rec, ensure_ascii=False) + "\\n")
+                fh.write(json.dumps(rec, ensure_ascii=False, default=str) + "\\n")
     del resolver
     gc.collect()
     if torch.cuda.is_available():
