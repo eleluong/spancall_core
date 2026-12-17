@@ -77,6 +77,7 @@ def tensorize_sample_lean(
     jitter_min_tools: int = 1,
     force_single_tool: bool = False,
     include_abstain: bool = False,
+    allow_zero_param_tools: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Direct tensorization of UnifiedSample into Lean training format.
 
@@ -137,7 +138,7 @@ def tensorize_sample_lean(
     if src_gt_idx is None:
         return None
     gt_tool = sample.tools[src_gt_idx]
-    if not gt_tool.parameters:
+    if not gt_tool.parameters and not allow_zero_param_tools:
         return None
 
     # Build the H1 candidate set (GT tool + EVERY native tool + distractors up
@@ -325,6 +326,31 @@ def tensorize_sample_lean(
     # than raising an IndexError here.
     if gt_idx >= len(t_entries):
         return None
+
+    # H1-only 0-parameter tool/decision row (e.g. DecideBench D_split): no
+    # pointer anchors to supervise, so emit padded param/candidate tensors
+    # alongside the live H1 tool target.
+    if not gt_tool.parameters:
+        if stats is not None:
+            stats["zero_param_rows"] = int(stats.get("zero_param_rows", 0)) + 1
+        return {
+            "input_ids": torch.tensor(ids, dtype=torch.long),
+            "attention_mask": torch.ones(len(ids), dtype=torch.long),
+            "param_positions": torch.tensor([PAD_INDEX], dtype=torch.long),
+            "call_param_index": torch.tensor([PAD_INDEX], dtype=torch.long),
+            "n_calls": torch.tensor(1, dtype=torch.long),
+            "utt_starts": torch.tensor([utt_starts], dtype=torch.long),
+            "utt_ends": torch.tensor([utt_ends], dtype=torch.long),
+            "cand_starts": torch.tensor([[PAD_INDEX]], dtype=torch.long),
+            "cand_ends": torch.tensor([[PAD_INDEX]], dtype=torch.long),
+            "pos_indices": torch.tensor([[PAD_INDEX]], dtype=torch.long),
+            "tool_positions": torch.tensor(tool_positions, dtype=torch.long),
+            "tool_targets": torch.tensor(gt_idx, dtype=torch.long),
+            "call_tool_targets": torch.tensor([gt_idx], dtype=torch.long),
+            "is_abstain": torch.tensor(0, dtype=torch.long),
+            "_n_tool_candidates": int(sum(1 for p in tool_positions if p >= 0)),
+            "_lean_converted": True,
+        }
 
     # ---- Param anchors: the UNION across every supervised call (R0.4/J2) ----
     #

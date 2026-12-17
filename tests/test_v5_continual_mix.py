@@ -252,3 +252,69 @@ def test_agent_trace_splits_stratified_diversity_and_tool_cap(tmp_path: Path) ->
     assert abs(stats["train_by_config"]["kimi"] - stats["train_by_config"]["glm-5.1"]) <= 2
     assert "1_arg" in stats["train_by_arg_count"]
 
+
+def test_tensorize_jsonl_split_keeps_tool_and_zero_param_decide_rows(tmp_path: Path) -> None:
+    """Regression test: tensorize_jsonl_split must pass mask_builder to tensorize_sample_lean."""
+    from spancall.workflows.tensorize import tensorize_jsonl_split
+
+    class _WhitespaceTok:
+        pad_token_id = 0
+        cls_token_id = 1
+        sep_token_id = 2
+
+        def __init__(self) -> None:
+            self._vocab: dict[str, int] = {"<pad>": 0, "<cls>": 1, "<sep>": 2}
+
+        def _id(self, tok: str) -> int:
+            if tok not in self._vocab:
+                self._vocab[tok] = len(self._vocab)
+            return self._vocab[tok]
+
+        def __call__(self, text: str, return_offsets_mapping: bool = False, truncation: bool = True, max_length: int = 8192, add_special_tokens: bool = True):
+            ids = [self.cls_token_id] if add_special_tokens else []
+            offsets = [(0, 0)] if add_special_tokens else []
+            i = 0
+            n = len(text)
+            while i < n:
+                while i < n and text[i].isspace():
+                    i += 1
+                if i >= n:
+                    break
+                j = i
+                while j < n and not text[j].isspace():
+                    j += 1
+                ids.append(self._id(text[i:j]))
+                offsets.append((i, j))
+                i = j
+            if add_special_tokens:
+                ids.append(self.sep_token_id)
+                offsets.append((0, 0))
+            out: dict = {"input_ids": ids[:max_length], "attention_mask": [1] * len(ids[:max_length])}
+            if return_offsets_mapping:
+                out["offset_mapping"] = offsets[:max_length]
+            return out
+
+    decide_s = decidebench_item_to_sample(_make_decide_examples(1, 3)[0], perm_idx=0)
+    tool_s = _make_dummy_sample("s1_t0", "hermes", multihop=False)
+    # Give tool_s an explicit target_span so it has positive pointer supervision
+    start = tool_s.utterance.index("ORD-42")
+    tool_s.target_spans = {"0:order_id": [{"start": start, "end": start + len("ORD-42"), "source": "utterance"}]}
+
+    pairs = [
+        (json.dumps(sample_to_dict(decide_s), default=_enum_aware_default), 0),
+        (json.dumps(sample_to_dict(tool_s), default=_enum_aware_default), 0),
+    ]
+    st = tensorize_jsonl_split(
+        "t2",
+        pairs,
+        out_dir=tmp_path / "tensors",
+        tokenizer=_WhitespaceTok(),
+        is_train=True,
+        max_seq_len=512,
+        max_span_width=8,
+        num_workers=1,
+    )
+    assert st["kept"] == 2, f"Expected both DecideBench & tool rows kept, got {st}"
+    assert not st["drops"], f"Unexpected drops: {st['drops']}"
+
+

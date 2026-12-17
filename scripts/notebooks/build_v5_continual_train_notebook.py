@@ -303,7 +303,7 @@ pool_samples = [
 tool_pool = ToolPool([t for s in pool_samples for t in s.tools], seed=SEED)
 print(f"ToolPool size (non-decision tools): {len(tool_pool.names)} | train_pairs={len(train_pairs)}")
 
-tensorize_jsonl_split(
+st_train = tensorize_jsonl_split(
     "t2",
     train_pairs,
     out_dir=Path(TENSOR_DIR),
@@ -320,6 +320,7 @@ tensorize_jsonl_split(
     num_workers=NUM_WORKERS,
     include_abstain=INCLUDE_TRUE_NEGATIVES,
 )
+assert st_train["kept"] > 0, f"Training tensorization kept 0 rows: {st_train}"
 
 EVAL_SPLITS = []
 for sp in ("dev_decide_unseen", "dev_agent", "dev_replay"):

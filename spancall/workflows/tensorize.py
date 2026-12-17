@@ -20,6 +20,7 @@ import torch
 
 from spancall.data.schema import UnifiedSample
 from spancall.lean.tensorize import ToolPool, has_positive_targets, tensorize_sample_lean
+from spancall.model.masks import CandidateMaskBuilder
 
 try:
     from tqdm.auto import tqdm
@@ -40,8 +41,11 @@ def _serialize_row(row: Dict[str, Any]) -> Dict[str, Any]:
 def _has_h1_zero_param_target(row: Dict[str, Any]) -> bool:
     """True for 0-parameter decision/tool rows carrying valid H1 supervision."""
     p_pos = row.get("param_positions")
-    n_params = int(p_pos.numel()) if isinstance(p_pos, torch.Tensor) else len(p_pos or [])
-    if n_params != 0:
+    if isinstance(p_pos, torch.Tensor):
+        n_live_params = int((p_pos >= 0).sum().item())
+    else:
+        n_live_params = sum(1 for x in (p_pos or []) if int(x) >= 0)
+    if n_live_params != 0:
         return False
     tt = row.get("tool_targets")
     if isinstance(tt, torch.Tensor):
@@ -70,8 +74,8 @@ def _tensorize_one(task: Tuple[int, int, str, bool]) -> Tuple[Optional[str], int
         row = tensorize_sample_lean(
             sample,
             st["tokenizer"],
+            mask_builder=st["mask_builder"],
             max_seq_len=st["max_seq_len"],
-            max_span_width=st["max_span_width"],
             max_cands=st["max_cands"],
             max_pos=st["max_pos"],
             stats=ts_stats,
@@ -83,6 +87,7 @@ def _tensorize_one(task: Tuple[int, int, str, bool]) -> Tuple[Optional[str], int
             jitter_seed=(st["seed"] + int(copy_idx) * 1009 + idx) if jitter else st["seed"],
             jitter_min_tools=1,
             include_abstain=bool(st.get("include_abstain", False)),
+            allow_zero_param_tools=True,
         )
         if row is None:
             if ts_stats.get("dropped_over_length"):
@@ -151,6 +156,7 @@ def tensorize_jsonl_split(
     _WORKER_STATE.update(
         {
             "tokenizer": tokenizer,
+            "mask_builder": CandidateMaskBuilder(max_span_width=int(max_span_width)),
             "tool_pool": tool_pool,
             "pack_tools": int(pack_tools),
             "max_seq_len": int(max_seq_len),

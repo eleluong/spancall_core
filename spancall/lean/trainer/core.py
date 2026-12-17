@@ -569,12 +569,13 @@ class LeanTrainer(BaseTrainer):
                 if has_positive_targets(r):
                     return True
                 # Allow genuinely 0-parameter tool/decision rows (e.g. DecideBench)
-                # that carry valid H1 tool supervision.
+                # that carry valid H1 tool supervision (empty or all-PAD param_positions).
                 p_pos = r.get("param_positions")
-                n_params = (
-                    int(p_pos.numel()) if isinstance(p_pos, torch.Tensor) else len(p_pos or [])
-                )
-                if n_params == 0:
+                if isinstance(p_pos, torch.Tensor):
+                    n_live_params = int((p_pos >= 0).sum().item())
+                else:
+                    n_live_params = sum(1 for x in (p_pos or []) if int(x) >= 0)
+                if n_live_params == 0:
                     tt = r.get("tool_targets")
                     if isinstance(tt, torch.Tensor):
                         return bool((tt >= 0).any().item())
