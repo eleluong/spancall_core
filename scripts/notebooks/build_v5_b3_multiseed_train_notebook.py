@@ -71,14 +71,23 @@ from pathlib import Path
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
+GIT_REPO_URL = "https://github.com/eleluong/spancall_core.git"
+GIT_BRANCH   = "main"
+
 cwd = Path.cwd().resolve()
 _candidates = [cwd, *cwd.parents[:2], cwd / "spancall_core", cwd / "spancall"]
 PROJECT_ROOT = next((p for p in _candidates if (p / "spancall" / "__init__.py").is_file()), None)
 if PROJECT_ROOT is None:
-    raise RuntimeError("Run inside the spancall repository.")
+    subprocess.check_call(["git", "clone", "--depth", "1", "--branch", GIT_BRANCH, GIT_REPO_URL])
+    PROJECT_ROOT = cwd / "spancall_core"
 os.chdir(PROJECT_ROOT)
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+subprocess.check_call([
+    sys.executable, "-m", "pip", "install", "-q", "-e", ".[model,data,agent]",
+    "transformers>=4.48", "datasets", "huggingface_hub", "tqdm", "pyyaml",
+])
 
 BACKBONE_KEY = "modernbert_8k"  # "modernbert_8k" or "ultrabert_32k"
 SEEDS        = [42, 1337, 2025]
