@@ -10,7 +10,6 @@
 use std::sync::OnceLock;
 
 use candle_core::cuda_backend::cudarc;
-use candle_core::cuda_backend::CudaStorageSlice;
 use candle_core::{
     CpuStorage, CudaStorage, CustomOp1, CustomOp2, CustomOp3, DType, Layout, Result, Shape,
     Tensor,
@@ -465,8 +464,8 @@ impl CustomOp3 for BandedAttnOp {
         if !q_l.is_contiguous() || !k_l.is_contiguous() || !v_l.is_contiguous() {
             candle_core::bail!("BandedAttnOp expects contiguous q/k/v");
         }
-        let (b, h, lq, d) = q_l.dims4()?;
-        let (_bk, _hk, lk, _dk) = k_l.dims4()?;
+        let (b, h, lq, d) = q_l.shape().dims4()?;
+        let (_bk, _hk, lk, _dk) = k_l.shape().dims4()?;
         if d > 128 || d % 32 != 0 {
             candle_core::bail!("BandedAttnOp requires head_dim <= 128 and divisible by 32, got {d}");
         }
@@ -593,7 +592,7 @@ impl ScaleMaskSoftmaxOp {
         if !att_l.is_contiguous() {
             candle_core::bail!("ScaleMaskSoftmaxOp expects contiguous att");
         }
-        let (b, h, lq, lk) = att_l.dims4()?;
+        let (b, h, lq, lk) = att_l.shape().dims4()?;
         let dev = &att_s.device;
         let att_slice = att_s.as_cuda_slice::<f16>()?.slice(att_l.start_offset()..);
 
