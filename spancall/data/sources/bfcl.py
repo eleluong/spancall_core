@@ -63,7 +63,7 @@ _BFCL_TYPE_MAP: Dict[str, str] = {
     "any": "string",
 }
 
-_PUNCT_RE = re.compile(r"[,./\-_^*]")
+_PUNCT_RE = re.compile(r"[ ,./\-_^*]")
 
 
 def normalize_bfcl_type(raw_type: Any, fmt: Optional[str] = None) -> str:
@@ -347,9 +347,8 @@ def build_openai_tool_name_map(tools: Sequence[ToolDefinition]) -> Tuple[Dict[st
 # BFCL Single-Turn AST Evaluator
 # --------------------------------------------------------------------------- #
 def standardize_bfcl_string(s: str) -> str:
-    """Standardize strings following BFCL's AST string normalization."""
-    out = _PUNCT_RE.sub("", str(s).lower().strip())
-    return " ".join(out.split())
+    """Standardize strings following BFCL's official AST string normalization."""
+    return _PUNCT_RE.sub("", str(s)).lower().replace("'", '"')
 
 
 def _values_match_bfcl(pred: Any, expected: Any) -> bool:
@@ -496,20 +495,34 @@ def score_bfcl_prediction(
         base["error_type"] = "abstain_on_positive"
         return base
 
+    # Official BFCL rejects >1 emitted calls on single-call categories (simple/multiple).
+    calls = pred.get("calls")
+    if isinstance(calls, list) and len(calls) > 1 and "parallel" not in category:
+        base["error_type"] = "wrong_count"
+        return base
+
     # Single-call BFCL possible_answer: [{"func_name": {"param": [allowed, ...]}}]
     gt_entry = raw_gt[0]
     if not isinstance(gt_entry, Mapping) or not gt_entry:
         base["error_type"] = "no_ground_truth"
         return base
 
-    # Allow matching any key in gt_entry (usually 1 function)
+    # Allow matching any key in gt_entry (usually 1 function).
+    # Official BFCL's simple_function_checker validates against func_description["name"]
+    # rather than the possible_answer key (handles BFCL simple_363 where schema is
+    # "restaurant_search.find_closest" while possible_answer key is "find_closest").
     if pred_tool not in gt_entry:
         # Also handle sanitized dotted names if a prediction wasn't restored
         matched_key = None
+        pred_s = str(pred_tool)
         for k in gt_entry.keys():
-            if sanitize_openai_tool_name(str(k)) == str(pred_tool):
+            if sanitize_openai_tool_name(str(k)) == pred_s:
                 matched_key = k
                 break
+        if matched_key is None and len(sample.tools) == 1 and len(gt_entry) == 1:
+            schema_name = sample.tools[0].name
+            if pred_s == schema_name or pred_s == sanitize_openai_tool_name(schema_name):
+                matched_key = next(iter(gt_entry.keys()))
         if matched_key is None:
             base["error_type"] = "wrong_tool"
             return base

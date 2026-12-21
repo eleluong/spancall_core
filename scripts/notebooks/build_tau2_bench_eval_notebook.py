@@ -79,12 +79,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-GIT_REPO_URL = "https://github.com/eleluong/spancall.git"
+GIT_REPO_URL = "https://github.com/eleluong/spancall_core.git"
 GIT_BRANCH   = "main"
 AUTO_GIT_PULL = True
 TAU2_REPO_URL = "https://github.com/sierra-research/tau2-bench.git"
 INSTALL_FLASH_ATTN = True
-INSTALL_RUST_IF_MISSING = False   # Set True on fresh Colab/Linux runtimes if using the Rust backend
+INSTALL_RUST_IF_MISSING = True    # Auto-install rustup/cargo on fresh Colab/Linux runtimes for the Rust backend
 
 # Ensure ~/.cargo/bin is visible when Jupyter inherits a minimal PATH
 _cargo_bin_dir = Path.home() / ".cargo" / "bin"
@@ -212,21 +212,27 @@ TAU2_MAX_CONCURRENCY = 2
 # --- 2. SpanCall Checkpoints to Evaluate ---
 SPANCALL_MODELS = [
     {
-        "slug": "spancall_v4_modernbert_8k",
-        "source": "convoicon/spancall-lean-v4-modernbert-8k",
+        "slug": "v5_continual_modernbert_8k",
+        "source": "convoicon/spancall-lean-v5-continual-modernbert-8k",
         "trust_remote_code": False,
         "enabled": True,
     },
     {
-        "slug": "spancall_v4_ultrabert_32k",
-        "source": "convoicon/spancall-lean-v4-ultrabert",
+        "slug": "v5_continual_ultrabert_32k",
+        "source": "convoicon/spancall-lean-v5-continual-ultrabert-32k",
         "trust_remote_code": True,
         "enabled": True,
     },
     {
-        "slug": "spancall_v3_3",
-        "source": "convoicon/spancall-lean-v3-3",
+        "slug": "v5_modernbert_8k",
+        "source": "convoicon/spancall-lean-v5-modernbert-8k",
         "trust_remote_code": False,
+        "enabled": False,
+    },
+    {
+        "slug": "v5_ultrabert_32k",
+        "source": "convoicon/spancall-lean-v5-ultrabert-32k",
+        "trust_remote_code": True,
         "enabled": False,
     },
 ]
@@ -240,8 +246,13 @@ TORCH_DTYPE = (
 
 # --- 2b. SpanCall Inference Backend(s): Python (PyTorch) and/or Rust (Candle spancall-server) ---
 # Options: ["python"], ["rust"], or ["python", "rust"] for direct side-by-side comparison.
-SPANCALL_BACKENDS = ["python"]   # add "rust" (or set ["rust"]) to benchmark Candle spancall-server
+SPANCALL_BACKENDS = ["python", "rust"]  # Runs both PyTorch (Transformers) and Rust (Candle) side-by-side
 RUST_DEVICE = "cuda" if DEVICE == "cuda" else ("metal" if DEVICE == "mps" else "cpu")
+RUST_COMPUTE_TYPE = "int8_float16" if DEVICE == "cuda" else ("float16" if DEVICE == "mps" else "int8_float32")
+EXPORT_BACKBONE_DTYPE = (
+    "int8" if RUST_COMPUTE_TYPE.startswith("int8")
+    else ("bf16" if "bfloat16" in RUST_COMPUTE_TYPE else ("fp16" if "float16" in RUST_COMPUTE_TYPE else "fp32"))
+)
 RUST_DTYPE = TORCH_DTYPE
 CARGO_PROFILE = "release"        # "release" | "debug"
 CARGO_FEATURES = ""              # "" = auto ("cuda" on CUDA, "metal" on MPS; or "cuda,flash-attn")
@@ -458,7 +469,7 @@ def _spawn_rust_server(server_bin: Path, bundle_dir: Path, port: int, startup_ti
         str(server_bin),
         "--model-dir", str(bundle_dir),
         "--device", RUST_DEVICE,
-        "--dtype", RUST_DTYPE,
+        "--compute-type", RUST_COMPUTE_TYPE,
         "--host", "127.0.0.1",
         "--port", str(port),
     ]
@@ -499,7 +510,7 @@ for sc_cfg in enabled_spancall:
     slug = sc_cfg["slug"]
     need_py = "python" in SPANCALL_BACKENDS
     need_rust = "rust" in SPANCALL_BACKENDS
-    bundle_dir = CANDLE_BUNDLE_ROOT / slug
+    bundle_dir = CANDLE_BUNDLE_ROOT / f"{slug}_{EXPORT_BACKBONE_DTYPE}"
     bundle_ready = (bundle_dir / "model.safetensors").is_file() and (bundle_dir / "resolve_config.json").is_file()
 
     py_resolver = None
@@ -564,7 +575,7 @@ for sc_cfg in enabled_spancall:
                     py_resolver.tokenizer,
                     bundle_dir,
                     resolve_config=rc_dict,
-                    backbone_dtype="fp32",
+                    backbone_dtype=EXPORT_BACKBONE_DTYPE,
                 )
             if not need_py and py_resolver is not None:
                 del py_resolver
@@ -582,6 +593,7 @@ for sc_cfg in enabled_spancall:
         rust_resolver = RemoteResolver(
             base_url=rust_url,
             unix_socket=rust_sock,
+            resolve_mode=str((rc_dict or {}).get("resolve_mode", "two_step")),
             min_joint_margin=(
                 float(SPANCALL_MIN_MARGIN_OVERRIDE)
                 if SPANCALL_MIN_MARGIN_OVERRIDE is not None
@@ -1060,7 +1072,7 @@ class SpanCallOpenAIProxyState:
             mode=mode,
             hybrid_fill_optional=HYBRID_FILL_OPTIONAL,
             skip_risk_tiers=("high",) if SKIP_HIGH_RISK_TOOLS else (),
-            pre_h1_mask=True,
+            pre_h1_mask=False,
             max_prefetch=MAX_PREFETCH,
         )
 

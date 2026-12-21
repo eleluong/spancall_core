@@ -105,7 +105,7 @@ class ToolCallRouter:
         hybrid_fill_optional: bool = False,
         skip_risk_tiers: Tuple[str, ...] = (),
         virtual_routing_tools: bool = False,
-        pre_h1_mask: bool = True,
+        pre_h1_mask: bool = False,
         max_prefetch: int = 3,
     ) -> None:
         self.resolver = resolver

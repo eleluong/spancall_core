@@ -61,7 +61,7 @@ class PolicyConfig:
     mode: str = "router_schema"
     resolve_mode: str = "single_pass"
     skip_risk_tiers: Tuple[str, ...] = ("high",)
-    pre_h1_mask: bool = True
+    pre_h1_mask: bool = False
     min_joint_margin: Optional[float] = None
     prevent_duplicate_calls: bool = True
     circuit_break_on_tool_error: bool = True

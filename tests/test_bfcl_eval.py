@@ -489,3 +489,66 @@ def test_strict_type_caster_si_unit_guard() -> None:
         True,
         1_500_000.0,
     )
+
+
+def test_bfcl_official_ast_parity_fixes(tmp_path: Path) -> None:
+    """Verify official BFCL AST parity: space-stripping, simple_363 schema name, and wrong_count."""
+    from spancall.data.sources.bfcl import standardize_bfcl_string
+
+    # 1. Space-stripping & quote normalization matches official ast_checker.py
+    assert standardize_bfcl_string("Jan 28, 2021") == standardize_bfcl_string("Jan 28,2021")
+    assert standardize_bfcl_string("3x + 2") == standardize_bfcl_string("3x+2")
+    assert standardize_bfcl_string("engine size") == standardize_bfcl_string("engine_size")
+
+    # 2. Schema name fallback (BFCL simple_363 typo: schema has prefix, possible_answer omits it)
+    _write_jsonl(
+        tmp_path / "BFCL_v3_simple.json",
+        [
+            {
+                "id": "simple_363",
+                "question": [[{"role": "user", "content": "Find closest restaurant."}]],
+                "function": [
+                    {
+                        "name": "restaurant_search.find_closest",
+                        "description": "Find closest",
+                        "parameters": {
+                            "type": "dict",
+                            "properties": {"cuisine": {"type": "string"}},
+                            "required": ["cuisine"],
+                        },
+                    }
+                ],
+            }
+        ],
+    )
+    _write_jsonl(
+        tmp_path / "possible_answer" / "BFCL_v3_simple.json",
+        [
+            {
+                "id": "simple_363",
+                "ground_truth": [{"find_closest": {"cuisine": ["Italian"]}}],
+            }
+        ],
+    )
+    samples = list(BFCLLoader(str(tmp_path), category="simple").load())
+    s = samples[0]
+    ok = score_bfcl_prediction(
+        s, {"hit": True, "tool_name": "restaurant_search.find_closest", "payload": {"cuisine": "Italian"}}
+    )
+    assert ok["passed"] is True
+
+    # 3. Multiple emitted calls on single-call category must fail with wrong_count
+    bad_count = score_bfcl_prediction(
+        s,
+        {
+            "hit": True,
+            "tool_name": "restaurant_search.find_closest",
+            "payload": {"cuisine": "Italian"},
+            "calls": [
+                {"tool_name": "restaurant_search.find_closest", "payload": {"cuisine": "Italian"}},
+                {"tool_name": "restaurant_search.find_closest", "payload": {"cuisine": "Thai"}},
+            ],
+        },
+    )
+    assert bad_count["passed"] is False
+    assert bad_count["error_type"] == "wrong_count"

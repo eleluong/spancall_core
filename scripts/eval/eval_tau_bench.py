@@ -495,6 +495,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help="Local dir or HF repo (e.g. convoicon/spancall-lean-v3-3)",
     )
+    ap.add_argument(
+        "--rust-url",
+        default=None,
+        help="Running Rust spancall-server HTTP base URL (e.g. http://127.0.0.1:8080)",
+    )
+    ap.add_argument(
+        "--rust-unix-socket",
+        default=None,
+        help="Running Rust spancall-server Unix domain socket path",
+    )
     ap.add_argument("--device", default=None, help="Torch device for SpanCall resolver")
     ap.add_argument(
         "--attn-implementation",
@@ -531,7 +541,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     args = ap.parse_args(argv)
 
-    if args.spancall_checkpoint:
+    if args.rust_url or args.rust_unix_socket:
+        from spancall.infer.remote import RemoteResolver
+
+        resolver = RemoteResolver(
+            base_url=args.rust_url,
+            unix_socket=args.rust_unix_socket,
+            resolve_mode="two_step",
+        )
+    elif args.spancall_checkpoint:
         from spancall.hub import load_resolver
 
         resolver = load_resolver(

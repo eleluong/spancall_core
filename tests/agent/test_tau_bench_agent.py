@@ -488,6 +488,7 @@ def test_pre_h1_mask_excludes_high_risk_and_complex_tools_and_retries_non_dup() 
         llm_backend=backend,
         mode=RouterMode.ROUTER_SCHEMA,
         skip_risk_tiers=("high",),
+        pre_h1_mask=True,
     )
     executed = {
         (
@@ -501,6 +502,38 @@ def test_pre_h1_mask_excludes_high_risk_and_complex_tools_and_retries_non_dup() 
     assert res["spancall"] is True
     assert res["tool_name"] == "get_order_details"
     assert step is not None and step.decision == RoutingDecision.SPANCALL_HIT
+
+
+def test_post_h1_default_routes_high_risk_and_complex_to_llm_instead_of_misfiring() -> None:
+    tools = make_tau_retail_tools()
+
+    def _handler(cands: List[ToolDefinition], utt: str, ctx: Any) -> ResolveResult:
+        names = {t.name for t in cands}
+        # Default post-H1 gating keeps high-risk and complex tools visible to H1
+        # so confirmation/write turns do not force-fire read-only lookups.
+        assert "cancel_pending_order" in names
+        assert "modify_pending_order_items" in names
+        return ResolveResult(
+            hit=True,
+            tool_name="cancel_pending_order",
+            payload={"order_id": "#W1001", "reason": "ordered by mistake"},
+        )
+
+    resolver = _SchemaAwareResolver(_handler)
+    backend = _ScriptedBackend(
+        [{"hit": True, "tool_name": "cancel_pending_order", "arguments": {"order_id": "#W1001", "reason": "ordered by mistake"}}]
+    )
+    router = ToolCallRouter(
+        resolver=resolver,  # type: ignore[arg-type]
+        llm_backend=backend,
+        mode=RouterMode.ROUTER_SCHEMA,
+        skip_risk_tiers=("high",),
+    )
+    res, step = router.route_turn("Yes, please cancel #W1001.", [], tools)
+    assert res["spancall"] is False
+    assert res["tool_name"] == "cancel_pending_order"
+    assert step is not None and step.decision == RoutingDecision.LLM_FALLBACK
+    assert step.spancall_features["router_gate_reason"] == "risk_tier:high"
 
 
 def test_prefetch_router_extracts_multiple_and_chains_on_tool_output() -> None:
