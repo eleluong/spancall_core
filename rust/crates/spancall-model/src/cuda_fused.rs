@@ -484,7 +484,8 @@ impl CustomOp3 for BandedAttnOp {
             };
             use cudarc::driver::DevicePtr;
             let slice = cs.as_cuda_slice::<u32>()?.slice(lay.start_offset()..);
-            let (ptr, _sync) = slice.device_ptr(&dev.cuda_stream());
+            let stream = dev.cuda_stream();
+            let (ptr, _sync) = slice.device_ptr(&stream);
             ptr
         } else {
             0u64
@@ -602,7 +603,8 @@ impl ScaleMaskSoftmaxOp {
             }
             use cudarc::driver::DevicePtr;
             let slice = kp_s.as_cuda_slice::<u32>()?.slice(kp_l.start_offset()..);
-            let (ptr, _sync) = slice.device_ptr(&dev.cuda_stream());
+            let stream = dev.cuda_stream();
+            let (ptr, _sync) = slice.device_ptr(&stream);
             ptr
         } else {
             0u64
