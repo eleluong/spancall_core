@@ -136,7 +136,7 @@ print("DEVICE:", DEVICE, "| DTYPE:", TORCH_DTYPE, "| OUT_DIR:", OUT_DIR)
         """from datasets import load_dataset
 from tqdm.auto import tqdm
 from spancall.data.schema import Stratum, UnifiedSample
-from spancall.data.sources.bfcl import BFCLLoader
+from spancall.data.sources.bfcl import BFCLLoader, evaluate_bfcl_predictions
 from spancall.hub import load_resolver
 
 v5_train_ds = load_dataset(HF_DATASET_ID, "v5_train", token=HF_TOKEN or None)
@@ -278,25 +278,63 @@ for mcfg in SPANCALL_MODELS:
     ece_before = _ece(probs_raw, labels)
     ece_after = _ece(probs_cal, labels)
 
-    # Also find raw tau on *_calib that achieves target A_wrong <= 15% and <= 10%
-    cand_taus = [0.50, 0.70, 0.80, 0.85, 0.90, 0.92, 0.95, 0.97, 0.98, 0.99, 0.995, 0.998, 0.999]
+    # Fine threshold grid for *_calib selection (zero test-set leakage)
+    cand_taus = [
+        0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.82, 0.85, 0.87,
+        0.90, 0.92, 0.94, 0.95, 0.96, 0.97, 0.98, 0.985, 0.99, 0.992,
+        0.995, 0.997, 0.998, 0.999,
+    ]
+
+    def _calib_metrics(split_names: list, tau: float, use_temp: bool = False) -> dict:
+        n_f = n_a = f_ex = a_w = 0
+        for sp in split_names:
+            if sp not in ALL_SPLITS:
+                continue
+            pmap = _load_map(OUT_DIR / f"preds_{slug}_{sp}.jsonl")
+            for s in ALL_SPLITS[sp]:
+                p = pmap[s.sample_id]
+                c = _temp_scale(p["confidence"], T_star) if use_temp else float(p["confidence"])
+                hit = bool(p.get("hit")) and c >= tau
+                if s.stratum == Stratum.F:
+                    n_f += 1
+                    if hit and _is_exact_call(s, p):
+                        f_ex += 1
+                elif s.stratum == Stratum.A:
+                    n_a += 1
+                    if hit:
+                        a_w += 1
+        f_rate = f_ex / max(n_f, 1)
+        a_wrong_rate = a_w / max(n_a, 1)
+        overall_acc = (f_ex + (n_a - a_w)) / max(n_f + n_a, 1)
+        youden_j = f_rate - a_wrong_rate
+        return {
+            "tau": tau,
+            "overall_acc": round(overall_acc, 4),
+            "youden_j": round(youden_j, 4),
+            "F_exact_rate": round(f_rate, 4),
+            "A_wrong_rate": round(a_wrong_rate, 4),
+        }
+
+    raw_calib_grid = [_calib_metrics(CALIB_SPLITS, t, use_temp=False) for t in cand_taus]
+    cal_calib_grid = [_calib_metrics(CALIB_SPLITS, t, use_temp=True) for t in cand_taus]
+
+    best_raw_acc = max(raw_calib_grid, key=lambda r: (r["overall_acc"], r["youden_j"]))
+    best_raw_youden = max(raw_calib_grid, key=lambda r: (r["youden_j"], r["overall_acc"]))
+    best_cal_acc = max(cal_calib_grid, key=lambda r: (r["overall_acc"], r["youden_j"]))
+
+    tau_acc_opt_by_domain = {}
+    for sp in CALIB_SPLITS:
+        if sp in ALL_SPLITS:
+            dgrid = [_calib_metrics([sp], t, use_temp=False) for t in cand_taus]
+            tau_acc_opt_by_domain[sp] = max(dgrid, key=lambda r: (r["overall_acc"], r["youden_j"]))["tau"]
+
+    # Also find raw tau on *_calib that achieves target A_wrong <= 10%, 15%, 20%
     tau_by_aw_cap = {}
     for cap in (0.10, 0.15, 0.20):
         chosen = 0.999
-        for tau in cand_taus:
-            n_a, n_aw = 0, 0
-            for sp in CALIB_SPLITS:
-                if sp not in ALL_SPLITS:
-                    continue
-                pmap = _load_map(OUT_DIR / f"preds_{slug}_{sp}.jsonl")
-                for s in ALL_SPLITS[sp]:
-                    if s.stratum == Stratum.A:
-                        n_a += 1
-                        p = pmap[s.sample_id]
-                        if p.get("hit") and p["confidence"] >= tau:
-                            n_aw += 1
-            if n_a > 0 and (n_aw / n_a) <= cap:
-                chosen = tau
+        for r in raw_calib_grid:
+            if r["A_wrong_rate"] <= cap:
+                chosen = r["tau"]
                 break
         tau_by_aw_cap[f"aw_le_{int(cap*100)}pct"] = chosen
 
@@ -306,10 +344,29 @@ for mcfg in SPANCALL_MODELS:
         "ece_after": round(ece_after, 4),
         "nll_before": round(_nll(1.0), 4),
         "nll_after": round(_nll(T_star), 4),
+        "tau_acc_opt": best_raw_acc["tau"],
+        "tau_acc_opt_calib_metrics": best_raw_acc,
+        "tau_youden_opt": best_raw_youden["tau"],
+        "tau_youden_opt_calib_metrics": best_raw_youden,
+        "tau_cal_acc_opt": best_cal_acc["tau"],
+        "tau_cal_acc_opt_calib_metrics": best_cal_acc,
+        "tau_acc_opt_by_domain": tau_acc_opt_by_domain,
         "tau_by_aw_cap": tau_by_aw_cap,
         "per_domain_calib": per_domain_calib,
     }
-    print(f"[{slug}] T*={T_star:.3f} | ECE: {ece_before:.4f} -> {ece_after:.4f} | NLL: {_nll(1.0):.4f} -> {_nll(T_star):.4f} | caps={tau_by_aw_cap}")
+    print(
+        f"[{slug}] T*={T_star:.3f} | ECE: {ece_before:.4f} -> {ece_after:.4f} | "
+        f"tau_acc_opt={best_raw_acc['tau']} (acc={best_raw_acc['overall_acc']*100:.1f}%, F={best_raw_acc['F_exact_rate']*100:.1f}%, A_w={best_raw_acc['A_wrong_rate']*100:.1f}%) | "
+        f"tau_youden={best_raw_youden['tau']} (J={best_raw_youden['youden_j']:.3f}) | "
+        f"caps={tau_by_aw_cap}"
+    )
+
+RECOMMENDED_CALIB_TAU_BY_MODEL = {
+    "modernbert": CALIB_PARAMS.get("mb_8k", {}).get("tau_acc_opt", 0.90),
+    "ultrabert": CALIB_PARAMS.get("ub_32k", {}).get("tau_acc_opt", 0.98),
+}
+CALIB_PARAMS["recommended_calib_tau_by_model"] = RECOMMENDED_CALIB_TAU_BY_MODEL
+print("\\nRecommended CALIB_TAU_BY_MODEL (accuracy-optimal on *_calib):", RECOMMENDED_CALIB_TAU_BY_MODEL)
 
 (OUT_DIR / "calib_params.json").write_text(json.dumps(CALIB_PARAMS, indent=2) + "\\n", encoding="utf-8")
 """
@@ -361,11 +418,37 @@ for mcfg in SPANCALL_MODELS:
             raw_curve.append({"tau": tau, "F_exact_rate": r_f / max(n_f, 1), "A_wrong_rate": r_a / max(n_a, 1)})
             cal_curve.append({"tau": tau, "F_exact_rate": c_f / max(n_f, 1), "A_wrong_rate": c_a / max(n_a, 1)})
 
+        def _eval_split_at(tau: float, use_temp: bool = False) -> dict:
+            f_ex = a_w = 0
+            for s in samples:
+                p = pmap[s.sample_id]
+                if not p.get("hit"):
+                    continue
+                c = _temp_scale(p["confidence"], T_star) if use_temp else float(p["confidence"])
+                if c >= tau:
+                    f_ex += _is_exact_call(s, p)
+                    a_w += int(s.stratum == Stratum.A)
+            return {
+                "tau": tau,
+                "F_exact_rate": f_ex / max(n_f, 1),
+                "A_wrong_rate": a_w / max(n_a, 1),
+                "overall_acc": (f_ex + (n_a - a_w)) / max(n_f + n_a, 1),
+            }
+
+        tau_acc_opt = CALIB_PARAMS[slug]["tau_acc_opt"]
+        tau_youden_opt = CALIB_PARAMS[slug]["tau_youden_opt"]
+        raw_at_090 = next(r for r in raw_curve if r["tau"] == 0.90)
+        cal_at_090 = next(r for r in cal_curve if r["tau"] == 0.90)
+        raw_at_acc_opt = _eval_split_at(tau_acc_opt, use_temp=False)
+        raw_at_youden = _eval_split_at(tau_youden_opt, use_temp=False)
+
         HELD_OUT_REPORT[slug][sp] = {
             "ece_before": round(_ece(raw_probs, ys), 4),
             "ece_after": round(_ece(cal_probs, ys), 4),
-            "raw_at_090": next(r for r in raw_curve if r["tau"] == 0.90),
-            "cal_at_090": next(r for r in cal_curve if r["tau"] == 0.90),
+            "raw_at_090": raw_at_090,
+            "cal_at_090": cal_at_090,
+            "raw_at_acc_opt": raw_at_acc_opt,
+            "raw_at_youden_opt": raw_at_youden,
             "raw_curve": raw_curve,
             "cal_curve": cal_curve,
         }
@@ -373,10 +456,49 @@ for mcfg in SPANCALL_MODELS:
         print(
             f"  [{slug:<6} | {sp:<22}] ECE {d['ece_before']:.3f}->{d['ece_after']:.3f} | "
             f"raw@0.90: F={d['raw_at_090']['F_exact_rate']*100:4.1f}% A_w={d['raw_at_090']['A_wrong_rate']*100:4.1f}% | "
-            f"T-cal@0.90: F={d['cal_at_090']['F_exact_rate']*100:4.1f}% A_w={d['cal_at_090']['A_wrong_rate']*100:4.1f}%"
+            f"acc_opt@{tau_acc_opt}: acc={d['raw_at_acc_opt']['overall_acc']*100:4.1f}% F={d['raw_at_acc_opt']['F_exact_rate']*100:4.1f}% A_w={d['raw_at_acc_opt']['A_wrong_rate']*100:4.1f}% | "
+            f"youden@{tau_youden_opt}: F={d['raw_at_youden_opt']['F_exact_rate']*100:4.1f}% A_w={d['raw_at_youden_opt']['A_wrong_rate']*100:4.1f}%"
         )
 
 (OUT_DIR / "heldout_calibration_report.json").write_text(json.dumps(HELD_OUT_REPORT, indent=2) + "\\n", encoding="utf-8")
+
+# Also evaluate *_calib-frozen tau_acc_opt / tau_youden_opt on BFCL v3 using official multi-candidate AST
+BFCL_TRANSFER = {}
+for mcfg in SPANCALL_MODELS:
+    slug = mcfg["slug"]
+    BFCL_TRANSFER[slug] = {}
+    for cat in ("simple", "multiple", "irrelevance"):
+        sp = f"bfcl_{cat}"
+        samples = ALL_SPLITS[sp]
+        pmap = _load_map(OUT_DIR / f"preds_{slug}_{sp}.jsonl")
+        for label, tau in [
+            ("raw_090", 0.90),
+            ("tau_acc_opt", CALIB_PARAMS[slug]["tau_acc_opt"]),
+            ("tau_youden_opt", CALIB_PARAMS[slug]["tau_youden_opt"]),
+        ]:
+            gated_by_id = {}
+            hits = 0
+            for s in samples:
+                p = pmap[s.sample_id]
+                if bool(p.get("hit")) and float(p["confidence"]) >= tau:
+                    hits += 1
+                    gated_by_id[s.sample_id] = p
+                else:
+                    gated_by_id[s.sample_id] = {
+                        "sample_id": s.sample_id,
+                        "hit": False,
+                        "tool_name": None,
+                        "payload": None,
+                        "confidence": float(p.get("confidence", 0.0)),
+                    }
+            ev = evaluate_bfcl_predictions(samples, gated_by_id)
+            BFCL_TRANSFER[slug][f"{cat}:{label}"] = {
+                "tau": tau,
+                "coverage": round(hits / max(len(samples), 1), 4),
+                "ast_accuracy": round(float(ev["accuracy"]), 4),
+            }
+            print(f"  [BFCL AST | {slug:<6} | {cat:<11} | {label:<14} τ={tau:.3f}] cov={hits/max(len(samples),1)*100:4.1f}% ast_acc={ev['accuracy']*100:4.1f}%")
+(OUT_DIR / "bfcl_calibration_transfer.json").write_text(json.dumps(BFCL_TRANSFER, indent=2) + "\\n", encoding="utf-8")
 
 # Plot F_exact vs A_wrong trade-off curves (MB-8K vs UB-32K, raw vs T-calibrated)
 fig, axes = plt.subplots(1, 4, figsize=(15.5, 3.6), squeeze=False)

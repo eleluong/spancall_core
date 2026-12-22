@@ -449,10 +449,28 @@ BFCL_LLM_MODELS = [
 ]
 RUN_BFCL_LLMS = True
 BFCL_LLM_WORKERS = 8
-# Per-backbone calibrated thresholds (UB-32K logits are sharper: median 0.999 vs 0.985 for MB-8K;
-# override with exact *_calib thresholds from spancall_v5_b1_calibration.ipynb).
+# Per-backbone calibrated thresholds (UB-32K logits are sharper: median 0.999 vs 0.985 for MB-8K).
+# Auto-loads *_calib optimal accuracy thresholds from spancall_v5_b1_calibration.ipynb if present.
+CALIB_TAU_OBJECTIVE = "tau_acc_opt"  # "tau_acc_opt" | "tau_youden_opt" | "aw_le_10pct" | "aw_le_15pct"
 CALIB_TAU_BY_MODEL = {"modernbert": 0.90, "ultrabert": 0.98}
 CALIB_TAU = 0.90
+for _cp in (
+    Path(PROJECT_ROOT) / "results" / f"b1_calibration_{CHECKPOINT_SET}" / "calib_params.json",
+    Path(PROJECT_ROOT) / "results" / "b1_calibration_v5_continual" / "calib_params.json",
+    Path(PROJECT_ROOT) / "results" / "b1_calibration_v5_base" / "calib_params.json",
+):
+    if _cp.is_file():
+        _cjson = json.loads(_cp.read_text(encoding="utf-8"))
+        for _key, _slug in (("modernbert", "mb_8k"), ("ultrabert", "ub_32k")):
+            _entry = _cjson.get(_slug, {})
+            if CALIB_TAU_OBJECTIVE in _entry:
+                CALIB_TAU_BY_MODEL[_key] = float(_entry[CALIB_TAU_OBJECTIVE])
+            elif CALIB_TAU_OBJECTIVE in _entry.get("tau_by_aw_cap", {}):
+                CALIB_TAU_BY_MODEL[_key] = float(_entry["tau_by_aw_cap"][CALIB_TAU_OBJECTIVE])
+        print(f"Loaded {CALIB_TAU_OBJECTIVE} from {_cp}:", CALIB_TAU_BY_MODEL)
+        break
+else:
+    print(f"Using fallback CALIB_TAU_BY_MODEL ({CALIB_TAU_OBJECTIVE} file not found):", CALIB_TAU_BY_MODEL)
 
 if RUN_BFCL_V3:
     bfcl_out = RESULTS_DIR / "bfcl_v3"

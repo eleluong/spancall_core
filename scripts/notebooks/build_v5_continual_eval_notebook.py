@@ -62,6 +62,10 @@ _REPLACEMENTS = [
         'RESULTS_DIR       = Path(PROJECT_ROOT) / "results" / "v5_continual_eval"',
     ),
     (
+        '    Path(PROJECT_ROOT) / "results" / "b1_calibration_v5_base" / "calib_params.json",\n    Path(PROJECT_ROOT) / "results" / "b1_calibration_v5_continual" / "calib_params.json",',
+        '    Path(PROJECT_ROOT) / "results" / "b1_calibration_v5_continual" / "calib_params.json",\n    Path(PROJECT_ROOT) / "results" / "b1_calibration_v5_base" / "calib_params.json",',
+    ),
+    (
         'bundle_path = RESULTS_DIR / "v5_eval_pull.tar.gz"',
         'bundle_path = RESULTS_DIR / "v5_continual_eval_pull.tar.gz"',
     ),
