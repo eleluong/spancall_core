@@ -248,7 +248,7 @@ TORCH_DTYPE = (
 # Options: ["python"], ["rust"], or ["python", "rust"] for direct side-by-side comparison.
 SPANCALL_BACKENDS = ["python", "rust"]  # Runs both PyTorch (Transformers) and Rust (Candle) side-by-side
 RUST_DEVICE = "cuda" if DEVICE == "cuda" else ("metal" if DEVICE == "mps" else "cpu")
-RUST_COMPUTE_TYPE = "int8_float16" if DEVICE == "cuda" else ("float16" if DEVICE == "mps" else "int8_float32")
+RUST_COMPUTE_TYPE = "float16" if DEVICE in ("cuda", "mps") else "int8_float32"
 EXPORT_BACKBONE_DTYPE = (
     "int8" if RUST_COMPUTE_TYPE.startswith("int8")
     else ("bf16" if "bfloat16" in RUST_COMPUTE_TYPE else ("fp16" if "float16" in RUST_COMPUTE_TYPE else "fp32"))

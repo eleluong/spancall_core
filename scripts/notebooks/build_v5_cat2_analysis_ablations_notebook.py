@@ -626,6 +626,25 @@ if RUN_C4_ERROR_ANALYSIS:
     (OUT_DIR / "c4_error_analysis.json").write_text(json.dumps(c4_summary, indent=2) + "\\n", encoding="utf-8")
 """
     ),
+    _md("## 7. Bundle Category 2 Results & Figures (`cat2_analysis_ablations_pull.tar.gz`)"),
+    _code(
+        """import tarfile
+
+bundle_path = OUT_DIR.parent / "cat2_analysis_ablations_pull.tar.gz"
+included = []
+with tarfile.open(bundle_path, "w:gz") as tar:
+    for p in sorted(OUT_DIR.rglob("*")):
+        if p.is_file() and p.suffix.lower() in {".json", ".pdf", ".png", ".csv", ".md"}:
+            arc = str(p.relative_to(OUT_DIR))
+            tar.add(p, arcname=arc)
+            included.append(arc)
+
+size_kb = bundle_path.stat().st_size / 1024.0
+print(f"Saved bundle -> {bundle_path} ({size_kb:.1f} KB, {len(included)} files):")
+for name in included:
+    print("  -", name)
+"""
+    ),
 ]
 
 

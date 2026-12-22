@@ -39,10 +39,6 @@ _REPLACEMENTS = [
         "Dedicated **SpanCall v5 Continual** fair external evaluation notebook (identical protocol to `spancall_v5_external_eval.ipynb`)",
     ),
     (
-        'GIT_BRANCH   = "main"',
-        'GIT_BRANCH   = "feat/v5_continual_decide_agent"',
-    ),
-    (
         "## 1. Configure v5 Checkpoints & External Benchmark Toggles",
         "## 1. Configure v5 Continual Checkpoints & External Benchmark Toggles",
     ),

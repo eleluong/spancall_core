@@ -5,8 +5,8 @@ Category 3 **C1** notebook from ``research_paper/ACCEPT_PLAN.md``:
 - Uses the small LLM's **native ``tools=`` function-calling chat template**
   (``<tool_call>...</tool_call>`` via ``apply_chat_template(msgs, tools=...)``).
 - Evaluates **both** on the exact same GPU via local **vLLM**:
-  1. **Zero-shot native small LLM** (e.g., ``Qwen/Qwen3.5-4B``, ``enable_thinking=False``) —
-     answers *"what if I deploy a modern 4B native tool-calling LLM locally?"*
+  1. **Zero-shot native small LLM** (e.g., ``Qwen/Qwen3.5-2B``, ``enable_thinking=False``) —
+     answers *"what if I deploy a modern 2B native tool-calling LLM locally?"*
   2. **LoRA fine-tuned native small LLM** on the **exact same**
      ``convoicon/spancall`` ``v5_train`` pool (``hermes_train`` + ``xlam_train``,
      ``n_calls in (0, 1)``) — isolates architecture from training data.
@@ -56,7 +56,7 @@ CELLS: List[Dict[str, Any]] = [
         """# SpanCall **v5** — [C1] Native Small LLM Baselines (Zero-Shot + Fine-Tuned) on Local vLLM
 
 Closes **W3** in `research_paper/ACCEPT_PLAN.md` using the model's **native `tools=` function-calling chat template** (`apply_chat_template(msgs, tools=...)`):
-1. **Zero-shot native small LLM** (default `Qwen/Qwen3.5-4B`, non-thinking mode `enable_thinking=False`, local vLLM) — modern off-the-shelf native tool calling on the same GPU.
+1. **Zero-shot native small LLM** (default `Qwen/Qwen3.5-2B`, non-thinking mode `enable_thinking=False`, local vLLM) — modern off-the-shelf native tool calling on the same GPU.
 2. **Fine-tuned native small LLM** (LoRA on the exact same `convoicon/spancall` `v5_train` pool using the native `tools=` template, merged and served via local vLLM on the same GPU) — isolates architecture from training data.
 3. **Apples-to-apples evaluation:** All 4 frozen `v5_eval` splits + **BFCL v3** (`simple`, `multiple`, `irrelevance` official AST) + 10k cluster-paired bootstrap CIs against SpanCall."""
     ),
@@ -100,9 +100,9 @@ print("GPU:", torch.cuda.get_device_name(0), "| torch:", torch.__version__)
     ),
     _md("## 1. Configure Native Small LLM, Toggles & Hyperparameters"),
     _code(
-        """BASE_MODEL_ID       = "Qwen/Qwen3.5-4B"  # Alternatives: "Qwen/Qwen3-4B-Instruct-2507", "Qwen/Qwen3.5-2B"
-ZS_SLUG             = "zs_qwen35_4b_native"
-FT_SLUG             = "ft_qwen35_4b_native_v5"
+        """BASE_MODEL_ID       = "Qwen/Qwen3.5-2B"  # Alternatives: "Qwen/Qwen3.5-4B", "Qwen/Qwen3-4B-Instruct-2507"
+ZS_SLUG             = "zs_qwen35_2b_native"
+FT_SLUG             = "ft_qwen35_2b_native_v5"
 ENABLE_THINKING     = False  # Non-thinking mode for fast, low-latency tool calling
 HF_DATASET_ID       = "convoicon/spancall"
 EVAL_SPLITS         = ["hermes_eval", "hermes_test_ood_schema", "xlam_eval", "xlam_test_ood_schema"]

@@ -96,7 +96,7 @@ if (PROJECT_ROOT / ".git").is_dir():
     subprocess.run(["git", "pull", "origin", GIT_BRANCH], check=False)
 
 subprocess.check_call([
-    sys.executable, "-m", "pip", "install", "-q", "-e", ".[model,data,agent]",
+    sys.executable, "-m", "pip", "install", "-q", "--no-compile", "-e", ".[model,data,agent]",
     "transformers>=4.48", "datasets", "huggingface_hub", "tqdm", "openai", "pyyaml",
 ])
 
@@ -391,7 +391,10 @@ else:
     ),
     _md("## 3b. BFCL v3 Combined `router` & `router_schema` (0 Extra API Calls)"),
     _code(
-        """CALIB_TAU = 0.90  # Frozen gate (same as spancall_v5_eval.ipynb)
+        """# Per-backbone calibrated thresholds (UB-32K logits are sharper: median 0.999 vs 0.985 for MB-8K;
+# override with exact *_calib thresholds from spancall_v5_b1_calibration.ipynb).
+CALIB_TAU_BY_MODEL = {"modernbert": 0.90, "ultrabert": 0.98}
+CALIB_TAU = 0.90  # Fallback default (same as spancall_v5_eval.ipynb)
 
 if RUN_BFCL_V3:
     bfcl_out = RESULTS_DIR / "bfcl_v3"
@@ -429,8 +432,16 @@ if RUN_BFCL_V3:
                 rows = [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
                 llm_preds_by_model[lslug][cat] = {str(r["sample_id"]): r for r in rows}
 
+    def _tau_for(sc_slug: str) -> float:
+        low = sc_slug.lower()
+        for key, val in CALIB_TAU_BY_MODEL.items():
+            if key in low:
+                return float(val)
+        return float(CALIB_TAU)
+
     router_summary = {}
     for sc_slug, sc_cats in sc_preds_by_model.items():
+        sc_tau = _tau_for(sc_slug)
         for lslug, llm_cats in llm_preds_by_model.items():
             for mode in ("router", "router_schema"):
                 key = f"{mode}:{sc_slug}+{lslug}"
@@ -443,7 +454,7 @@ if RUN_BFCL_V3:
                     for s in samples:
                         p_sc = sc_cats[cat][s.sample_id]
                         p_llm = llm_cats[cat][s.sample_id]
-                        use_local = bool(p_sc.get("hit")) and float(p_sc.get("confidence", 0.0)) >= CALIB_TAU
+                        use_local = bool(p_sc.get("hit")) and float(p_sc.get("confidence", 0.0)) >= sc_tau
                         if mode == "router_schema" and use_local and _is_complex_tool(s, p_sc.get("tool_name")):
                             use_local = False
                         if use_local:
@@ -456,7 +467,7 @@ if RUN_BFCL_V3:
                     m = ev.evaluate(samples, routed)
                     router_summary[key][cat] = {
                         "n": len(samples),
-                        "calib_tau": CALIB_TAU,
+                        "calib_tau": sc_tau,
                         "local_coverage": n_local / max(len(samples), 1),
                         "tool_accuracy_hit_gated": m.tool_accuracy,
                         "exact_payload_match_hit_gated": m.exact_payload_match,

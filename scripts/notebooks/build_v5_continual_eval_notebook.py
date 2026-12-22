@@ -42,10 +42,6 @@ _REPLACEMENTS = [
         "Evaluates `convoicon/spancall-lean-v5-continual-modernbert-8k` and `convoicon/spancall-lean-v5-continual-ultrabert-32k`",
     ),
     (
-        'GIT_BRANCH   = "main"',
-        'GIT_BRANCH   = "feat/v5_continual_decide_agent"',
-    ),
-    (
         '"slug": "v5_modernbert_8k"',
         '"slug": "v5_continual_modernbert_8k"',
     ),

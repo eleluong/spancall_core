@@ -89,11 +89,11 @@ if (PROJECT_ROOT / ".git").is_dir():
     subprocess.run(["git", "pull", "origin", GIT_BRANCH], check=False)
 
 subprocess.check_call([
-    sys.executable, "-m", "pip", "install", "-q", "-e", ".[model,data,agent]",
+    sys.executable, "-m", "pip", "install", "-q", "--no-compile", "-e", ".[model,data,agent]",
     "transformers>=4.48", "datasets", "huggingface_hub", "tqdm", "openai", "pyyaml",
 ])
 if INSTALL_FLASH_ATTN:
-    _fa = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--only-binary=:all:", "flash-attn"], check=False)
+    _fa = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-compile", "--only-binary=:all:", "flash-attn"], check=False)
     if _fa.returncode != 0:
         print("flash-attn prebuilt wheel unavailable; falling back to SDPA")
 
@@ -134,7 +134,10 @@ LLM_MODELS = [
 
 RUN_LLMS          = False   # Flip True when HF_TOKEN API budget is configured
 RUN_DECIDEBENCH   = False   # Optional DecideBench v2 zero-shot OOD evaluation
-CALIB_TAU         = 0.90    # Frozen from calib_thresholds.json (never tuned on test)
+# Per-backbone calibrated thresholds (UB-32K logits are sharper: median 0.999 vs 0.985 for MB-8K;
+# override with exact *_calib thresholds from spancall_v5_b1_calibration.ipynb).
+CALIB_TAU_BY_MODEL = {"modernbert": 0.90, "ultrabert": 0.98}
+CALIB_TAU         = 0.90    # Fallback default (never tuned on test)
 BOOTSTRAP_N       = 10000
 SEED              = 42
 EVAL_DATA_DIR     = Path(PROJECT_ROOT) / "data" / "eval_v5_hf"
@@ -337,6 +340,14 @@ def _load_pred_map(path: Path) -> dict[str, dict]:
         for r in (json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip())
     }
 
+def _tau_for(sc_slug: str) -> float:
+    low = sc_slug.lower()
+    for key, val in CALIB_TAU_BY_MODEL.items():
+        if key in low:
+            return float(val)
+    return float(CALIB_TAU)
+
+
 ROUTER_SUMMARY = {}
 _ev = ToolCallEvaluator()
 for sp in EVAL_SPLITS:
@@ -347,6 +358,7 @@ for sp in EVAL_SPLITS:
     for sc_slug, sc_path in SPANCALL_PREDS[sp].items():
         if not sc_path.is_file():
             continue
+        sc_tau = _tau_for(sc_slug)
         sc_map = _load_pred_map(sc_path)
         for llm_slug, llm_path in LLM_PREDS[sp].items():
             if not llm_path.is_file():
@@ -358,7 +370,7 @@ for sp in EVAL_SPLITS:
                 for s in samples:
                     p_sc = sc_map.get(s.sample_id) or {"sample_id": s.sample_id, "hit": False, "payload": None, "confidence": 0.0}
                     p_llm = llm_map.get(s.sample_id) or {"sample_id": s.sample_id, "hit": False, "payload": None}
-                    use_local = bool(p_sc.get("hit")) and float(p_sc.get("confidence", 0.0)) >= CALIB_TAU
+                    use_local = bool(p_sc.get("hit")) and float(p_sc.get("confidence", 0.0)) >= sc_tau
                     if mode == "router_schema" and use_local and _is_complex_tool(s, p_sc.get("tool_name")):
                         use_local = False
                     if use_local:
@@ -373,7 +385,7 @@ for sp in EVAL_SPLITS:
                 m = _ev.evaluate(samples, routed_preds)
                 key = f"{mode}:{sc_slug}+{llm_slug}"
                 ROUTER_SUMMARY[sp][key] = {
-                    "calib_tau": CALIB_TAU,
+                    "calib_tau": sc_tau,
                     "local_coverage_all": n_local / max(len(samples), 1),
                     "exact_F": m.metrics_by_stratum["F"]["exact_payload_match"],
                     "exact_all_mixed": m.metrics_by_stratum["all"]["exact_payload_match"],

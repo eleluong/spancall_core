@@ -119,7 +119,9 @@ import torch
 HAS_CUDA = torch.cuda.is_available()
 HAS_METAL = platform.system() == "Darwin" and platform.machine() == "arm64"
 RUST_DEVICE = "cuda" if HAS_CUDA else ("metal" if HAS_METAL else "cpu")
-RUST_COMPUTE_TYPE = "int8_float16" if HAS_CUDA else ("float16" if HAS_METAL else "int8_float32")
+# Default to float16 on CUDA/Metal (fastest & lossless for BOTH MB-8K and UB-32K;
+# int8_float16 degrades UB-32K by -3.7 to -10 pp on xLAM/DecideBench).
+RUST_COMPUTE_TYPE = "float16" if (HAS_CUDA or HAS_METAL) else "int8_float32"
 print(
     "PROJECT_ROOT:", PROJECT_ROOT,
     "| cargo:", CARGO_BIN or "MISSING",
@@ -447,6 +449,9 @@ BFCL_LLM_MODELS = [
 ]
 RUN_BFCL_LLMS = True
 BFCL_LLM_WORKERS = 8
+# Per-backbone calibrated thresholds (UB-32K logits are sharper: median 0.999 vs 0.985 for MB-8K;
+# override with exact *_calib thresholds from spancall_v5_b1_calibration.ipynb).
+CALIB_TAU_BY_MODEL = {"modernbert": 0.90, "ultrabert": 0.98}
 CALIB_TAU = 0.90
 
 if RUN_BFCL_V3:
@@ -589,11 +594,19 @@ if RUN_BFCL_V3:
                 return any(getattr(p, "param_type", "") in ("array", "object") for p in (t.parameters or []))
         return False
 
+    def _tau_for(sc_slug: str) -> float:
+        low = sc_slug.lower()
+        for key, val in CALIB_TAU_BY_MODEL.items():
+            if key in low:
+                return float(val)
+        return float(CALIB_TAU)
+
     router_summary = {}
     for mcfg in SPANCALL_MODELS:
         if not mcfg["enabled"]:
             continue
         sc_slug = mcfg["slug"]
+        sc_tau = _tau_for(sc_slug)
         for lcfg in BFCL_LLM_MODELS:
             if not lcfg["enabled"]:
                 continue
@@ -613,7 +626,7 @@ if RUN_BFCL_V3:
                     for s in samples:
                         p_sc = sc_rows[s.sample_id]
                         p_llm = llm_rows[s.sample_id]
-                        use_local = bool(p_sc.get("hit")) and float(p_sc.get("confidence", 0.0)) >= CALIB_TAU
+                        use_local = bool(p_sc.get("hit")) and float(p_sc.get("confidence", 0.0)) >= sc_tau
                         if mode == "router_schema" and use_local and _is_complex_tool(s, p_sc.get("tool_name")):
                             use_local = False
                         if use_local:
@@ -626,7 +639,7 @@ if RUN_BFCL_V3:
                     ev = evaluate_bfcl_predictions(samples, routed_by_id)
                     ev.pop("per_row", None)
                     ev["local_coverage"] = n_local / max(len(samples), 1)
-                    ev["calib_tau"] = CALIB_TAU
+                    ev["calib_tau"] = sc_tau
                     router_summary[key][cat] = ev
                     print(
                         f"  [{key:<46} | {cat:<11}] cov={ev['local_coverage']*100:.1f}% "

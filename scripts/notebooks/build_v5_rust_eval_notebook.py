@@ -14,7 +14,7 @@ Features:
   ``CHECKPOINT_SET``.
 - Reuses cached LLM predictions when available (zero extra API cost) or runs
   live ``eval_llm_local.py`` baselines when ``RUN_LLMS=True``.
-- Computes ``Router`` & ``Router+Schema`` with ``calib``-frozen ``tau=0.90``,
+- Computes ``Router`` & ``Router+Schema`` with ``calib``-frozen per-backbone ``tau`` (MB-8K 0.90, UB-32K 0.98),
   p50/p95/mean latency, ``export_v5_results.py`` (10k cluster-paired bootstrap
   95% CIs + two-sided p-values), and ``verify_paper_claims.py``.
 
@@ -62,7 +62,7 @@ CELLS: List[Dict[str, Any]] = [
 Canonical **SpanCall v5** core evaluation powered by the **Rust Candle `spancall-server`** engine:
 1. **Zero-Contamination Held-Out Splits (`convoicon/spancall`, `config="v5_eval"`):** Evaluates strictly on `hermes_eval`, `hermes_test_ood_schema`, `xlam_eval`, and `xlam_test_ood_schema` verified against `v5_manifest.json`.
 2. **Quantized Rust Inference:** Runs `spancall-server` with `--compute-type` (`int8_float16` / `int8_bfloat16` / `float16` / `float32`), built-in `SchemaCache` LRU, and Unix domain socket IPC for measured `B=1` wall-clock latency (p50 / p95 / mean).
-3. **Zero-Training Routers (`calib`-Frozen Gate):** Combines Rust SpanCall predictions with cached or live LLM baselines under `Router` and `Router+Schema` (`τ=0.90`).
+3. **Zero-Training Routers (`calib`-Frozen Gate):** Combines Rust SpanCall predictions with cached or live LLM baselines under `Router` and `Router+Schema` (per-backbone `τ`: MB-8K 0.90, UB-32K 0.98).
 4. **Audited Export & Bootstrap CIs:** Runs `export_v5_results.py` (10,000-resample cluster-paired bootstrap 95% CIs + two-sided p-values) and `verify_paper_claims.py`."""
     ),
     _md("## 0. Pull Code, Install Dependencies & Verify Rust Toolchain"),
@@ -142,13 +142,13 @@ CHECKPOINT_SET = "v5_continual"
 
 # Override compute type if desired:
 #   "int8_float16" | "int8_bfloat16" | "int8_float32" | "float16" | "bfloat16" | "float32" | "auto"
-# Run the 2 best Rust compute types side-by-side (FP16 vs INT8-FP16 on CUDA)
-# Override to a single item e.g. ["int8_float16"] if you only want one.
+# Default to float16 on CUDA (verified fastest & lossless for BOTH MB-8K and UB-32K;
+# int8_float16 degrades UB-32K by -3.7 to -5.0 pp on xLAM).
 RUST_COMPUTE_TYPES = (
-    ["float16", "int8_float16"] if HAS_CUDA
-    else (["float16", "int8_float32"] if HAS_METAL else ["float32", "int8_float32"])
+    ["float16"] if HAS_CUDA
+    else (["float16"] if HAS_METAL else ["float32", "int8_float32"])
 )
-EFFECTIVE_COMPUTE_TYPE = RUST_COMPUTE_TYPES[-1]  # primary quantized type for downstream router/export cells
+EFFECTIVE_COMPUTE_TYPE = RUST_COMPUTE_TYPES[0]
 EXPORT_BACKBONE_DTYPE = (
     "int8" if EFFECTIVE_COMPUTE_TYPE.startswith("int8")
     else ("bf16" if "bfloat16" in EFFECTIVE_COMPUTE_TYPE else ("fp16" if "float16" in EFFECTIVE_COMPUTE_TYPE else "fp32"))
@@ -195,7 +195,10 @@ LLM_MODELS = [
 ]
 
 RUN_LLMS    = False  # Reuses cached LLM preds if present; set True to call HF Inference for missing splits
-CALIB_TAU   = 0.90
+# Per-backbone calibrated thresholds (UB-32K logits are sharper: median 0.999 vs 0.985 for MB-8K;
+# override with exact *_calib thresholds from spancall_v5_b1_calibration.ipynb).
+CALIB_TAU_BY_MODEL = {"modernbert": 0.90, "ultrabert": 0.98}
+CALIB_TAU   = 0.90  # fallback default
 BOOTSTRAP_N = 10000
 SEED        = 42
 
@@ -603,6 +606,14 @@ def _load_pred_map(path: Path) -> dict:
     }
 
 
+def _tau_for(sc_slug: str) -> float:
+    low = sc_slug.lower()
+    for key, val in CALIB_TAU_BY_MODEL.items():
+        if key in low:
+            return float(val)
+    return float(CALIB_TAU)
+
+
 ROUTER_SUMMARY = {}
 _ev = ToolCallEvaluator()
 for sp in EVAL_SPLITS:
@@ -613,6 +624,7 @@ for sp in EVAL_SPLITS:
     for sc_slug, sc_path in SPANCALL_PREDS[sp].items():
         if not sc_path.is_file():
             continue
+        sc_tau = _tau_for(sc_slug)
         sc_map = _load_pred_map(sc_path)
         for llm_slug, llm_path in LLM_PREDS[sp].items():
             if not llm_path.is_file():
@@ -625,7 +637,7 @@ for sp in EVAL_SPLITS:
                 for s in samples:
                     p_sc = sc_map.get(s.sample_id) or {"sample_id": s.sample_id, "hit": False, "payload": None, "confidence": 0.0, "latency_ms": 0.0}
                     p_llm = llm_map.get(s.sample_id) or {"sample_id": s.sample_id, "hit": False, "payload": None, "latency_ms": 0.0}
-                    use_local = bool(p_sc.get("hit")) and float(p_sc.get("confidence", 0.0)) >= CALIB_TAU
+                    use_local = bool(p_sc.get("hit")) and float(p_sc.get("confidence", 0.0)) >= sc_tau
                     if mode == "router_schema" and use_local and _is_complex_tool(s, p_sc.get("tool_name")):
                         use_local = False
                     if use_local:
@@ -644,7 +656,7 @@ for sp in EVAL_SPLITS:
                 lats_s = sorted(lats)
                 key = f"{mode}:{sc_slug}+{llm_slug}"
                 ROUTER_SUMMARY[sp][key] = {
-                    "calib_tau": CALIB_TAU,
+                    "calib_tau": sc_tau,
                     "compute_type": EFFECTIVE_COMPUTE_TYPE,
                     "local_coverage_all": n_local / max(len(samples), 1),
                     "exact_F": m.metrics_by_stratum["F"]["exact_payload_match"],
@@ -723,9 +735,10 @@ with tarfile.open(bundle_path, "w:gz") as tar:
     tar.add(MANIFEST_PATH, arcname="v5_manifest.json")
     for sp, p in SUMMARY_FILES.items():
         tar.add(p, arcname=p.name)
-    rs_p = RESULTS_DIR / "router_v5_rust_summary.json"
-    if rs_p.is_file():
-        tar.add(rs_p, arcname=rs_p.name)
+    for extra_name in ("router_v5_rust_summary.json", "rust_latency_comparison.json"):
+        ep = RESULTS_DIR / extra_name
+        if ep.is_file():
+            tar.add(ep, arcname=ep.name)
 print("Saved lightweight Rust v5 eval bundle ->", bundle_path)
 """
     ),
