@@ -317,6 +317,8 @@ def start_rust_server(server_bin: Path, bundle_dir: Path, slug: str, startup_tim
     sock_path = Path(f"/tmp/spancall_{slug}_{os.getpid()}.sock")
     if sock_path.exists():
         sock_path.unlink()
+    log_path = RESULTS_DIR / f"spancall_server_{slug}.log"
+    log_fh = log_path.open("w", encoding="utf-8")
     cmd = [
         str(server_bin),
         "--model-dir", str(bundle_dir),
@@ -326,7 +328,9 @@ def start_rust_server(server_bin: Path, bundle_dir: Path, slug: str, startup_tim
         "--max-batch-size", str(MAX_BATCH_SIZE),
         "--max-batch-wait-ms", str(MAX_BATCH_WAIT_MS),
     ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, text=True)
+    proc._log_path = log_path
+    proc._log_fh = log_fh
     RUST_SERVER_PROCS.append(proc)
     client = RemoteModelClient(unix_socket=str(sock_path), timeout_s=2.0)
     deadline = time.monotonic() + startup_timeout_s
@@ -334,15 +338,32 @@ def start_rust_server(server_bin: Path, bundle_dir: Path, slug: str, startup_tim
     while time.monotonic() < deadline:
         rc = proc.poll()
         if rc is not None:
-            _out, err = proc.communicate(timeout=2.0)
-            raise RuntimeError(f"spancall-server exited early (code {rc}):\\n{err.strip()}")
+            log_fh.flush()
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
+            raise RuntimeError(f"spancall-server exited early (code {rc}):\\n{tail.strip()}")
         try:
             if client.health().get("model_loaded"):
                 return proc, str(sock_path)
         except Exception as exc:
             last_err = exc
         time.sleep(0.2)
-    raise RuntimeError(f"Timed out waiting for spancall-server on {sock_path} (last error: {last_err})")
+    log_fh.flush()
+    tail = log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
+    raise RuntimeError(f"Timed out waiting for spancall-server on {sock_path} (last error: {last_err})\\n--- server log ---\\n{tail.strip()}")
+
+
+def _print_server_log_tail(proc, max_chars: int = 4000) -> None:
+    log_path = getattr(proc, "_log_path", None)
+    log_fh = getattr(proc, "_log_fh", None)
+    if log_fh is not None:
+        try:
+            log_fh.flush()
+        except Exception:
+            pass
+    if log_path is not None and Path(log_path).is_file():
+        tail = Path(log_path).read_text(encoding="utf-8", errors="replace")[-max_chars:].strip()
+        if tail:
+            print(f"--- spancall-server log tail ({log_path}) ---\\n{tail}")
 
 
 def stop_server_proc(proc, sock_path: str) -> None:
@@ -353,6 +374,12 @@ def stop_server_proc(proc, sock_path: str) -> None:
     except Exception:
         try:
             proc.kill()
+        except Exception:
+            pass
+    log_fh = getattr(proc, "_log_fh", None)
+    if log_fh is not None:
+        try:
+            log_fh.close()
         except Exception:
             pass
     if proc in RUST_SERVER_PROCS:
@@ -410,8 +437,8 @@ if RUN_DECIDEBENCH:
 
         proc, sock_path = start_rust_server(RUST_SERVER_BIN, bundle_dir, f"{slug}_db")
         try:
-            # Warmup
-            _res = RemoteResolver(unix_socket=sock_path)
+            # Warmup (generous timeout for cold CUDA NVRTC / PTX->SASS JIT)
+            _res = RemoteResolver(unix_socket=sock_path, timeout_s=120.0)
             _ = _res.try_resolve_candidates([_WARMUP_TOOL], "Can you check order #W1001?")
 
             env_db = dict(os.environ)
@@ -451,26 +478,32 @@ RUN_BFCL_LLMS = True
 BFCL_LLM_WORKERS = 8
 # Per-backbone calibrated thresholds (UB-32K logits are sharper: median 0.999 vs 0.985 for MB-8K).
 # Auto-loads *_calib optimal accuracy thresholds from spancall_v5_b1_calibration.ipynb if present.
-CALIB_TAU_OBJECTIVE = "tau_acc_opt"  # "tau_acc_opt" | "tau_youden_opt" | "aw_le_10pct" | "aw_le_15pct"
-CALIB_TAU_BY_MODEL = {"modernbert": 0.90, "ultrabert": 0.98}
-CALIB_TAU = 0.90
-for _cp in (
-    Path(PROJECT_ROOT) / "results" / f"b1_calibration_{CHECKPOINT_SET}" / "calib_params.json",
-    Path(PROJECT_ROOT) / "results" / "b1_calibration_v5_continual" / "calib_params.json",
-    Path(PROJECT_ROOT) / "results" / "b1_calibration_v5_base" / "calib_params.json",
-):
-    if _cp.is_file():
-        _cjson = json.loads(_cp.read_text(encoding="utf-8"))
-        for _key, _slug in (("modernbert", "mb_8k"), ("ultrabert", "ub_32k")):
-            _entry = _cjson.get(_slug, {})
-            if CALIB_TAU_OBJECTIVE in _entry:
-                CALIB_TAU_BY_MODEL[_key] = float(_entry[CALIB_TAU_OBJECTIVE])
-            elif CALIB_TAU_OBJECTIVE in _entry.get("tau_by_aw_cap", {}):
-                CALIB_TAU_BY_MODEL[_key] = float(_entry["tau_by_aw_cap"][CALIB_TAU_OBJECTIVE])
-        print(f"Loaded {CALIB_TAU_OBJECTIVE} from {_cp}:", CALIB_TAU_BY_MODEL)
-        break
+CALIB_TAU_OBJECTIVE = "tau_acc_opt"  # "tau_acc_opt" | "tau_youden_opt" | "tau_router_est_opt" | "aw_le_10pct" | "aw_le_15pct"
+CALIB_TAU_BY_MODEL = (
+    {"modernbert": 0.92, "ultrabert": 0.97}
+    if CHECKPOINT_SET == "v5_continual"
+    else {"modernbert": 0.94, "ultrabert": 0.997}
+)
+CALIB_TAU = CALIB_TAU_BY_MODEL["modernbert"]
+_cp = Path(PROJECT_ROOT) / "results" / f"b1_calibration_{CHECKPOINT_SET}" / "calib_params.json"
+_cp_all = Path(PROJECT_ROOT) / "results" / "b1_calibration_all" / "calib_params_all.json"
+_cjson = None
+if _cp.is_file():
+    _cjson = json.loads(_cp.read_text(encoding="utf-8"))
+    _cp_src = _cp
+elif _cp_all.is_file():
+    _cjson = json.loads(_cp_all.read_text(encoding="utf-8")).get(CHECKPOINT_SET)
+    _cp_src = _cp_all
+if _cjson:
+    for _key, _slug in (("modernbert", "mb_8k"), ("ultrabert", "ub_32k")):
+        _entry = _cjson.get(_slug, {})
+        if CALIB_TAU_OBJECTIVE in _entry:
+            CALIB_TAU_BY_MODEL[_key] = float(_entry[CALIB_TAU_OBJECTIVE])
+        elif CALIB_TAU_OBJECTIVE in _entry.get("tau_by_aw_cap", {}):
+            CALIB_TAU_BY_MODEL[_key] = float(_entry["tau_by_aw_cap"][CALIB_TAU_OBJECTIVE])
+    print(f"Loaded {CHECKPOINT_SET} {CALIB_TAU_OBJECTIVE} from {_cp_src}:", CALIB_TAU_BY_MODEL)
 else:
-    print(f"Using fallback CALIB_TAU_BY_MODEL ({CALIB_TAU_OBJECTIVE} file not found):", CALIB_TAU_BY_MODEL)
+    print(f"WARNING: {_cp} not found; using fallback CALIB_TAU_BY_MODEL (run spancall_v5_b1_calibration.ipynb):", CALIB_TAU_BY_MODEL)
 
 if RUN_BFCL_V3:
     bfcl_out = RESULTS_DIR / "bfcl_v3"
@@ -503,6 +536,7 @@ if RUN_BFCL_V3:
         try:
             resolver = RemoteResolver(
                 unix_socket=sock_path,
+                timeout_s=120.0,
                 resolve_mode=str((rc_dict or {}).get("resolve_mode", "two_step")),
                 min_joint_margin=(rc_dict or {}).get("min_joint_margin"),
                 collapse_guard=bool((rc_dict or {}).get("collapse_guard", True)),
@@ -561,9 +595,18 @@ if RUN_BFCL_V3:
 
             for cat, samples in bfcl_categories.items():
                 cache_path = bfcl_out / f"preds_{lslug}_{cat}.jsonl"
-                if not cache_path.is_file() and (EXISTING_BFCL_LLM_DIR / f"preds_{lslug}_{cat}.jsonl").is_file():
-                    shutil.copy2(EXISTING_BFCL_LLM_DIR / f"preds_{lslug}_{cat}.jsonl", cache_path)
-                    print(f"[BFCL v3] copied cached LLM preds -> {cache_path.name}")
+                if not cache_path.is_file():
+                    _ext_cache_dirs = [EXISTING_BFCL_LLM_DIR] + sorted(
+                        (d / "bfcl_v3" for d in (Path(PROJECT_ROOT) / "results").glob("*external_eval") if (d / "bfcl_v3").is_dir()),
+                        key=lambda d: d.stat().st_mtime,
+                        reverse=True,
+                    )
+                    for _cdir in _ext_cache_dirs:
+                        _cand = _cdir / f"preds_{lslug}_{cat}.jsonl"
+                        if _cand.is_file() and _cand.resolve() != cache_path.resolve():
+                            shutil.copy2(_cand, cache_path)
+                            print(f"[BFCL v3] copied cached LLM preds from {_cand} -> {cache_path.name}")
+                            break
 
                 cached = {}
                 if cache_path.is_file():
@@ -697,7 +740,7 @@ if RUN_TAU2_BENCH:
             bundle_dir, _rc = CANDLE_BUNDLES[slug]
             proc, sock_path = start_rust_server(RUST_SERVER_BIN, bundle_dir, f"{slug}_tau2")
             try:
-                _ = RemoteResolver(unix_socket=sock_path).try_resolve_candidates([_WARMUP_TOOL], "Check order #W1001")
+                _ = RemoteResolver(unix_socket=sock_path, timeout_s=120.0).try_resolve_candidates([_WARMUP_TOOL], "Check order #W1001")
                 for run_idx in range(TAU2_RUNS):
                     run_out = tau_dir / f"{slug}_{TAU2_SUITE}_run{run_idx}"
                     env = dict(os.environ)

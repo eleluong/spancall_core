@@ -89,9 +89,10 @@ subprocess.check_call([
     "transformers>=4.48", "datasets", "huggingface_hub", "tqdm", "pyyaml",
 ])
 
-BACKBONE_KEY = "modernbert_8k"  # "modernbert_8k" or "ultrabert_32k"
-SEEDS        = [42, 1337, 2025]
-CALIB_TAU    = 0.90
+BACKBONE_KEY       = "modernbert_8k"  # "modernbert_8k" or "ultrabert_32k"
+SEEDS              = [42, 1337, 2025]
+CALIB_TAU_BY_MODEL = {"modernbert": 0.94, "ultrabert": 0.997}  # *_calib macro tau_acc_opt from b1_calibration_v5_base
+CALIB_TAU          = CALIB_TAU_BY_MODEL["modernbert"] if "modernbert" in BACKBONE_KEY else CALIB_TAU_BY_MODEL["ultrabert"]
 EVAL_SPLITS  = ["hermes_eval", "hermes_test_ood_schema", "xlam_eval", "xlam_test_ood_schema"]
 
 OUT_DIR          = Path(PROJECT_ROOT) / "results" / f"b3_multiseed_{BACKBONE_KEY}"

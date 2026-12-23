@@ -62,20 +62,20 @@ _REPLACEMENTS = [
         'RESULTS_DIR       = Path(PROJECT_ROOT) / "results" / "v5_continual_eval"',
     ),
     (
-        '    Path(PROJECT_ROOT) / "results" / "b1_calibration_v5_base" / "calib_params.json",\n    Path(PROJECT_ROOT) / "results" / "b1_calibration_v5_continual" / "calib_params.json",',
-        '    Path(PROJECT_ROOT) / "results" / "b1_calibration_v5_continual" / "calib_params.json",\n    Path(PROJECT_ROOT) / "results" / "b1_calibration_v5_base" / "calib_params.json",',
+        'CALIB_TAU_BY_MODEL  = {"modernbert": 0.94, "ultrabert": 0.997}',
+        'CALIB_TAU_BY_MODEL  = {"modernbert": 0.92, "ultrabert": 0.97}',
+    ),
+    (
+        'CALIB_TAU           = 0.94    # Fallback default (never tuned on test)',
+        'CALIB_TAU           = 0.92    # Fallback default (never tuned on test)',
+    ),
+    (
+        '_CALIB_SET          = "v5_base"',
+        '_CALIB_SET          = "v5_continual"',
     ),
     (
         'bundle_path = RESULTS_DIR / "v5_eval_pull.tar.gz"',
         'bundle_path = RESULTS_DIR / "v5_continual_eval_pull.tar.gz"',
-    ),
-    (
-        '    for sp, p in SUMMARY_FILES.items():\n        tar.add(p, arcname=p.name)',
-        '    for sp, p in SUMMARY_FILES.items():\n        tar.add(p, arcname=p.name)\n    router_json = RESULTS_DIR / "router_v5_summary.json"\n    if router_json.is_file():\n        tar.add(router_json, arcname=router_json.name)',
-    ),
-    (
-        'RUN_LLMS          = False   # Flip True when HF_TOKEN API budget is configured',
-        'RUN_LLMS          = True    # Run matched HF Inference LLM baselines for Router & Router+Schema',
     ),
     (
         "## 1. Configure v5 Checkpoints, LLM Baselines & Splits",

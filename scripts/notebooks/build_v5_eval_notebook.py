@@ -132,30 +132,35 @@ LLM_MODELS = [
     {"slug": "gptoss_120b_r", "model": "openai/gpt-oss-120b",       "reasoning": True,  "enabled": True},
 ]
 
-RUN_LLMS          = False   # Flip True when HF_TOKEN API budget is configured
+RUN_LLMS          = True    # Reuses cached LLM preds if present; runs live HF Inference for missing splits
 RUN_DECIDEBENCH   = False   # Optional DecideBench v2 zero-shot OOD evaluation
 # Per-backbone calibrated thresholds (UB-32K logits are sharper: median 0.999 vs 0.985 for MB-8K).
 # Auto-loads *_calib optimal accuracy thresholds from spancall_v5_b1_calibration.ipynb if present.
-CALIB_TAU_OBJECTIVE = "tau_acc_opt"  # "tau_acc_opt" | "tau_youden_opt" | "aw_le_10pct" | "aw_le_15pct"
-CALIB_TAU_BY_MODEL  = {"modernbert": 0.90, "ultrabert": 0.98}
-CALIB_TAU           = 0.90    # Fallback default (never tuned on test)
-for _cp in (
-    Path(PROJECT_ROOT) / "results" / "b1_calibration_v5_base" / "calib_params.json",
-    Path(PROJECT_ROOT) / "results" / "b1_calibration_v5_continual" / "calib_params.json",
-):
-    if _cp.is_file():
-        import json as _json
-        _cjson = _json.loads(_cp.read_text(encoding="utf-8"))
-        for _key, _slug in (("modernbert", "mb_8k"), ("ultrabert", "ub_32k")):
-            _entry = _cjson.get(_slug, {})
-            if CALIB_TAU_OBJECTIVE in _entry:
-                CALIB_TAU_BY_MODEL[_key] = float(_entry[CALIB_TAU_OBJECTIVE])
-            elif CALIB_TAU_OBJECTIVE in _entry.get("tau_by_aw_cap", {}):
-                CALIB_TAU_BY_MODEL[_key] = float(_entry["tau_by_aw_cap"][CALIB_TAU_OBJECTIVE])
-        print(f"Loaded {CALIB_TAU_OBJECTIVE} from {_cp}:", CALIB_TAU_BY_MODEL)
-        break
+CALIB_TAU_OBJECTIVE = "tau_acc_opt"  # "tau_acc_opt" | "tau_youden_opt" | "tau_router_est_opt" | "aw_le_10pct" | "aw_le_15pct"
+CALIB_TAU_BY_MODEL  = {"modernbert": 0.94, "ultrabert": 0.997}
+CALIB_TAU           = 0.94    # Fallback default (never tuned on test)
+_CALIB_SET          = "v5_base"
+_cp = Path(PROJECT_ROOT) / "results" / f"b1_calibration_{_CALIB_SET}" / "calib_params.json"
+_cp_all = Path(PROJECT_ROOT) / "results" / "b1_calibration_all" / "calib_params_all.json"
+_cjson = None
+if _cp.is_file():
+    import json as _json
+    _cjson = _json.loads(_cp.read_text(encoding="utf-8"))
+    _cp_src = _cp
+elif _cp_all.is_file():
+    import json as _json
+    _cjson = _json.loads(_cp_all.read_text(encoding="utf-8")).get(_CALIB_SET)
+    _cp_src = _cp_all
+if _cjson:
+    for _key, _slug in (("modernbert", "mb_8k"), ("ultrabert", "ub_32k")):
+        _entry = _cjson.get(_slug, {})
+        if CALIB_TAU_OBJECTIVE in _entry:
+            CALIB_TAU_BY_MODEL[_key] = float(_entry[CALIB_TAU_OBJECTIVE])
+        elif CALIB_TAU_OBJECTIVE in _entry.get("tau_by_aw_cap", {}):
+            CALIB_TAU_BY_MODEL[_key] = float(_entry["tau_by_aw_cap"][CALIB_TAU_OBJECTIVE])
+    print(f"Loaded {_CALIB_SET} {CALIB_TAU_OBJECTIVE} from {_cp_src}:", CALIB_TAU_BY_MODEL)
 else:
-    print(f"Using fallback CALIB_TAU_BY_MODEL ({CALIB_TAU_OBJECTIVE} file not found):", CALIB_TAU_BY_MODEL)
+    print(f"WARNING: {_cp} not found; using fallback CALIB_TAU_BY_MODEL (run spancall_v5_b1_calibration.ipynb):", CALIB_TAU_BY_MODEL)
 BOOTSTRAP_N       = 10000
 SEED              = 42
 EVAL_DATA_DIR     = Path(PROJECT_ROOT) / "data" / "eval_v5_hf"
@@ -283,59 +288,108 @@ import json
 from getpass import getpass
 
 LLM_PREDS = {sp: {} for sp in EVAL_SPLITS}
+EXISTING_LLM_DIRS = [
+    Path(PROJECT_ROOT) / "results" / "v5_eval",
+    Path(PROJECT_ROOT) / "results" / "v5_continual_eval",
+]
+
+
+def _find_cached_llm_pred(lslug: str, sp: str) -> Path | None:
+    expected_n = len(v5_eval_ds[sp])
+    results_root = Path(PROJECT_ROOT) / "results"
+    dynamic_dirs = sorted(
+        (d for d in results_root.glob("*eval") if d.is_dir() and "external" not in d.name),
+        key=lambda d: d.stat().st_mtime,
+        reverse=True,
+    ) if results_root.is_dir() else []
+    seen = set()
+    for base in [RESULTS_DIR, *EXISTING_LLM_DIRS, *dynamic_dirs]:
+        bkey = str(base.resolve()) if base.exists() else str(base)
+        if bkey in seen:
+            continue
+        seen.add(bkey)
+        for cand in [
+            base / "llm" / lslug / f"{sp}_preds.jsonl",
+            base / f"llm_{lslug}" / f"{sp}.jsonl",
+            base / lslug / f"{sp}.jsonl",
+            base / f"{sp}__{lslug}.jsonl",
+        ]:
+            if cand.is_file():
+                n_rows = sum(1 for ln in cand.open(encoding="utf-8") if ln.strip())
+                if n_rows == expected_n:
+                    return cand
+    return None
+
+
+for lcfg in LLM_MODELS:
+    if not lcfg["enabled"]:
+        continue
+    lslug = lcfg["slug"]
+    for sp in EVAL_SPLITS:
+        found = _find_cached_llm_pred(lslug, sp)
+        if found is not None:
+            LLM_PREDS[sp][lslug] = found
+            print(f"  [cached LLM] {lslug} | {sp:<22} -> {found}")
 
 if RUN_LLMS:
-    HF_INFERENCE_TOKEN = os.environ.get("HF_INFERENCE_TOKEN", "").strip()
-    if not HF_INFERENCE_TOKEN:
-        HF_INFERENCE_TOKEN = getpass(
-            "Hugging Face Inference token (HF_INFERENCE_TOKEN): "
-        ).strip()
+    missing_any = any(
+        lslug not in LLM_PREDS[sp]
+        for lcfg in LLM_MODELS if lcfg["enabled"]
+        for lslug in [lcfg["slug"]]
+        for sp in EVAL_SPLITS
+    )
+    if missing_any:
+        HF_INFERENCE_TOKEN = os.environ.get("HF_INFERENCE_TOKEN", "").strip()
+        if not HF_INFERENCE_TOKEN:
+            HF_INFERENCE_TOKEN = getpass(
+                "Hugging Face Inference token (HF_INFERENCE_TOKEN): "
+            ).strip()
 
-    if not HF_INFERENCE_TOKEN:
-        print("HF_INFERENCE_TOKEN not provided; skipping live LLM API calls.")
-    else:
-        os.environ["HF_INFERENCE_TOKEN"] = HF_INFERENCE_TOKEN
+        if not HF_INFERENCE_TOKEN:
+            print("HF_INFERENCE_TOKEN not provided; skipping live LLM API calls for missing splits.")
+        else:
+            os.environ["HF_INFERENCE_TOKEN"] = HF_INFERENCE_TOKEN
 
-        # Write manifest.json in the format expected by eval_llm_local.py / verify_eval_manifest()
-        manifest_splits = {}
-        for sp in EVAL_SPLITS:
-            sp_file = EVAL_DATA_DIR / f"{sp}.jsonl"
-            assert sp_file.is_file(), f"Missing materialized split: {sp_file}"
-            manifest_splits[sp] = {
-                "filename": sp_file.name,
-                "sha256": hashlib.sha256(sp_file.read_bytes()).hexdigest(),
-            }
-        (EVAL_DATA_DIR / "manifest.json").write_text(
-            json.dumps({"version": "v5", "splits": manifest_splits}, indent=2) + "\\n",
-            encoding="utf-8",
-        )
-
-        for lcfg in LLM_MODELS:
-            if not lcfg["enabled"]:
-                continue
-            lslug = lcfg["slug"]
-            cmd = [
-                sys.executable, "scripts/eval/eval_llm_local.py",
-                "--eval-dir", str(EVAL_DATA_DIR),
-                "--results-dir", str(RESULTS_DIR),
-                "--splits", *EVAL_SPLITS,
-                "--model", lcfg["model"],
-                "--slug", lslug,
-                "--base-url", LLM_BASE_URL,
-                "--api-key-env", "HF_INFERENCE_TOKEN",
-            ]
-            if not lcfg["reasoning"]:
-                cmd.extend(["--reasoning-effort", "none"])
-            env = dict(os.environ)
-            env["HF_INFERENCE_TOKEN"] = HF_INFERENCE_TOKEN
-            subprocess.check_call(cmd, env=env)
+            # Write manifest.json in the format expected by eval_llm_local.py / verify_eval_manifest()
+            manifest_splits = {}
             for sp in EVAL_SPLITS:
-                candidates = [
-                    RESULTS_DIR / "llm" / lslug / f"{sp}_preds.jsonl",
-                    RESULTS_DIR / f"llm_{lslug}" / f"{sp}.jsonl",
-                    RESULTS_DIR / lslug / f"{sp}.jsonl",
+                sp_file = EVAL_DATA_DIR / f"{sp}.jsonl"
+                assert sp_file.is_file(), f"Missing materialized split: {sp_file}"
+                manifest_splits[sp] = {
+                    "filename": sp_file.name,
+                    "sha256": hashlib.sha256(sp_file.read_bytes()).hexdigest(),
+                }
+            (EVAL_DATA_DIR / "manifest.json").write_text(
+                json.dumps({"version": "v5", "splits": manifest_splits}, indent=2) + "\\n",
+                encoding="utf-8",
+            )
+
+            for lcfg in LLM_MODELS:
+                if not lcfg["enabled"]:
+                    continue
+                lslug = lcfg["slug"]
+                missing_sp = [sp for sp in EVAL_SPLITS if lslug not in LLM_PREDS[sp]]
+                if not missing_sp:
+                    continue
+                cmd = [
+                    sys.executable, "scripts/eval/eval_llm_local.py",
+                    "--eval-dir", str(EVAL_DATA_DIR),
+                    "--results-dir", str(RESULTS_DIR),
+                    "--splits", *missing_sp,
+                    "--model", lcfg["model"],
+                    "--slug", lslug,
+                    "--base-url", LLM_BASE_URL,
+                    "--api-key-env", "HF_INFERENCE_TOKEN",
                 ]
-                LLM_PREDS[sp][lslug] = next((p for p in candidates if p.is_file()), candidates[0])
+                if not lcfg["reasoning"]:
+                    cmd.extend(["--reasoning-effort", "none"])
+                env = dict(os.environ)
+                env["HF_INFERENCE_TOKEN"] = HF_INFERENCE_TOKEN
+                subprocess.check_call(cmd, env=env)
+                for sp in missing_sp:
+                    found = _find_cached_llm_pred(lslug, sp)
+                    if found is not None:
+                        LLM_PREDS[sp][lslug] = found
 else:
     print("RUN_LLMS=False; skipping live LLM API calls (set RUN_LLMS=True to run matched LLM baselines).")
 """
@@ -476,6 +530,9 @@ with tarfile.open(bundle_path, "w:gz") as tar:
     tar.add(MANIFEST_PATH, arcname="v5_manifest.json")
     for sp, p in SUMMARY_FILES.items():
         tar.add(p, arcname=p.name)
+    router_json = RESULTS_DIR / "router_v5_summary.json"
+    if router_json.is_file():
+        tar.add(router_json, arcname=router_json.name)
 print("Saved lightweight v5 eval bundle ->", bundle_path)
 """
     ),

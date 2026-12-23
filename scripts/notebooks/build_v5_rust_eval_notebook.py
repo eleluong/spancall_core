@@ -14,7 +14,7 @@ Features:
   ``CHECKPOINT_SET``.
 - Reuses cached LLM predictions when available (zero extra API cost) or runs
   live ``eval_llm_local.py`` baselines when ``RUN_LLMS=True``.
-- Computes ``Router`` & ``Router+Schema`` with ``calib``-frozen per-backbone ``tau`` (MB-8K 0.90, UB-32K 0.98),
+- Computes ``Router`` & ``Router+Schema`` with ``calib``-frozen per-backbone ``tau`` (MB-8K 0.92, UB-32K 0.97),
   p50/p95/mean latency, ``export_v5_results.py`` (10k cluster-paired bootstrap
   95% CIs + two-sided p-values), and ``verify_paper_claims.py``.
 
@@ -62,7 +62,7 @@ CELLS: List[Dict[str, Any]] = [
 Canonical **SpanCall v5** core evaluation powered by the **Rust Candle `spancall-server`** engine:
 1. **Zero-Contamination Held-Out Splits (`convoicon/spancall`, `config="v5_eval"`):** Evaluates strictly on `hermes_eval`, `hermes_test_ood_schema`, `xlam_eval`, and `xlam_test_ood_schema` verified against `v5_manifest.json`.
 2. **Quantized Rust Inference:** Runs `spancall-server` with `--compute-type` (`int8_float16` / `int8_bfloat16` / `float16` / `float32`), built-in `SchemaCache` LRU, and Unix domain socket IPC for measured `B=1` wall-clock latency (p50 / p95 / mean).
-3. **Zero-Training Routers (`calib`-Frozen Gate):** Combines Rust SpanCall predictions with cached or live LLM baselines under `Router` and `Router+Schema` (per-backbone `τ`: MB-8K 0.90, UB-32K 0.98).
+3. **Zero-Training Routers (`calib`-Frozen Gate):** Combines Rust SpanCall predictions with cached or live LLM baselines under `Router` and `Router+Schema` (per-backbone `τ`: MB-8K 0.92, UB-32K 0.97).
 4. **Audited Export & Bootstrap CIs:** Runs `export_v5_results.py` (10,000-resample cluster-paired bootstrap 95% CIs + two-sided p-values) and `verify_paper_claims.py`."""
     ),
     _md("## 0. Pull Code, Install Dependencies & Verify Rust Toolchain"),
@@ -194,30 +194,37 @@ LLM_MODELS = [
     {"slug": "gptoss_120b_r", "model": "openai/gpt-oss-120b",       "reasoning": True,  "enabled": True},
 ]
 
-RUN_LLMS    = False  # Reuses cached LLM preds if present; set True to call HF Inference for missing splits
+RUN_LLMS    = True   # Reuses cached LLM preds if present; calls HF Inference only for missing splits
 # Per-backbone calibrated thresholds (UB-32K logits are sharper: median 0.999 vs 0.985 for MB-8K).
 # Auto-loads *_calib optimal accuracy thresholds from spancall_v5_b1_calibration.ipynb if present.
-CALIB_TAU_OBJECTIVE = "tau_acc_opt"  # "tau_acc_opt" | "tau_youden_opt" | "aw_le_10pct" | "aw_le_15pct"
-CALIB_TAU_BY_MODEL = {"modernbert": 0.90, "ultrabert": 0.98}
-CALIB_TAU   = 0.90  # fallback default
-for _cp in (
-    Path(PROJECT_ROOT) / "results" / f"b1_calibration_{CHECKPOINT_SET}" / "calib_params.json",
-    Path(PROJECT_ROOT) / "results" / "b1_calibration_v5_continual" / "calib_params.json",
-    Path(PROJECT_ROOT) / "results" / "b1_calibration_v5_base" / "calib_params.json",
-):
-    if _cp.is_file():
-        import json as _json
-        _cjson = _json.loads(_cp.read_text(encoding="utf-8"))
-        for _key, _slug in (("modernbert", "mb_8k"), ("ultrabert", "ub_32k")):
-            _entry = _cjson.get(_slug, {})
-            if CALIB_TAU_OBJECTIVE in _entry:
-                CALIB_TAU_BY_MODEL[_key] = float(_entry[CALIB_TAU_OBJECTIVE])
-            elif CALIB_TAU_OBJECTIVE in _entry.get("tau_by_aw_cap", {}):
-                CALIB_TAU_BY_MODEL[_key] = float(_entry["tau_by_aw_cap"][CALIB_TAU_OBJECTIVE])
-        print(f"Loaded {CALIB_TAU_OBJECTIVE} from {_cp}:", CALIB_TAU_BY_MODEL)
-        break
+CALIB_TAU_OBJECTIVE = "tau_acc_opt"  # "tau_acc_opt" | "tau_youden_opt" | "tau_router_est_opt" | "aw_le_10pct" | "aw_le_15pct"
+CALIB_TAU_BY_MODEL = (
+    {"modernbert": 0.92, "ultrabert": 0.97}
+    if CHECKPOINT_SET == "v5_continual"
+    else {"modernbert": 0.94, "ultrabert": 0.997}
+)
+CALIB_TAU   = CALIB_TAU_BY_MODEL["modernbert"]  # fallback default
+_cp = Path(PROJECT_ROOT) / "results" / f"b1_calibration_{CHECKPOINT_SET}" / "calib_params.json"
+_cp_all = Path(PROJECT_ROOT) / "results" / "b1_calibration_all" / "calib_params_all.json"
+_cjson = None
+if _cp.is_file():
+    import json as _json
+    _cjson = _json.loads(_cp.read_text(encoding="utf-8"))
+    _cp_src = _cp
+elif _cp_all.is_file():
+    import json as _json
+    _cjson = _json.loads(_cp_all.read_text(encoding="utf-8")).get(CHECKPOINT_SET)
+    _cp_src = _cp_all
+if _cjson:
+    for _key, _slug in (("modernbert", "mb_8k"), ("ultrabert", "ub_32k")):
+        _entry = _cjson.get(_slug, {})
+        if CALIB_TAU_OBJECTIVE in _entry:
+            CALIB_TAU_BY_MODEL[_key] = float(_entry[CALIB_TAU_OBJECTIVE])
+        elif CALIB_TAU_OBJECTIVE in _entry.get("tau_by_aw_cap", {}):
+            CALIB_TAU_BY_MODEL[_key] = float(_entry["tau_by_aw_cap"][CALIB_TAU_OBJECTIVE])
+    print(f"Loaded {CHECKPOINT_SET} {CALIB_TAU_OBJECTIVE} from {_cp_src}:", CALIB_TAU_BY_MODEL)
 else:
-    print(f"Using fallback CALIB_TAU_BY_MODEL ({CALIB_TAU_OBJECTIVE} file not found):", CALIB_TAU_BY_MODEL)
+    print(f"WARNING: {_cp} not found; using fallback CALIB_TAU_BY_MODEL (run spancall_v5_b1_calibration.ipynb):", CALIB_TAU_BY_MODEL)
 BOOTSTRAP_N = 10000
 SEED        = 42
 
@@ -400,6 +407,8 @@ def start_rust_server(server_bin: Path, bundle_dir: Path, slug: str, compute_typ
     sock_path = Path(f"/tmp/spancall_{slug}_{compute_type}_{os.getpid()}.sock")
     if sock_path.exists():
         sock_path.unlink()
+    log_path = RESULTS_DIR / f"spancall_server_{slug}_{compute_type}.log"
+    log_fh = log_path.open("w", encoding="utf-8")
     cmd = [
         str(server_bin),
         "--model-dir", str(bundle_dir),
@@ -409,7 +418,9 @@ def start_rust_server(server_bin: Path, bundle_dir: Path, slug: str, compute_typ
         "--max-batch-size", str(MAX_BATCH_SIZE),
         "--max-batch-wait-ms", str(MAX_BATCH_WAIT_MS),
     ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, text=True)
+    proc._log_path = log_path
+    proc._log_fh = log_fh
     RUST_SERVER_PROCS.append(proc)
     client = RemoteModelClient(unix_socket=str(sock_path), timeout_s=2.0)
     deadline = time.monotonic() + startup_timeout_s
@@ -417,15 +428,32 @@ def start_rust_server(server_bin: Path, bundle_dir: Path, slug: str, compute_typ
     while time.monotonic() < deadline:
         rc = proc.poll()
         if rc is not None:
-            _out, err = proc.communicate(timeout=2.0)
-            raise RuntimeError(f"spancall-server exited early (code {rc}):\\n{err.strip()}")
+            log_fh.flush()
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
+            raise RuntimeError(f"spancall-server exited early (code {rc}):\\n{tail.strip()}")
         try:
             if client.health().get("model_loaded"):
                 return proc, str(sock_path)
         except Exception as exc:
             last_err = exc
         time.sleep(0.2)
-    raise RuntimeError(f"Timed out waiting for spancall-server on {sock_path} (last error: {last_err})")
+    log_fh.flush()
+    tail = log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
+    raise RuntimeError(f"Timed out waiting for spancall-server on {sock_path} (last error: {last_err})\\n--- server log ---\\n{tail.strip()}")
+
+
+def _print_server_log_tail(proc, max_chars: int = 4000) -> None:
+    log_path = getattr(proc, "_log_path", None)
+    log_fh = getattr(proc, "_log_fh", None)
+    if log_fh is not None:
+        try:
+            log_fh.flush()
+        except Exception:
+            pass
+    if log_path is not None and Path(log_path).is_file():
+        tail = Path(log_path).read_text(encoding="utf-8", errors="replace")[-max_chars:].strip()
+        if tail:
+            print(f"--- spancall-server log tail ({log_path}) ---\\n{tail}")
 
 
 def stop_server_proc(proc, sock_path: str) -> None:
@@ -436,6 +464,12 @@ def stop_server_proc(proc, sock_path: str) -> None:
     except Exception:
         try:
             proc.kill()
+        except Exception:
+            pass
+    log_fh = getattr(proc, "_log_fh", None)
+    if log_fh is not None:
+        try:
+            log_fh.close()
         except Exception:
             pass
     if proc in RUST_SERVER_PROCS:
@@ -480,8 +514,11 @@ for ct in RUST_COMPUTE_TYPES:
 
         proc, sock_path = start_rust_server(RUST_SERVER_BIN, bundle_dir, f"{slug}_core", compute_type=ct)
         try:
+            # First request on a cold GPU triggers CUDA NVRTC / PTX->SASS JIT compilation (>10s);
+            # use a generous 120s socket timeout so warmup never spuriously times out.
             resolver = RemoteResolver(
                 unix_socket=sock_path,
+                timeout_s=120.0,
                 resolve_mode=str((rc_dict or {}).get("resolve_mode", "two_step")),
                 min_joint_margin=(rc_dict or {}).get("min_joint_margin"),
                 collapse_guard=bool((rc_dict or {}).get("collapse_guard", True)),
@@ -525,6 +562,9 @@ for ct in RUST_COMPUTE_TYPES:
                 }
                 st = LATENCY_STATS[f"{run_slug}:{sp}"]
                 print(f"  [Rust {ct:<12} | {slug} | {sp:<22}] p50={st['p50_ms']:.1f}ms p95={st['p95_ms']:.1f}ms mean={st['mean_ms']:.1f}ms kv_hit={st['kv_cache_hit_rate']*100:.1f}%")
+        except Exception:
+            _print_server_log_tail(proc)
+            raise
         finally:
             stop_server_proc(proc, sock_path)
 
@@ -539,7 +579,19 @@ LLM_PREDS = {sp: {} for sp in EVAL_SPLITS}
 
 
 def _find_cached_llm_pred(lslug: str, sp: str) -> Path | None:
-    for base in [RESULTS_DIR, *EXISTING_LLM_DIRS]:
+    expected_n = len(v5_eval_ds[sp])
+    results_root = Path(PROJECT_ROOT) / "results"
+    dynamic_dirs = sorted(
+        (d for d in results_root.glob("*eval") if d.is_dir() and "external" not in d.name),
+        key=lambda d: d.stat().st_mtime,
+        reverse=True,
+    ) if results_root.is_dir() else []
+    seen = set()
+    for base in [RESULTS_DIR, *EXISTING_LLM_DIRS, *dynamic_dirs]:
+        bkey = str(base.resolve()) if base.exists() else str(base)
+        if bkey in seen:
+            continue
+        seen.add(bkey)
         for cand in [
             base / "llm" / lslug / f"{sp}_preds.jsonl",
             base / f"llm_{lslug}" / f"{sp}.jsonl",
@@ -547,7 +599,9 @@ def _find_cached_llm_pred(lslug: str, sp: str) -> Path | None:
             base / f"{sp}__{lslug}.jsonl",
         ]:
             if cand.is_file():
-                return cand
+                n_rows = sum(1 for ln in cand.open(encoding="utf-8") if ln.strip())
+                if n_rows == expected_n:
+                    return cand
     return None
 
 

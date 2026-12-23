@@ -63,8 +63,16 @@ _REPLACEMENTS = [
         'RESULTS_DIR = Path(PROJECT_ROOT) / "results" / "v5_continual_external_eval"',
     ),
     (
-        '    Path(PROJECT_ROOT) / "results" / "b1_calibration_v5_base" / "calib_params.json",\n    Path(PROJECT_ROOT) / "results" / "b1_calibration_v5_continual" / "calib_params.json",',
-        '    Path(PROJECT_ROOT) / "results" / "b1_calibration_v5_continual" / "calib_params.json",\n    Path(PROJECT_ROOT) / "results" / "b1_calibration_v5_base" / "calib_params.json",',
+        'CALIB_TAU_BY_MODEL = {"modernbert": 0.94, "ultrabert": 0.997}',
+        'CALIB_TAU_BY_MODEL = {"modernbert": 0.92, "ultrabert": 0.97}',
+    ),
+    (
+        'CALIB_TAU = 0.94  # Fallback default (same as spancall_v5_eval.ipynb)',
+        'CALIB_TAU = 0.92  # Fallback default (same as spancall_v5_eval.ipynb)',
+    ),
+    (
+        '_CALIB_SET = "v5_base"',
+        '_CALIB_SET = "v5_continual"',
     ),
     (
         'bundle_path = RESULTS_DIR / "v5_external_eval_pull.tar.gz"',

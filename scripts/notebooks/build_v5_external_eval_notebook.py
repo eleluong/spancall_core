@@ -275,6 +275,7 @@ if RUN_BFCL_V3:
             "stratum_a_wrong_call_rate": m.metrics_by_stratum["A"]["stratum_a_wrong_call_rate"],
             "stratum_a_no_call_rate": m.metrics_by_stratum["A"]["stratum_a_no_call_rate"],
             "measured_b1_p50_ms": sorted(latencies)[len(latencies) // 2] if latencies else 0.0,
+            "measured_b1_mean_ms": (sum(latencies) / len(latencies)) if latencies else 0.0,
         }
         if n_errors:
             out["n_errors"] = n_errors
@@ -329,15 +330,15 @@ if RUN_BFCL_V3:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    # 2) Standalone LLM baselines on the exact same BFCL categories (resumable JSONL cache)
+    # 2) Standalone LLM baselines on the exact same BFCL categories (reuses any cached external_eval LLM preds)
     if RUN_BFCL_LLMS:
-        api_key = os.environ.get("HF_INFERENCE_TOKEN", "").strip()
-        if not api_key:
-            api_key = getpass("HF Inference token (HF_INFERENCE_TOKEN): ").strip()
-        if not api_key:
-            raise RuntimeError("HF_INFERENCE_TOKEN is required to run BFCL LLM baselines.")
-        os.environ["HF_INFERENCE_TOKEN"] = api_key
-        client = OpenAI(base_url=LLM_BASE_URL, api_key=api_key)
+        import shutil
+        _ext_cache_dirs = sorted(
+            (d / "bfcl_v3" for d in (Path(PROJECT_ROOT) / "results").glob("*external_eval") if (d / "bfcl_v3").is_dir()),
+            key=lambda d: d.stat().st_mtime,
+            reverse=True,
+        )
+        client = None
 
         for lcfg in BFCL_LLM_MODELS:
             if not lcfg["enabled"]:
@@ -348,6 +349,13 @@ if RUN_BFCL_V3:
 
             for cat, samples in bfcl_categories.items():
                 cache_path = bfcl_out / f"preds_{slug}_{cat}.jsonl"
+                if not cache_path.is_file():
+                    for _cdir in _ext_cache_dirs:
+                        _cand = _cdir / f"preds_{slug}_{cat}.jsonl"
+                        if _cand.is_file() and _cand.resolve() != cache_path.resolve():
+                            shutil.copy2(_cand, cache_path)
+                            print(f"[BFCL v3] reused cached LLM preds from {_cand} -> {cache_path.name}")
+                            break
                 cached = {}
                 if cache_path.is_file():
                     for line in cache_path.read_text(encoding="utf-8").splitlines():
@@ -359,6 +367,14 @@ if RUN_BFCL_V3:
 
                 todo = [s for s in samples if s.sample_id not in cached]
                 if todo:
+                    if client is None:
+                        api_key = os.environ.get("HF_INFERENCE_TOKEN", "").strip()
+                        if not api_key:
+                            api_key = getpass("HF Inference token (HF_INFERENCE_TOKEN): ").strip()
+                        if not api_key:
+                            raise RuntimeError("HF_INFERENCE_TOKEN is required to run uncached BFCL LLM baselines.")
+                        os.environ["HF_INFERENCE_TOKEN"] = api_key
+                        client = OpenAI(base_url=LLM_BASE_URL, api_key=api_key)
                     def _run_one(s):
                         resp = call_openai_sdk(
                             client,
@@ -393,25 +409,29 @@ else:
     _code(
         """# Per-backbone calibrated thresholds (UB-32K logits are sharper: median 0.999 vs 0.985 for MB-8K).
 # Auto-loads *_calib optimal accuracy thresholds from spancall_v5_b1_calibration.ipynb if present.
-CALIB_TAU_OBJECTIVE = "tau_acc_opt"  # "tau_acc_opt" | "tau_youden_opt" | "aw_le_10pct" | "aw_le_15pct"
-CALIB_TAU_BY_MODEL = {"modernbert": 0.90, "ultrabert": 0.98}
-CALIB_TAU = 0.90  # Fallback default (same as spancall_v5_eval.ipynb)
-for _cp in (
-    Path(PROJECT_ROOT) / "results" / "b1_calibration_v5_base" / "calib_params.json",
-    Path(PROJECT_ROOT) / "results" / "b1_calibration_v5_continual" / "calib_params.json",
-):
-    if _cp.is_file():
-        _cjson = json.loads(_cp.read_text(encoding="utf-8"))
-        for _key, _slug in (("modernbert", "mb_8k"), ("ultrabert", "ub_32k")):
-            _entry = _cjson.get(_slug, {})
-            if CALIB_TAU_OBJECTIVE in _entry:
-                CALIB_TAU_BY_MODEL[_key] = float(_entry[CALIB_TAU_OBJECTIVE])
-            elif CALIB_TAU_OBJECTIVE in _entry.get("tau_by_aw_cap", {}):
-                CALIB_TAU_BY_MODEL[_key] = float(_entry["tau_by_aw_cap"][CALIB_TAU_OBJECTIVE])
-        print(f"Loaded {CALIB_TAU_OBJECTIVE} from {_cp}:", CALIB_TAU_BY_MODEL)
-        break
+CALIB_TAU_OBJECTIVE = "tau_acc_opt"  # "tau_acc_opt" | "tau_youden_opt" | "tau_router_est_opt" | "aw_le_10pct" | "aw_le_15pct"
+CALIB_TAU_BY_MODEL = {"modernbert": 0.94, "ultrabert": 0.997}
+CALIB_TAU = 0.94  # Fallback default (same as spancall_v5_eval.ipynb)
+_CALIB_SET = "v5_base"
+_cp = Path(PROJECT_ROOT) / "results" / f"b1_calibration_{_CALIB_SET}" / "calib_params.json"
+_cp_all = Path(PROJECT_ROOT) / "results" / "b1_calibration_all" / "calib_params_all.json"
+_cjson = None
+if _cp.is_file():
+    _cjson = json.loads(_cp.read_text(encoding="utf-8"))
+    _cp_src = _cp
+elif _cp_all.is_file():
+    _cjson = json.loads(_cp_all.read_text(encoding="utf-8")).get(_CALIB_SET)
+    _cp_src = _cp_all
+if _cjson:
+    for _key, _slug in (("modernbert", "mb_8k"), ("ultrabert", "ub_32k")):
+        _entry = _cjson.get(_slug, {})
+        if CALIB_TAU_OBJECTIVE in _entry:
+            CALIB_TAU_BY_MODEL[_key] = float(_entry[CALIB_TAU_OBJECTIVE])
+        elif CALIB_TAU_OBJECTIVE in _entry.get("tau_by_aw_cap", {}):
+            CALIB_TAU_BY_MODEL[_key] = float(_entry["tau_by_aw_cap"][CALIB_TAU_OBJECTIVE])
+    print(f"Loaded {_CALIB_SET} {CALIB_TAU_OBJECTIVE} from {_cp_src}:", CALIB_TAU_BY_MODEL)
 else:
-    print(f"Using fallback CALIB_TAU_BY_MODEL ({CALIB_TAU_OBJECTIVE} file not found):", CALIB_TAU_BY_MODEL)
+    print(f"WARNING: {_cp} not found; using fallback CALIB_TAU_BY_MODEL (run spancall_v5_b1_calibration.ipynb):", CALIB_TAU_BY_MODEL)
 
 if RUN_BFCL_V3:
     bfcl_out = RESULTS_DIR / "bfcl_v3"
@@ -482,6 +502,8 @@ if RUN_BFCL_V3:
                             routed.append(p_llm)
                             latencies.append(float(p_sc.get("latency_ms", 0.0)) + float(p_llm.get("latency_ms", 0.0)))
                     m = ev.evaluate(samples, routed)
+                    _p50 = sorted(latencies)[len(latencies) // 2]
+                    _mean = sum(latencies) / max(len(latencies), 1)
                     router_summary[key][cat] = {
                         "n": len(samples),
                         "calib_tau": sc_tau,
@@ -490,10 +512,10 @@ if RUN_BFCL_V3:
                         "exact_payload_match_hit_gated": m.exact_payload_match,
                         "stratum_a_no_call_rate": m.metrics_by_stratum["A"]["stratum_a_no_call_rate"],
                         "stratum_a_wrong_call_rate": m.metrics_by_stratum["A"]["stratum_a_wrong_call_rate"],
-                        "measured_p50_ms": sorted(latencies)[len(latencies) // 2],
-                        "measured_mean_ms": sum(latencies) / max(len(latencies), 1),
+                        "measured_p50_ms": _p50,
+                        "measured_mean_ms": _mean,
                     }
-                    print(f"  [{key:<46} | {cat:<11}] cov={n_local/len(samples):.2f} tool={m.tool_accuracy:.3f} em={m.exact_payload_match:.3f} p50={sorted(latencies)[len(latencies)//2]:.0f}ms")
+                    print(f"  [{key:<46} | {cat:<11}] cov={n_local/len(samples):.2f} tool={m.tool_accuracy:.3f} em={m.exact_payload_match:.3f} mean={_mean:.0f}ms p50={_p50:.0f}ms")
 
     out_path = bfcl_out / "bfcl_v5_router_summary.json"
     out_path.write_text(json.dumps(router_summary, indent=2, sort_keys=True) + "\\n", encoding="utf-8")
