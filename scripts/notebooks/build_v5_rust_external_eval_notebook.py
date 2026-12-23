@@ -803,6 +803,10 @@ bundle_path = RESULTS_DIR / f"{CHECKPOINT_SET}_rust_{EFFECTIVE_COMPUTE_TYPE}_pul
 with tarfile.open(bundle_path, "w:gz") as tar:
     for p in sorted(RESULTS_DIR.rglob("*.json")):
         tar.add(p, arcname=str(p.relative_to(RESULTS_DIR)))
+    bfcl_dir = RESULTS_DIR / "bfcl_v3"
+    if bfcl_dir.is_dir():
+        for p in sorted(bfcl_dir.glob("preds_*.jsonl")):
+            tar.add(p, arcname=str(p.relative_to(RESULTS_DIR)))
 print("Saved Rust external eval bundle ->", bundle_path)
 """
     ),

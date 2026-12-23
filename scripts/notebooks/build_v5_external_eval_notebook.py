@@ -9,10 +9,11 @@ benchmarks under the strict ``docs/spec/v5_spec.md`` §2.3 fairness rules:
    reported as primary headline alongside pure zero-shot ``raw_q_state``
    (``alpha=0.0``), ``examples.jsonl``-tuned router gates, and directly
    measured ``B=1`` latency only (no estimated GPU numbers).
-2. **BFCL v3:** Evaluates both v5 checkpoints with ``hit``-gated tool accuracy
-   (no abstention credit) and reports multi-tool (``multiple``) accuracy
-   separately from single-tool (``simple``) rows, plus standalone encoder vs.
-   LLM accuracy.
+2. **BFCL v3:** Evaluates both v5 checkpoints with official multi-candidate BFCL
+   AST scoring (``spancall.data.sources.bfcl.evaluate_bfcl_predictions``),
+   reporting ``simple_python``, ``multiple``, and Non-Live ``irrelevance``
+   separately across standalone encoders, LLM baselines, and combined
+   ``router`` / ``router_schema``.
 3. **τ²-bench:** Evaluates with locked pre-eval guardrails across configurable
    seeds/runs, reporting multi-run variance and tool-error rates transparently.
 
@@ -62,9 +63,9 @@ Canonical **SpanCall v5** external evaluation notebook (see [`docs/spec/v5_spec.
 1. **DecideBench v2 (`choyiny/decidebench`, 450 items / 225 pairs):**
    - Dev-selected frozen config on `examples.jsonl` (`n=382`, LOO PMI) reported as primary headline alongside pure zero-shot `raw_q_state` (`α=0.0`).
    - Router gates frozen on `examples.jsonl` (never swept on `test.jsonl`); measured `B=1` latency only.
-2. **BFCL v3 (`simple`, `multiple`, `irrelevance`):**
-   - Tool accuracy requires `hit=True` (zero abstention credit).
-   - Multi-tool (`multiple`) accuracy reported separately from single-tool (`simple`) rows, alongside standalone encoder vs. LLM accuracy.
+2. **BFCL v3 (`simple_python`, `multiple`, Non-Live `irrelevance`):**
+   - Scored with official multi-candidate BFCL AST (`spancall.data.sources.bfcl.evaluate_bfcl_predictions`) for direct comparison with the Berkeley Function Calling Leaderboard (`data_non_live.csv`).
+   - Reports `simple_python` (400), `multiple` (200), and Non-Live `irrelevance` (240) separately across standalone encoders, cached LLM baselines, and combined `router` / `router_schema`.
 3. **τ²-bench (`retail` / `airline`):**
    - Pre-locked guardrails, multi-seed variance alongside LLM-only baseline, and explicit tool-error rates."""
     ),
@@ -125,9 +126,9 @@ SPANCALL_MODELS = [
     },
 ]
 
-RUN_DECIDEBENCH = True
-RUN_BFCL_V3     = True
-RUN_TAU2_BENCH  = False   # Requires HF_INFERENCE_TOKEN for live LLM baseline
+RUN_DECIDEBENCH = False   # Already complete; set True to re-run DecideBench v2
+RUN_BFCL_V3     = True    # Official multi-candidate BFCL AST (evaluate_bfcl_predictions)
+RUN_TAU2_BENCH  = False   # Already complete; set True with HF_INFERENCE_TOKEN to re-run τ²-bench
 
 RESULTS_DIR = Path(PROJECT_ROOT) / "results" / "v5_external_eval"
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -219,7 +220,7 @@ else:
     print("RUN_DECIDEBENCH=False; skipping DecideBench v2.")
 """
     ),
-    _md("## 3. BFCL v3 (Fair Multi-Tool vs. Single-Tool Accuracy, Standalone LLMs & Combined Router)"),
+    _md("## 3. BFCL v3 (Official Multi-Candidate AST via `evaluate_bfcl_predictions`, Standalone LLMs & Combined Router)"),
     _code(
         """import concurrent.futures
 import gc
@@ -230,9 +231,8 @@ import torch
 from openai import OpenAI
 from tqdm.auto import tqdm
 
-from spancall.data.sources.bfcl import BFCLLoader
+from spancall.data.sources.bfcl import BFCLLoader, evaluate_bfcl_predictions
 from spancall.eval.llm_parity import call_openai_sdk, llm_pred_row, messages_for, openai_tools
-from spancall.eval.toolcall.evaluator import ToolCallEvaluator
 from spancall.hub import load_resolver
 
 # Configure standalone LLM baselines for BFCL v3 (v5_spec.md §2.3)
@@ -248,7 +248,6 @@ if RUN_BFCL_V3:
     bfcl_out.mkdir(parents=True, exist_ok=True)
     summary_path = bfcl_out / "bfcl_v5_summary.json"
     bfcl_summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else {}
-    ev = ToolCallEvaluator()
 
     # Load BFCL categories separately so single-tool ('simple') never inflates multi-tool ('multiple')
     bfcl_categories = {}
@@ -264,22 +263,14 @@ if RUN_BFCL_V3:
         raise RuntimeError("No BFCL v3 categories could be loaded; check network / HF_TOKEN.")
 
     def _summarize(cat, samples, preds, latencies, n_errors=0):
-        # ToolCallEvaluator enforces hit=True for both tool_accuracy and exact_payload_match
-        m = ev.evaluate(samples, preds)
-        out = {
-            "n": len(samples),
-            "multi_tool_only": cat == "multiple",
-            "tool_accuracy_hit_gated": m.tool_accuracy,
-            "exact_payload_match_hit_gated": m.exact_payload_match,
-            "hit_rate": m.hit_rate,
-            "stratum_a_wrong_call_rate": m.metrics_by_stratum["A"]["stratum_a_wrong_call_rate"],
-            "stratum_a_no_call_rate": m.metrics_by_stratum["A"]["stratum_a_no_call_rate"],
-            "measured_b1_p50_ms": sorted(latencies)[len(latencies) // 2] if latencies else 0.0,
-            "measured_b1_mean_ms": (sum(latencies) / len(latencies)) if latencies else 0.0,
-        }
+        # Official multi-candidate BFCL AST scoring (evaluate_bfcl_predictions)
+        preds_by_id = {str(p["sample_id"]): p for p in preds}
+        ev = evaluate_bfcl_predictions(samples, preds_by_id)
+        ev.pop("per_row", None)
+        ev["multi_tool_only"] = cat == "multiple"
         if n_errors:
-            out["n_errors"] = n_errors
-        return out
+            ev["n_errors"] = n_errors
+        return ev
 
     # 1) SpanCall v5 encoders (resumable per-sample JSONL cache + summary)
     for mcfg in SPANCALL_MODELS:
@@ -289,46 +280,60 @@ if RUN_BFCL_V3:
         bfcl_summary.setdefault(slug, {})
         missing_cats = [
             c for c in bfcl_categories
-            if c not in bfcl_summary[slug] or not (bfcl_out / f"preds_{slug}_{c}.jsonl").is_file()
+            if "accuracy" not in bfcl_summary[slug].get(c, {})
+            or not (bfcl_out / f"preds_{slug}_{c}.jsonl").is_file()
         ]
         if not missing_cats:
             print(f"[BFCL v3] {slug} already complete in {summary_path.name}; skipping.")
             continue
-        resolver = load_resolver(
-            mcfg["source"],
-            device=DEVICE,
-            torch_dtype=TORCH_DTYPE,
-            trust_remote_code=mcfg["trust_remote_code"],
-            token=HF_TOKEN or None,
+        need_infer = [
+            c for c in missing_cats
+            if not (bfcl_out / f"preds_{slug}_{c}.jsonl").is_file()
+        ]
+        resolver = (
+            load_resolver(
+                mcfg["source"],
+                device=DEVICE,
+                torch_dtype=TORCH_DTYPE,
+                trust_remote_code=mcfg["trust_remote_code"],
+                token=HF_TOKEN or None,
+            )
+            if need_infer
+            else None
         )
         for cat in missing_cats:
             samples = bfcl_categories[cat]
-            preds, latencies = [], []
             cache_p = bfcl_out / f"preds_{slug}_{cat}.jsonl"
-            with cache_p.open("w", encoding="utf-8") as fh:
-                for s in tqdm(samples, desc=f"bfcl:{slug}:{cat}"):
-                    t0 = time.perf_counter()
-                    res = resolver.try_resolve_candidates(
-                        s.tools, s.utterance, recent_context=s.recent_context, now=s.current_time_iso
-                    )
-                    wall_ms = (time.perf_counter() - t0) * 1000.0
-                    latencies.append(wall_ms)
-                    row = {
-                        "sample_id": s.sample_id,
-                        "hit": bool(res.hit),
-                        "tool_name": res.tool_name,
-                        "payload": res.payload,
-                        "confidence": float(getattr(res, "confidence", 0.0)),
-                        "latency_ms": wall_ms,
-                    }
-                    preds.append(row)
-                    fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\\n")
+            if cache_p.is_file():
+                preds = [json.loads(l) for l in cache_p.read_text(encoding="utf-8").splitlines() if l.strip()]
+                latencies = [float(p.get("latency_ms", 0.0)) for p in preds]
+            else:
+                preds, latencies = [], []
+                with cache_p.open("w", encoding="utf-8") as fh:
+                    for s in tqdm(samples, desc=f"bfcl:{slug}:{cat}"):
+                        t0 = time.perf_counter()
+                        res = resolver.try_resolve_candidates(
+                            s.tools, s.utterance, recent_context=s.recent_context, now=s.current_time_iso
+                        )
+                        wall_ms = (time.perf_counter() - t0) * 1000.0
+                        latencies.append(wall_ms)
+                        row = {
+                            "sample_id": s.sample_id,
+                            "hit": bool(res.hit),
+                            "tool_name": res.tool_name,
+                            "payload": res.payload,
+                            "confidence": float(getattr(res, "confidence", 0.0)),
+                            "latency_ms": wall_ms,
+                        }
+                        preds.append(row)
+                        fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\\n")
             bfcl_summary[slug][cat] = _summarize(cat, samples, preds, latencies)
             print(f"  [{slug} | {cat:<11}]", bfcl_summary[slug][cat])
-        del resolver
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if resolver is not None:
+            del resolver
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     # 2) Standalone LLM baselines on the exact same BFCL categories (reuses any cached external_eval LLM preds)
     if RUN_BFCL_LLMS:
@@ -435,7 +440,6 @@ else:
 
 if RUN_BFCL_V3:
     bfcl_out = RESULTS_DIR / "bfcl_v3"
-    ev = ToolCallEvaluator()
 
     def _is_complex_tool(sample, tool_name):
         if not tool_name:
@@ -486,7 +490,7 @@ if RUN_BFCL_V3:
                 for cat, samples in bfcl_categories.items():
                     if cat not in sc_cats or cat not in llm_cats:
                         continue
-                    routed, latencies = [], []
+                    routed_by_id = {}
                     n_local = 0
                     for s in samples:
                         p_sc = sc_cats[cat][s.sample_id]
@@ -496,26 +500,21 @@ if RUN_BFCL_V3:
                             use_local = False
                         if use_local:
                             n_local += 1
-                            routed.append(p_sc)
-                            latencies.append(float(p_sc.get("latency_ms", 0.0)))
+                            routed_by_id[s.sample_id] = dict(p_sc)
                         else:
-                            routed.append(p_llm)
-                            latencies.append(float(p_sc.get("latency_ms", 0.0)) + float(p_llm.get("latency_ms", 0.0)))
-                    m = ev.evaluate(samples, routed)
-                    _p50 = sorted(latencies)[len(latencies) // 2]
-                    _mean = sum(latencies) / max(len(latencies), 1)
-                    router_summary[key][cat] = {
-                        "n": len(samples),
-                        "calib_tau": sc_tau,
-                        "local_coverage": n_local / max(len(samples), 1),
-                        "tool_accuracy_hit_gated": m.tool_accuracy,
-                        "exact_payload_match_hit_gated": m.exact_payload_match,
-                        "stratum_a_no_call_rate": m.metrics_by_stratum["A"]["stratum_a_no_call_rate"],
-                        "stratum_a_wrong_call_rate": m.metrics_by_stratum["A"]["stratum_a_wrong_call_rate"],
-                        "measured_p50_ms": _p50,
-                        "measured_mean_ms": _mean,
-                    }
-                    print(f"  [{key:<46} | {cat:<11}] cov={n_local/len(samples):.2f} tool={m.tool_accuracy:.3f} em={m.exact_payload_match:.3f} mean={_mean:.0f}ms p50={_p50:.0f}ms")
+                            merged = dict(p_llm)
+                            merged["latency_ms"] = float(p_sc.get("latency_ms", 0.0)) + float(p_llm.get("latency_ms", 0.0))
+                            routed_by_id[s.sample_id] = merged
+                    ev = evaluate_bfcl_predictions(samples, routed_by_id)
+                    ev.pop("per_row", None)
+                    ev["local_coverage"] = n_local / max(len(samples), 1)
+                    ev["calib_tau"] = sc_tau
+                    router_summary[key][cat] = ev
+                    print(
+                        f"  [{key:<46} | {cat:<11}] cov={ev['local_coverage']*100:.1f}% "
+                        f"AST={ev['accuracy']*100:.1f}% tool={ev['tool_accuracy']*100:.1f}% "
+                        f"mean={ev['mean_latency_ms']:.0f}ms p50={ev['p50_latency_ms']:.0f}ms"
+                    )
 
     out_path = bfcl_out / "bfcl_v5_router_summary.json"
     out_path.write_text(json.dumps(router_summary, indent=2, sort_keys=True) + "\\n", encoding="utf-8")
@@ -624,6 +623,10 @@ bundle_path = RESULTS_DIR / "v5_external_eval_pull.tar.gz"
 with tarfile.open(bundle_path, "w:gz") as tar:
     for p in sorted(RESULTS_DIR.rglob("*.json")):
         tar.add(p, arcname=str(p.relative_to(RESULTS_DIR)))
+    bfcl_dir = RESULTS_DIR / "bfcl_v3"
+    if bfcl_dir.is_dir():
+        for p in sorted(bfcl_dir.glob("preds_*.jsonl")):
+            tar.add(p, arcname=str(p.relative_to(RESULTS_DIR)))
 print("Saved external eval bundle ->", bundle_path)
 """
     ),
