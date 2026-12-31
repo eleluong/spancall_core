@@ -125,7 +125,7 @@ RUN_ARM = "R6_synth_5k"
 
 # Offline synthetic source: pull pre-generated pool from HF Hub (zero API calls in Colab!)
 SYNTH_HF_REPO = "convoicon/spancall-v6-synthetic"
-SYNTH_HF_SUBDIR = "v6_synthetic_30pct"
+SYNTH_HF_SUBDIR = "v6_synthetic_50pct"
 SYNTH_MODE = "pilot"   # Used only if SYNTH_HF_REPO is disabled and generating live
 SYNTH_DRY_RUN = False  # Set True for zero-API local smoke test
 SEEDS = [42]           # Promote with [42, 1337, 2025]
