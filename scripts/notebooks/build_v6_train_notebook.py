@@ -123,8 +123,10 @@ BACKBONE_PRESET = "modernbert_8k"
 #   "R0_mix_control" | "R2_hard_irrel" | "R3_consistency" | "R5_contrastive_pair" | "R6_synth_5k" | "S3_stack"
 RUN_ARM = "R6_synth_5k"
 
-# Offline synthetic generation mode: "pilot" (1K) | "full" (5K)
-SYNTH_MODE = "pilot"
+# Offline synthetic source: pull pre-generated pool from HF Hub (zero API calls in Colab!)
+SYNTH_HF_REPO = "convoicon/spancall-v6-synthetic"
+SYNTH_HF_SUBDIR = "v6_synthetic_30pct"
+SYNTH_MODE = "pilot"   # Used only if SYNTH_HF_REPO is disabled and generating live
 SYNTH_DRY_RUN = False  # Set True for zero-API local smoke test
 SEEDS = [42]           # Promote with [42, 1337, 2025]
 PUSH_TO_HUB = False
@@ -163,7 +165,7 @@ V6_CFG["v6_contrastive"].update(_ARM_OVERRIDES[RUN_ARM])
 
 RUN_DIR = Path(f"results/v6_{BACKBONE_PRESET}_{RUN_ARM}")
 RUN_DIR.mkdir(parents=True, exist_ok=True)
-SYNTH_DIR = Path(f"data/v6_synthetic_{SYNTH_MODE}")
+SYNTH_DIR = Path(f"data/{SYNTH_HF_SUBDIR}" if SYNTH_HF_SUBDIR else f"data/v6_synthetic_{SYNTH_MODE}")
 EVAL_DECONTAM_DIR = Path("data/eval_v4") if Path("data/eval_v4").is_dir() else None
 
 # Optional credentials from env (or prompt if pushing / live synth)
@@ -178,11 +180,24 @@ print("v6_contrastive:", json.dumps(V6_CFG["v6_contrastive"], indent=2))
     ),
     _md("## 2. Offline Synthetic Generation & `v6_synthetic_manifest.json` Gate"),
     _code(
-        """from scripts.data.generate_v6_synthetic import run_generation
+        """from huggingface_hub import hf_hub_download
+from scripts.data.generate_v6_synthetic import run_generation
 
 MANIFEST_PATH = SYNTH_DIR / "v6_synthetic_manifest.json"
 if MANIFEST_PATH.is_file():
-    print("Reusing existing frozen offline synthetic pool:", MANIFEST_PATH)
+    print("Reusing existing local offline synthetic pool:", MANIFEST_PATH)
+    _m = json.loads(MANIFEST_PATH.read_text())
+elif SYNTH_HF_REPO:
+    print(f"Downloading frozen offline synthetic pool from HF Hub: {SYNTH_HF_REPO}/{SYNTH_HF_SUBDIR}...")
+    SYNTH_DIR.mkdir(parents=True, exist_ok=True)
+    for _fname in ("v6_synthetic_manifest.json", "v6_synth_train.jsonl", "v6_synth_dev_audit.jsonl"):
+        _dl = hf_hub_download(
+            repo_id=SYNTH_HF_REPO,
+            repo_type="dataset",
+            filename=f"{SYNTH_HF_SUBDIR}/{_fname}",
+            token=HF_TOKEN or None,
+        )
+        (SYNTH_DIR / _fname).write_bytes(Path(_dl).read_bytes())
     _m = json.loads(MANIFEST_PATH.read_text())
 else:
     print(f"Generating offline synthetic pool (mode={SYNTH_MODE}, dry_run={SYNTH_DRY_RUN})...")
