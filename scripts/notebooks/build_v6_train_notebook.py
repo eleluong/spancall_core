@@ -286,12 +286,96 @@ else:
     ),
     _md("## 5. Tensorize & Run v6 Warm-Start Training (`train_lean.py` + `V6ContrastiveLossContainer`)"),
     _code(
-        """# Write effective per-run YAML config
+        """from transformers import AutoTokenizer
+from span_template.sanitize import SPECIAL_MARKER_TOKENS
+from spancall.lean.tensorize import ToolPool
+from spancall.workflows.tensorize import tensorize_jsonl_split
+
+TENSOR_DIR = RUN_DIR / "tensors"
+TENSOR_DIR.mkdir(parents=True, exist_ok=True)
+
+_backbone_name = str(V6_CFG["model"]["backbone_name"])
+_trust_rc = bool(V6_CFG["model"].get("trust_remote_code", False))
+_max_seq = int(V6_CFG["model"]["max_seq_len"])
+_max_w = int(V6_CFG["model"].get("max_span_width", 16))
+_ctx_budget = int(V6_CFG["data"]["recent"]["context_budget_tokens"])
+_pack_tools = int(V6_CFG["data"].get("pack_tools", 6))
+_max_pos = int(V6_CFG["optimization"].get("max_pos", 1))
+_num_workers = min(os.cpu_count() or 2, 4)
+
+tok = AutoTokenizer.from_pretrained(_backbone_name, use_fast=True, trust_remote_code=_trust_rc)
+tok.add_special_tokens({"additional_special_tokens": list(SPECIAL_MARKER_TOKENS)})
+
+def _read_lines(_p: Path):
+    return [(ln, 0) for ln in _p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+if not (TENSOR_DIR / "t2.jsonl").is_file():
+    _train_pairs = _read_lines(V6_MIX_DIR / "train.jsonl")
+    _pool_samples = [
+        UnifiedSample.from_dict(json.loads(ln))
+        for ln, _ in _train_pairs
+        if not json.loads(ln).get("metadata", {}).get("no_distractor_pack", False)
+    ]
+    _tool_pool = ToolPool([t for s in _pool_samples for t in s.tools], seed=SEEDS[0])
+    print(f"Tensorizing t2 ({len(_train_pairs)} rows, ToolPool={len(_tool_pool.names)} tools)...")
+    _st_train = tensorize_jsonl_split(
+        "t2",
+        _train_pairs,
+        out_dir=TENSOR_DIR,
+        tokenizer=tok,
+        is_train=True,
+        tool_pool=_tool_pool,
+        pack_tools=_pack_tools,
+        max_seq_len=_max_seq,
+        max_span_width=_max_w,
+        max_cands=64,
+        max_pos=_max_pos,
+        context_budget_tokens=_ctx_budget,
+        seed=SEEDS[0],
+        num_workers=_num_workers,
+        include_abstain=True,
+    )
+    assert _st_train["kept"] > 0, f"Training tensorization kept 0 rows: {_st_train}"
+    print("Tensorized t2:", _st_train)
+else:
+    print("Reusing existing tensorized split:", TENSOR_DIR / "t2.jsonl")
+
+EVAL_SPLITS = []
+for _sp in ("dev_decide_unseen", "dev_agent", "dev_replay"):
+    _sp_src = V6_MIX_DIR / f"{_sp}.jsonl"
+    if not _sp_src.is_file():
+        continue
+    if not (TENSOR_DIR / f"{_sp}.jsonl").is_file():
+        _sp_pairs = _read_lines(_sp_src)
+        _st_dev = tensorize_jsonl_split(
+            _sp,
+            _sp_pairs,
+            out_dir=TENSOR_DIR,
+            tokenizer=tok,
+            is_train=False,
+            max_seq_len=_max_seq,
+            max_span_width=_max_w,
+            max_cands=64,
+            max_pos=_max_pos,
+            context_budget_tokens=_ctx_budget,
+            seed=SEEDS[0],
+            num_workers=_num_workers,
+            include_abstain=True,
+        )
+        if _st_dev["kept"] > 0:
+            EVAL_SPLITS.append(_sp)
+    else:
+        EVAL_SPLITS.append(_sp)
+print("Ready dev splits:", EVAL_SPLITS)
+
+# Write effective per-run YAML config
 RUN_YAML = RUN_DIR / f"v6_{BACKBONE_PRESET}_{RUN_ARM}.yaml"
 V6_CFG["experiment"]["name"] = f"spancall_v6_{BACKBONE_PRESET}_{RUN_ARM}"
 V6_CFG["experiment"]["output_dir"] = str(RUN_DIR / "ckpt")
-V6_CFG["experiment"]["data_dir"] = str(RUN_DIR / "tensors")
+V6_CFG["experiment"]["data_dir"] = str(TENSOR_DIR)
 V6_CFG["experiment"]["seed"] = SEEDS[0]
+if EVAL_SPLITS:
+    V6_CFG["training"]["eval_splits"] = EVAL_SPLITS
 RUN_YAML.write_text(yaml.safe_dump(V6_CFG, sort_keys=False))
 print("Wrote run config:", RUN_YAML)
 
@@ -327,9 +411,14 @@ for _seed in SEEDS:
         sys.executable, "scripts/train/train_lean.py",
         "--config", str(RUN_YAML),
         "--init_from", _P["init_from"],
+        "--data_dir", str(TENSOR_DIR),
+        "--stages", "T2",
+        "--device", DEVICE,
         "--seed", str(_seed),
         "--output_dir", str(_seed_out),
     ]
+    if HF_TOKEN:
+        cmd += ["--hf_token", HF_TOKEN]
     print("Training command:", " ".join(cmd))
     if not SYNTH_DRY_RUN:
         subprocess.check_call(cmd)
