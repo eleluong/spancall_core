@@ -1,0 +1,1244 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>SpanCall v6 — Unified Plan &amp; Contrastive Training Reference</title>
+<style>
+  /* ================= BRIGHT (LIGHT) THEME — DEFAULT ================= */
+  :root, [data-theme="light"] {
+    --bg: #f7f9fc;
+    --surface: #ffffff;
+    --surface-2: #eef2f8;
+    --border: #d6deeb;
+    --text: #151b26;
+    --muted: #526077;
+    --accent: #1d5fd6;
+    --accent-2: #0d8a7e;
+    --warn: #b8620a;
+    --danger: #c62828;
+    --success: #1b7f4b;
+    --purple: #6b3ec9;
+    --code-bg: #f0f4fa;
+    --code-text: #1a3b7a;
+
+    /* SVG theme tokens */
+    --svg-bg: #f8fafd;
+    --svg-panel: #ffffff;
+    --svg-panel-2: #f1f5fb;
+    --svg-stroke: #c4d0e3;
+    --svg-text: #151b26;
+    --svg-muted: #526077;
+    --svg-blue-bg: #eaf2ff;
+    --svg-green-bg: #e7f7ef;
+    --svg-red-bg: #fdecec;
+    --svg-warn-bg: #fff5e6;
+    --svg-purple-bg: #f3ecff;
+    --svg-teal-bg: #e6f8f6;
+  }
+
+  /* ================= DARK THEME — OPTIONAL TOGGLE ================= */
+  [data-theme="dark"] {
+    --bg: #0f1117;
+    --surface: #161a24;
+    --surface-2: #1d2230;
+    --border: #2a3142;
+    --text: #e6ebf5;
+    --muted: #98a4bc;
+    --accent: #6aa6ff;
+    --accent-2: #4fd1c5;
+    --warn: #f6ad55;
+    --danger: #fc8181;
+    --success: #68d391;
+    --purple: #b794f4;
+    --code-bg: #111520;
+    --code-text: #c5d4ff;
+
+    --svg-bg: #141824;
+    --svg-panel: #171d2c;
+    --svg-panel-2: #1d2436;
+    --svg-stroke: #334155;
+    --svg-text: #e6ebf5;
+    --svg-muted: #98a4bc;
+    --svg-blue-bg: #172235;
+    --svg-green-bg: #142620;
+    --svg-red-bg: #2a1920;
+    --svg-warn-bg: #2b2118;
+    --svg-purple-bg: #231c36;
+    --svg-teal-bg: #142629;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 15.5px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+    transition: background 0.18s, color 0.18s;
+  }
+
+  .layout {
+    display: grid;
+    grid-template-columns: 272px minmax(0, 1fr);
+    min-height: 100vh;
+  }
+
+  /* Sidebar TOC */
+  nav.toc {
+    position: sticky;
+    top: 0;
+    height: 100vh;
+    overflow-y: auto;
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+    padding: 20px 16px 28px;
+    font-size: 13px;
+  }
+  .toc-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 4px;
+  }
+  .brand { font-weight: 700; font-size: 15.5px; color: var(--text); }
+  .subtitle {
+    color: var(--muted);
+    font-size: 12px;
+    margin-bottom: 14px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .theme-btn {
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .theme-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+  nav.toc ul { list-style: none; padding: 0; margin: 0; }
+  nav.toc li { margin: 4px 0; }
+  nav.toc a {
+    color: var(--muted);
+    text-decoration: none;
+    display: block;
+    padding: 3px 6px;
+    border-radius: 5px;
+  }
+  nav.toc a:hover { background: var(--surface-2); color: var(--accent); }
+  nav.toc .part-label {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--accent);
+    margin: 14px 0 6px 6px;
+  }
+  nav.toc .toc-sub { padding-left: 14px; font-size: 12px; }
+
+  main {
+    max-width: 1080px;
+    margin: 0 auto;
+    padding: 38px 46px 96px;
+    width: 100%;
+  }
+
+  .badge-row { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 12px; }
+  .badge {
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--accent);
+  }
+  .badge.ok { color: var(--success); }
+  .badge.teal { color: var(--accent-2); }
+  .badge.purple { color: var(--purple); }
+
+  h1 { font-size: 30px; line-height: 1.2; margin: 0 0 10px; letter-spacing: -0.02em; }
+  .lead { color: var(--muted); font-size: 16px; margin: 0 0 18px; }
+  h2 {
+    font-size: 22px;
+    margin: 44px 0 12px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+    letter-spacing: -0.01em;
+  }
+  h3 { font-size: 17px; margin: 24px 0 8px; color: var(--accent); }
+  p { margin: 9px 0 13px; }
+  ul { padding-left: 20px; margin: 8px 0 14px; }
+  li { margin: 4px 0; }
+
+  code {
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 1px 6px;
+    font: 13px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    color: var(--code-text);
+  }
+  .mono {
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent);
+    border-radius: 6px;
+    padding: 12px 16px;
+    margin: 12px 0 16px;
+    font: 13px/1.55 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    white-space: pre-wrap;
+    overflow-x: auto;
+    color: var(--text);
+  }
+
+  .part-banner {
+    margin: 56px 0 20px;
+    padding: 16px 20px;
+    border-radius: 10px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-left: 5px solid var(--purple);
+  }
+  .part-banner .kicker {
+    font-size: 11.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--purple);
+  }
+  .part-banner h2 { border: none; margin: 4px 0 4px; padding: 0; font-size: 23px; }
+  .part-banner p { margin: 0; color: var(--muted); font-size: 14px; }
+
+  .callout {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-left: 4px solid var(--accent);
+    border-radius: 8px;
+    padding: 13px 18px;
+    margin: 16px 0;
+  }
+  .callout.w { border-left-color: var(--warn); }
+  .callout.ok { border-left-color: var(--success); }
+  .callout.d { border-left-color: var(--danger); }
+  .callout.p { border-left-color: var(--purple); }
+  .callout b.t { display: block; margin-bottom: 4px; }
+
+  .grid { display: grid; gap: 14px; margin: 14px 0; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+  .grid-2 { display: grid; gap: 16px; margin: 14px 0; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .card .l { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+  .card .k { font-size: 22px; font-weight: 700; margin: 3px 0; }
+  .card .x { font-size: 13px; color: var(--muted); }
+
+  .method-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px 20px;
+    margin: 18px 0;
+  }
+  .method-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+  }
+  .method-title { font-size: 16.5px; font-weight: 700; margin: 0; color: var(--text); }
+  .tags { display: flex; gap: 6px; flex-wrap: wrap; }
+  .tag {
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 5px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .tag.g { color: var(--success); }
+  .tag.y { color: var(--warn); }
+  .tag.r { color: var(--danger); }
+  .tag.b { color: var(--accent); }
+  .tag.p { color: var(--purple); }
+
+  figure {
+    margin: 22px 0;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+    overflow-x: auto;
+  }
+  figure svg { display: block; margin: 0 auto; max-width: 100%; height: auto; }
+  figcaption {
+    margin-top: 10px;
+    padding-top: 9px;
+    border-top: 1px solid var(--border);
+    font-size: 13px;
+    color: var(--muted);
+  }
+  figcaption strong { color: var(--text); }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 14px 0 22px;
+    font-size: 13.3px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+  }
+  th, td { padding: 9px 11px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+  th { background: var(--surface-2); font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text); }
+  tr:last-child td { border-bottom: none; }
+
+  .g { color: var(--success); font-weight: 600; }
+  .y { color: var(--warn); font-weight: 600; }
+  .r { color: var(--danger); font-weight: 600; }
+
+  @media (max-width: 980px) {
+    .layout { grid-template-columns: 1fr; }
+    nav.toc { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--border); }
+    main { padding: 24px 20px 64px; }
+    .grid-2 { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="layout">
+  <nav class="toc">
+    <div class="toc-top">
+      <div class="brand">SpanCall v6</div>
+      <button id="themeToggle" class="theme-btn" type="button" aria-label="Toggle theme">🌙 Dark</button>
+    </div>
+    <div class="subtitle">Unified Execution Plan &amp; Contrastive Reference</div>
+
+    <div class="part-label">Part I · Executable Plan</div>
+    <ul>
+      <li><a href="#sec-priority">Locked Decisions &amp; Priority</a></li>
+      <li><a href="#sec-1">1. Empirical Evidence &amp; Fixes</a></li>
+      <li><a href="#sec-2">2. Staged Pipeline (Fig 1)</a></li>
+      <li><a href="#sec-3">3. Accuracy Levers L1–L9 (Fig 2)</a></li>
+      <li><a href="#sec-4">4. Synthetic Engine &amp; Scope (Fig 3–4)</a></li>
+      <li><a href="#sec-5">5. Recipe &amp; Prerequisites (Fig 5)</a></li>
+      <li><a href="#sec-6">6. Protocol &amp; Quantified Gates</a></li>
+      <li><a href="#sec-7">7. Contrastive Method Status</a></li>
+      <li><a href="#sec-8">8. Open Items (Env Setup)</a></li>
+    </ul>
+
+    <div class="part-label">Part II · Contrastive Reference</div>
+    <ul>
+      <li><a href="#sec-9">9. Architecture &amp; Hooks (Fig 6)</a></li>
+      <li><a href="#sec-10">10. Family A: Intra-Sample (Fig 7)</a></li>
+      <li class="toc-sub"><a href="#m-a1">A1. Symmetric Slot↔Span</a></li>
+      <li class="toc-sub"><a href="#m-a2">A2. Near-Boundary Margin</a></li>
+      <li class="toc-sub"><a href="#m-a3">A3. ZLPR [Dropped]</a></li>
+      <li><a href="#sec-11">11. Family B: Groundability (Fig 8)</a></li>
+      <li class="toc-sub"><a href="#m-b1">B1. Drop-Gold + Gate Margin</a></li>
+      <li class="toc-sub"><a href="#m-b2">B2. &lt;|none|&gt; SupCon [Dropped]</a></li>
+      <li class="toc-sub"><a href="#m-b3">B3. Slot Groundability [Deferred]</a></li>
+      <li><a href="#sec-12">12. Family C: Cross-Example (Fig 9)</a></li>
+      <li class="toc-sub"><a href="#m-c1">C1. Minimal-Pair Contrast</a></li>
+      <li class="toc-sub"><a href="#m-c2">C2. Hard-Neg Tool Packing</a></li>
+      <li class="toc-sub"><a href="#m-c3">C3. Prefix-Causal InfoNCE [Defer]</a></li>
+      <li><a href="#sec-13">13. Families D, E &amp; F</a></li>
+    </ul>
+  </nav>
+
+  <main>
+    <div class="badge-row">
+      <span class="badge">SpanCall v6 · Unified Spec (Post-Review)</span>
+      <span class="badge ok">Warm-start from v5 weights</span>
+      <span class="badge teal">Tier 1 General FC First (~5K Synth)</span>
+      <span class="badge purple">9 Figures · Bright / Dark Theme</span>
+    </div>
+    <h1>SpanCall v6 — Accuracy-Maximization Plan &amp; Contrastive Reference</h1>
+    <p class="lead">
+      <strong>Part I</strong> is the executable, review-verified plan for v6 as a continual upgrade of the published v5 checkpoints (<code>--init_from convoicon/spancall-lean-v5-{modernbert-8k,ultrabert-32k}</code>). <strong>Part II</strong> provides the complete technical reference, math, and training figures for every contrastive objective (reconciled with the code review).
+    </p>
+
+    <!-- ============================================================ -->
+    <section id="sec-priority">
+      <div class="callout ok"><b class="t">Locked decisions</b>
+        <ul>
+          <li><strong>Init &amp; model contract:</strong> warm-start from v5 weights (decided). Encoder architecture, packed v5 template (<code>build_input_multi</code>, <code>pack_tools: 6</code>), and H1/H3 heads stay unchanged so model weights remain drop-in compatible with Rust/CT2/Candle. <em>Exception:</em> if L1 (learned accept gate) is promoted, it adds a router policy path + feature aggregation that requires its own SDK and Rust/CT2 parity coverage.</li>
+          <li><strong>Baselines to beat:</strong> frozen v5 <em>and</em> <code>v5-continual</code> (3,000-sample mix: 600 DecideBench + 1,050 agent + 1,350 replay). Every v6 run must beat <code>v5-continual</code>, not just frozen v5.</li>
+          <li><strong>Frozen v5 manifest + separate v6 provenance:</strong> leave <code>v5_manifest.json</code> (<code>spec_version == "v5"</code>, asserted by <code>verify_paper_claims.py</code>, <code>audit_v5_results.py</code>, <code>train_lean.py</code>, and eval notebooks) completely untouched. Synthetic splits and provenance live in a separate <code>v6_synthetic_manifest.json</code>.</li>
+          <li><strong>Evaluation contract:</strong> frozen v5 splits, <code>calib</code>-tuned gates (per-backbone <code>tau_acc_opt</code>), cluster-paired bootstrap, and a single final pass on test/OOD/BFCL/DecideBench/τ²-bench.</li>
+          <li><strong>Offline synthetic LLM data (decided):</strong> all ~5,000 verified LLM rows (budget ~6,000 raw at ≥85% yield; placeholder generator <code>qwen 3.8 flash</code>, exact API/HF ID pinned during env setup) are generated, aligned, verified, decontaminated, and frozen <strong>offline</strong> into <code>v6_synthetic_manifest.json</code> before training (no mid-training LLM calls; only cheap deterministic transforms like <code>shuffle_f</code>/<code>swap_f</code> pairing and drop-gold run online). Priority is <strong>general function calling first</strong> (normal, agentic, decision), niche domains later.</li>
+          <li><strong>Hypotheses &amp; quantified gates:</strong> every expected gain is a hypothesis; every stage has an explicit numeric pass/fail gate in §6.</li>
+        </ul>
+      </div>
+
+      <div class="callout d"><b class="t">Priority order: general function calling first, niche later</b>
+        <ul>
+          <li><strong>Tier 1 — general function calling:</strong> <strong>normal calls</strong> (ID and unseen tools), <strong>agentic use</strong> (multi-hop chains, values from earlier tool outputs, τ²-bench), and <strong>decision</strong> (DecideBench-style intent/option choice including <code>none</code>) — anchored by multi-task hard negatives across all three.</li>
+          <li><strong>Tier 2 — general-FC extensions:</strong> arrays and nested objects, parallel multi-call (BFCL <code>multiple</code>/parallel), missing-slot clarification (gated on B3), noisy/voice input.</li>
+          <li><strong>Tier 3 — niche and new surfaces:</strong> vertical domains (finance, healthcare, legal forms, …), form filling / DST, large tool libraries, multilingual. Nothing in Tier 3 starts until Tier 1 gates pass.</li>
+        </ul>
+        <p style="margin-bottom:6px"><strong>~5K synthetic split (finalized after S0):</strong> hard negatives carry &gt;50% of the budget so contrastive boundaries are vibrant across Normal, Agentic, and Decision tasks.</p>
+        <table style="margin:8px 0 4px">
+          <thead><tr><th>Slice</th><th>Rows</th><th>Content</th><th>Why (evidence)</th></tr></thead>
+          <tbody>
+            <tr><td><strong>G4 Hard negatives &amp; contrastive pairs</strong></td><td><strong>~2,600</strong></td><td>Stratified across <em>all three</em> Tier 1 tasks:<br/>• <strong>Normal FC (~1,000):</strong> irrelevance / drop-gold-tool, missing required arg, near-duplicate sibling tool traps, swapped-slot traps.<br/>• <strong>Agentic (~900):</strong> premature call before prerequisite tool output exists, stale/wrong ID from earlier turn, missing output field in <code>recent_context</code>, no-tool/final-answer turns mid-chain, wrong next-hop tool.<br/>• <strong>Decision (~700):</strong> same-schema minimal-pair intent flips, explicit <code>none</code> / <code>other_intent</code> boundary traps, underspecified options that should abstain.</td><td>Stratum A wrong-call (68–83% xLAM), BFCL <code>irrelevance</code>, DecideBench <code>Same-Pred</code> collapse, and premature/wrong agentic calls.</td></tr>
+            <tr><td>G2 Agentic (positive)</td><td>~1,000</td><td>Multi-hop chains with simulated tool outputs: ID passing, pagination, retries, perturbation-flip rows</td><td>τ²-bench and prefetch hits. Complements the 1,050 real agent traces.</td></tr>
+            <tr><td>G1 Normal calls (positive)</td><td>~600</td><td>Diverse generic schemas (mixed types, enums, optionals), paraphrased utterances, unseen-tool style</td><td>OOD tool accuracy (MB 85.7%, UB 84.4%).</td></tr>
+            <tr><td>G3 Decision (positive)</td><td>~500</td><td>Choose among intent/option tools, <code>none</code> → other-intent, 0-param tools</td><td>Complements the 600 real decision rows (+9.8 pp in continual) without over-weighting 0-param turns.</td></tr>
+            <tr><td>Dev / audit</td><td>~300</td><td>Stratified across G1–G4 (~75 per slice, including all 3 hard-negative types), human-audited. Never trained on.</td><td>Needed to trust any synthetic gain (~300 total for Tier 1; future Tier 2/3 capabilities add their own ~300-row audit sets).</td></tr>
+          </tbody>
+        </table>
+        <p style="margin:4px 0 0;font-size:13px;color:var(--muted)">Default: 5,000 <em>verified</em> rows (budget ~6,000 raw at ≥85% yield; the 1,000-row pilot is the first slice of the 5,000, not spent twice).</p>
+      </div>
+    </section>
+
+    <!-- ============================================================ -->
+    <section id="sec-1">
+      <h2>1. What the existing evidence says</h2>
+      <div class="grid">
+        <div class="card"><div class="l">OOD tool-selection gap</div><div class="k" style="color:var(--danger)">95.2% → 85.7%</div><div class="x">Hermes ID → OOD tool accuracy on <code>ModernBERT-8K</code> (<code>UltraBERT-32K</code>: 92.5% → 84.4%; <code>v5_eval_report.md</code>). Suggests partial memorization of tool names.</div></div>
+        <div class="card"><div class="l">Stratum A over-firing</div><div class="k" style="color:var(--danger)">68–83%</div><div class="x">xLAM wrong-call rate for standalone v5 (<code>v5_eval_report.md</code>). Drives the mixed-traffic <code>all_EM</code> loss.</div></div>
+        <div class="card"><div class="l">Continual (≤3K samples)</div><div class="k" style="color:var(--success)">+9.8 pp</div><div class="x">DecideBench single-pass (UB-32K). Plus Stratum A wrong-call 51.0→43.4% on <code>xlam_calib</code> (not test) from small data and label smoothing 0.05. Small warm-start runs work.</div></div>
+        <div class="card"><div class="l">Multi-arg OOD drop</div><div class="k" style="color:var(--warn)">79.5 → 29.1%</div><div class="x">Hermes OOD <code>1_arg</code> → <code>3plus_arg</code> (MB-8K). Under <code>router_schema</code> it recovers to ~89%, so this bucket may be dominated by array/object params, not slot collisions. <strong>Unverified until S0.</strong></div></div>
+      </div>
+
+      <div class="callout w"><b class="t">Corrections from code review</b>
+        <ul>
+          <li><strong>Gate mismatch:</strong> <code>spancall/sdk/router/core.py</code> gates on <code>min_joint_margin</code> and resolver <code>res.hit</code> (no confidence-threshold gate in production; <code>CALIB_TAU = 0.90</code> exists only in the Table-1 eval notebook, while real calibration uses per-backbone <code>tau_acc_opt</code>: <code>0.94/0.997</code> base, <code>0.92/0.97</code> continual).</li>
+          <li><strong>Pointer candidate axis:</strong> <code>M(k,c)</code> is per-slot and type-filtered, so column-wise slot↔span contrast requires <code>(start, end)</code> matching across same-type slots.</li>
+          <li><strong><code>&lt;|none|&gt;</code> anchor:</strong> only single-tool <code>build_input</code> omits <code>&lt;|none|&gt;</code>; packed multi-tool <code>build_input_multi</code> (<code>pack_tools: 6</code>, used in training and inference) already renders it. B2 is still dropped for v6 because adding SupCon readout supervision alters H1 calibration and Rust parity expectations.</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- ============================================================ -->
+    <section id="sec-2">
+      <h2>2. Pipeline overview</h2>
+      <figure>
+        <svg viewBox="0 0 980 300" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="v6 stage pipeline">
+          <defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1L10 5L0 9z" fill="var(--svg-muted)"/></marker></defs>
+          <g font-family="-apple-system,Segoe UI,sans-serif">
+          <rect x="10" y="20" width="170" height="168" rx="10" fill="var(--svg-warn-bg)" stroke="var(--warn)"/>
+          <text x="95" y="44" text-anchor="middle" fill="var(--warn)" font-size="13" font-weight="700">S0 · Diagnose</text>
+          <text x="95" y="66" text-anchor="middle" fill="var(--svg-text)" font-size="11">Error taxonomy on v5 /</text>
+          <text x="95" y="82" text-anchor="middle" fill="var(--svg-text)" font-size="11">v5-continual: collision,</text>
+          <text x="95" y="98" text-anchor="middle" fill="var(--svg-text)" font-size="11">boundary, complex type,</text>
+          <text x="95" y="114" text-anchor="middle" fill="var(--svg-text)" font-size="11">missing value, wrong tool</text>
+          <text x="95" y="142" text-anchor="middle" fill="var(--svg-muted)" font-size="10.5">+ actual train error rate</text>
+          <text x="95" y="158" text-anchor="middle" fill="var(--svg-muted)" font-size="10.5">+ 3-seed noise floor σ</text>
+
+          <rect x="205" y="20" width="170" height="168" rx="10" fill="var(--svg-green-bg)" stroke="var(--success)"/>
+          <text x="290" y="44" text-anchor="middle" fill="var(--success)" font-size="13" font-weight="700">S1 · No-train gains</text>
+          <text x="290" y="66" text-anchor="middle" fill="var(--svg-text)" font-size="11">No encoder training:</text>
+          <text x="290" y="86" text-anchor="middle" fill="var(--svg-text)" font-size="11">• Learned gate on calib</text>
+          <text x="290" y="102" text-anchor="middle" fill="var(--svg-text)" font-size="11">  (L1; router+parity PR)</text>
+          <text x="290" y="122" text-anchor="middle" fill="var(--svg-text)" font-size="11">• Seed soup check (L7)</text>
+          <text x="290" y="154" text-anchor="middle" fill="var(--svg-muted)" font-size="10.5">Beats calib tau_acc_opt</text>
+
+          <rect x="400" y="20" width="200" height="168" rx="10" fill="var(--svg-blue-bg)" stroke="var(--accent)" stroke-width="1.4"/>
+          <text x="500" y="42" text-anchor="middle" fill="var(--accent)" font-size="13" font-weight="700">S2 · Single-factor runs</text>
+          <text x="500" y="59" text-anchor="middle" fill="var(--svg-muted)" font-size="10">warm-start v5 + 45% replay</text>
+          <text x="500" y="76" text-anchor="middle" fill="var(--svg-muted)" font-size="10.5">R0 mix-only control</text>
+          <text x="500" y="92" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">R1 schema rand (L2, non-synth)</text>
+          <text x="500" y="108" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">R2 hard irrel (L3, non-synth)</text>
+          <text x="500" y="124" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">R3 shuffle/swap views (L5)</text>
+          <text x="500" y="140" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">R4 mined hard cases (L4)</text>
+          <text x="500" y="156" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">R5 contrastive pair/slot (L9)</text>
+          <text x="500" y="172" text-anchor="middle" fill="var(--accent-2)" font-size="10.5" font-weight="700">R6 synthetic 5K Tier-1 (L8)</text>
+
+          <rect x="625" y="20" width="160" height="168" rx="10" fill="var(--svg-purple-bg)" stroke="var(--purple)"/>
+          <text x="705" y="44" text-anchor="middle" fill="var(--purple)" font-size="13" font-weight="700">S3 · Stack</text>
+          <text x="705" y="70" text-anchor="middle" fill="var(--svg-text)" font-size="11">Greedy forward selection</text>
+          <text x="705" y="88" text-anchor="middle" fill="var(--svg-text)" font-size="11">of winners; re-check</text>
+          <text x="705" y="106" text-anchor="middle" fill="var(--svg-text)" font-size="11">interactions (3 seeds)</text>
+          <text x="705" y="138" text-anchor="middle" fill="var(--svg-muted)" font-size="10.5">Beats best single ≥ 2σ</text>
+          <text x="705" y="154" text-anchor="middle" fill="var(--svg-muted)" font-size="10.5">guards ≥ −0.5 pp</text>
+
+          <rect x="810" y="20" width="160" height="168" rx="10" fill="var(--svg-green-bg)" stroke="var(--success)"/>
+          <text x="890" y="44" text-anchor="middle" fill="var(--success)" font-size="13" font-weight="700">S4 · Compress</text>
+          <text x="890" y="70" text-anchor="middle" fill="var(--svg-text)" font-size="11">Seed soup, H1-only</text>
+          <text x="890" y="88" text-anchor="middle" fill="var(--svg-text)" font-size="11">UB↔MB distillation,</text>
+          <text x="890" y="106" text-anchor="middle" fill="var(--svg-text)" font-size="11">re-tune gate on calib,</text>
+          <text x="890" y="124" text-anchor="middle" fill="var(--svg-text)" font-size="11">export + Rust parity,</text>
+          <text x="890" y="142" text-anchor="middle" fill="var(--svg-text)" font-size="11">ONE final test pass</text>
+
+          <line x1="180" y1="104" x2="203" y2="104" stroke="var(--svg-muted)" stroke-width="1.6" marker-end="url(#ar)"/>
+          <line x1="375" y1="104" x2="398" y2="104" stroke="var(--svg-muted)" stroke-width="1.6" marker-end="url(#ar)"/>
+          <line x1="600" y1="104" x2="623" y2="104" stroke="var(--svg-muted)" stroke-width="1.6" marker-end="url(#ar)"/>
+          <line x1="785" y1="104" x2="808" y2="104" stroke="var(--svg-muted)" stroke-width="1.6" marker-end="url(#ar)"/>
+
+          <rect x="10" y="206" width="960" height="80" rx="10" fill="var(--svg-panel-2)" stroke="var(--purple)" stroke-dasharray="6 4"/>
+          <text x="490" y="230" text-anchor="middle" fill="var(--purple)" font-size="12" font-weight="700">Invariants carried over from v5 (never relaxed)</text>
+          <text x="490" y="251" text-anchor="middle" fill="var(--svg-text)" font-size="11.5">Train-only data and negatives · v5_manifest.json frozen + v6_synthetic_manifest.json · dev for selection, calib for gates · test touched once</text>
+          <text x="490" y="271" text-anchor="middle" fill="var(--svg-text)" font-size="11.5">Encoder &amp; heads unchanged (Rust/CT2 parity) · L1 router policy gets its own parity tests · verify_paper_claims.py passes</text>
+          </g>
+        </svg>
+        <figcaption><strong>Figure 1 — Staged v6 pipeline.</strong> Diagnosis and no-encoder-training gains come first. Each training lever is then tested in isolation against the same warm start and 45% replay baseline, and only winners are stacked.</figcaption>
+      </figure>
+    </section>
+
+    <!-- ============================================================ -->
+    <section id="sec-3">
+      <h2>3. The accuracy levers (ranked by expected return per cost)</h2>
+      <table>
+        <thead><tr><th>#</th><th>Lever</th><th>Mechanism</th><th>Targets</th><th>Cost / risk</th></tr></thead>
+        <tbody>
+          <tr><td>L1</td><td><strong>Learned accept gate</strong></td><td>Fit a small calibrated classifier (logistic / shallow GBM) on inner CV folds of <code>calib</code> to predict "call is exact". <strong>Target gate:</strong> replaces the offline eval confidence gate (<code>tau_acc_opt</code>: <code>0.94/0.997</code> base, <code>0.92/0.97</code> continual) and adds a production policy gate in <code>spancall/sdk/router/core.py</code> (which currently reads only <code>min_joint_margin</code> + <code>res.hit</code>). Requires new serving-time feature aggregation (<code>min_span_prob</code>, <code>#tools</code>, <code>#params</code>, <code>entity_class</code> — <code>res.features</code> today holds latency/diagnostics and <code>accept_score</code> is collinear with <code>overall_conf</code>) plus SDK + Rust/CT2 parity tests.</td><td>Router precision/coverage and mixed <code>all_EM</code> (and standalone Stratum A wrong-call if wired into resolver <code>hit</code>)</td><td><span class="y">Low–Med</span>. No encoder training, but requires router code + feature plumbing + parity tests. Guard against overfitting small <code>hermes_calib</code> (n=480).</td></tr>
+          <tr><td>L2</td><td><strong>Schema-identity randomization (non-synthetic)</strong></td><td>Train-only: paraphrase or synonym-swap tool and param names and descriptions, drop descriptions, reorder or rename enums. Re-align spans and gold after renaming. Run as a non-synthetic baseline against R6 to attribute gains to construction vs. synthetic volume.</td><td>OOD tool accuracy (MB 85.7%, UB 84.4%) and OOD EM</td><td><span class="y">Low–Med</span>. Needs a rename-consistent aligner and a leak check against eval tool names.</td></tr>
+          <tr><td>L3</td><td><strong>Hard irrelevance on the real gate (non-synthetic)</strong></td><td>Keep <code>distractor_f</code> as a <strong>positive</strong> (robust-to-distractor Stratum F — per <code>augment.py</code> it stays callable!). Build must-abstain negatives strictly from <code>abstention_a</code>, <code>ambiguous_a</code>, <code>adversarial_r7</code>, and filtered drop-gold-tool rows. Apply margin loss on the resolver's real gate quantity (<code>joint_margin</code> / top-tool prob), not <code>logsumexp</code>. Mask pointer loss on abstain rows.</td><td>Stratum A wrong-call, BFCL <code>irrelevance</code></td><td><span class="y">Med</span>. False-negative labels are the main risk.</td></tr>
+          <tr><td>L4</td><td><strong>Hard-case mining</strong></td><td>First measure v5's actual train error rate in S0. If train errors ≥3%, use group-by-tool K-fold OOF error mining (cheaper). If scarce, mine rows where v5's prediction <em>flips</em> under label-preserving perturbations (<code>shuffle_f</code>, paraphrase, <code>distractor_f</code>) or disagrees across UB and MB. Upweight mined rows.</td><td>General robustness; concentrates gradient on fragile rows</td><td><span class="y">Med</span>. Extra scoring pass; risk of mining label noise.</td></tr>
+          <tr><td>L5</td><td><strong>Consistency &amp; equivariance views</strong></td><td><strong>Invariance (KL):</strong> restrict strictly to <code>shuffle_f</code> twins (label-preserving order permutation). <strong>Equivariance:</strong> treat <code>swap_f</code> (which swaps utterance spans <em>and</em> gold values to a different call) as a paired equivariance target—never label-invariant KL. Requires a paired micro-batch sampler (<code>batch_size = 4</code>).</td><td>Order robustness, slot binding, less TTA dependence</td><td><span class="y">Med</span>. Sampler change + ~2× forward on paired steps.</td></tr>
+          <tr><td>L6</td><td><strong>Near-boundary hard negatives</strong></td><td>Margin loss against candidates overlapping the gold span (off-by-one-token boundaries), applied only if S0 shows boundary errors ≥5% of dev errors. Keep exact-boundary targets.</td><td>String-value EM</td><td><span class="g">Low</span>. Gated by S0 evidence.</td></tr>
+          <tr><td>L7</td><td><strong>Seed soup, EMA, H1-only mutual distillation</strong></td><td>Verify same-basin linear interpolation (loss-barrier check) across warm-started seeds before uniform weight averaging. Add EMA (trainer prerequisite). Scope UB↔MB mutual distillation strictly to <strong>H1 tool logits</strong> (different tokenizers prevent H3 span alignment). Optional LLM H1 soft-label distillation (<code>google/gemma-4-26B-A4B-it</code>).</td><td>General accuracy and calibration at zero inference cost</td><td><span class="g">Low</span> (soup/EMA). <span class="y">Med</span> (H1 distillation).</td></tr>
+          <tr><td>L8</td><td><strong>Synthetic data engine (5K Tier-1 general FC)</strong></td><td>LLM-synthesized generic schemas, multi-hop agentic trajectories, decision minimal pairs, and multi-task hard negatives (~2,600), auto-labelled by <code>spancall/data/align.py</code> and independently verified. Compared against non-synthetic R1/R2/R5 to separate synthetic volume from construction. Full design in §4.</td><td>General FC (normal, agentic, decision) + hard negatives</td><td><span class="r">High</span> (generation, verification, audit). Largest ceiling. <strong>Approved.</strong></td></tr>
+          <tr><td>L9</td><td><strong>Contrastive objectives (restricted, non-synthetic)</strong></td><td><em>Keep:</em> minimal-pair C1 on same-schema contrasting rows; slot↔span A1 limited to same-type slots via <code>(start, end)</code> matching (only if S0 shows slot collisions ≥5%); C2 hard-negative tool packing (loss unchanged). <em>Defer:</em> C3 (v4.1 only; <code>batch_size = 4</code>), F1 (non-differentiable decode). <em>Drop:</em> B2, A3 ZLPR.</td><td>Pair accuracy, same-type slots, unseen tools</td><td><span class="y">Med</span>. <code>batch_size = 4</code> (<code>grad_accum = 8</code> yields no in-batch negatives) strongly favors constructed hard negatives over large-batch InfoNCE.</td></tr>
+        </tbody>
+      </table>
+
+      <figure>
+        <svg viewBox="0 0 900 370" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Lever map">
+          <g font-family="-apple-system,Segoe UI,sans-serif">
+          <rect x="70" y="20" width="800" height="295" fill="var(--svg-bg)" stroke="var(--svg-stroke)"/>
+          <line x1="470" y1="20" x2="470" y2="315" stroke="var(--svg-stroke)" stroke-dasharray="4 4"/>
+          <line x1="70" y1="168" x2="870" y2="168" stroke="var(--svg-stroke)" stroke-dasharray="4 4"/>
+          <text x="470" y="346" text-anchor="middle" fill="var(--svg-muted)" font-size="12">Implementation + compute cost →</text>
+          <text transform="translate(24 168) rotate(-90)" text-anchor="middle" fill="var(--svg-muted)" font-size="12">Prior expected impact (qualitative) →</text>
+          <text x="90" y="40" fill="var(--success)" font-size="11" font-weight="700">DO FIRST</text>
+          <text x="850" y="40" text-anchor="end" fill="var(--purple)" font-size="11" font-weight="700">BIG BETS</text>
+          <text x="90" y="305" fill="var(--svg-muted)" font-size="11" font-weight="700">CHEAP, SMALL</text>
+          <text x="850" y="305" text-anchor="end" fill="var(--danger)" font-size="11" font-weight="700">DEFER</text>
+
+          <circle cx="240" cy="82" r="10" fill="var(--success)"/><text x="258" y="86" fill="var(--svg-text)" font-size="12">L1 gate (+router PR)</text>
+          <circle cx="170" cy="126" r="10" fill="var(--success)"/><text x="188" y="130" fill="var(--svg-text)" font-size="12">L7 soup/EMA/H1-distill</text>
+          <circle cx="345" cy="68" r="10" fill="var(--accent)"/><text x="363" y="72" fill="var(--svg-text)" font-size="12">L2 schema randomization</text>
+          <circle cx="370" cy="112" r="10" fill="var(--accent)"/><text x="388" y="116" fill="var(--svg-text)" font-size="12">L3 hard irrelevance</text>
+          <circle cx="430" cy="154" r="9.5" fill="var(--accent)"/><text x="446" y="158" fill="var(--svg-text)" font-size="12">L4 mined hard cases</text>
+          <circle cx="400" cy="210" r="9.5" fill="var(--warn)"/><text x="416" y="214" fill="var(--svg-text)" font-size="12">L5 consistency/equiv views</text>
+          <circle cx="230" cy="252" r="9" fill="var(--warn)"/><text x="246" y="256" fill="var(--svg-text)" font-size="12">L6 near-boundary (if S0)</text>
+          <circle cx="560" cy="202" r="9.5" fill="var(--purple)"/><text x="576" y="206" fill="var(--svg-text)" font-size="12">L9 contrastive (restricted)</text>
+          <circle cx="760" cy="68" r="11.5" fill="var(--purple)"/><text x="742" y="72" text-anchor="end" fill="var(--svg-text)" font-size="12">L8 synthetic 5K Tier-1</text>
+          <circle cx="690" cy="258" r="9" fill="var(--danger)"/><text x="706" y="262" fill="var(--svg-text)" font-size="12">F1 / C3 / B2 / A3</text>
+          </g>
+        </svg>
+        <figcaption><strong>Figure 2 — Lever map.</strong> Positions are judgment-based priors to set the order of work, not measurements. S0/S2 results should move these points.</figcaption>
+      </figure>
+    </section>
+
+    <!-- ============================================================ -->
+    <section id="sec-4">
+      <h2>4. Synthetic data engine and capability scope</h2>
+      <p>
+        SpanCall's contract is that Stratum F means every parameter value is grounded in the utterance, recent context, time window, enum pool, or a boolean. Anything an LLM writes down together with its gold call is aligned back deterministically by <code>spancall/data/align.py</code>, which labels it F or A automatically without trusting LLM self-report.
+      </p>
+
+      <h3>4.1 Data engine</h3>
+      <figure>
+        <svg viewBox="0 0 980 326" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="synthetic data engine">
+          <defs>
+            <marker id="ae" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1L10 5L0 9z" fill="var(--svg-muted)"/></marker>
+            <marker id="aw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1L10 5L0 9z" fill="var(--warn)"/></marker>
+          </defs>
+          <g font-family="-apple-system,Segoe UI,sans-serif">
+          <rect x="10" y="20" width="112" height="118" rx="9" fill="var(--svg-blue-bg)" stroke="var(--accent)"/>
+          <text x="66" y="42" text-anchor="middle" fill="var(--accent)" font-size="12" font-weight="700">1 Taxonomy</text>
+          <text x="66" y="62" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">Tier-1 slices ×</text>
+          <text x="66" y="77" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">negative types ×</text>
+          <text x="66" y="92" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">difficulty knobs</text>
+          <text x="66" y="114" text-anchor="middle" fill="var(--svg-muted)" font-size="10">G1–G4 targets</text>
+
+          <rect x="140" y="20" width="118" height="118" rx="9" fill="var(--svg-blue-bg)" stroke="var(--accent)"/>
+          <text x="199" y="42" text-anchor="middle" fill="var(--accent)" font-size="12" font-weight="700">2 Schemas</text>
+          <text x="199" y="62" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">Generic OpenAPI/</text>
+          <text x="199" y="77" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">MCP-style, enums,</text>
+          <text x="199" y="92" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">near-dup siblings</text>
+          <text x="199" y="114" text-anchor="middle" fill="var(--svg-muted)" font-size="10">JSON-Schema valid</text>
+
+          <rect x="276" y="20" width="118" height="118" rx="9" fill="var(--svg-blue-bg)" stroke="var(--accent)"/>
+          <text x="335" y="42" text-anchor="middle" fill="var(--accent)" font-size="12" font-weight="700">3 Scenarios</text>
+          <text x="335" y="62" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">sample gold call(s)</text>
+          <text x="335" y="77" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">+ grounding style:</text>
+          <text x="335" y="92" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">verbatim / derived</text>
+          <text x="335" y="114" text-anchor="middle" fill="var(--svg-muted)" font-size="10">or hard-neg trap</text>
+
+          <rect x="412" y="20" width="118" height="118" rx="9" fill="var(--svg-blue-bg)" stroke="var(--accent)"/>
+          <text x="471" y="42" text-anchor="middle" fill="var(--accent)" font-size="12" font-weight="700">4 Rendering</text>
+          <text x="471" y="62" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">utterance + multi-turn</text>
+          <text x="471" y="77" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">context + tool outputs</text>
+          <text x="471" y="92" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">style/noise variants</text>
+          <text x="471" y="114" text-anchor="middle" fill="var(--svg-muted)" font-size="10">typos, ASR, terse</text>
+
+          <rect x="548" y="20" width="118" height="118" rx="9" fill="var(--svg-green-bg)" stroke="var(--success)"/>
+          <text x="607" y="42" text-anchor="middle" fill="var(--success)" font-size="12" font-weight="700">5 Auto-label</text>
+          <text x="607" y="62" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">existing aligner →</text>
+          <text x="607" y="77" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">spans, Stratum F/A</text>
+          <text x="607" y="92" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">schema validation</text>
+          <text x="607" y="114" text-anchor="middle" fill="var(--svg-muted)" font-size="10">no LLM trust needed</text>
+
+          <rect x="684" y="20" width="128" height="118" rx="9" fill="var(--svg-green-bg)" stroke="var(--success)"/>
+          <text x="748" y="42" text-anchor="middle" fill="var(--success)" font-size="12" font-weight="700">6 Verify</text>
+          <text x="748" y="62" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">independent LLM</text>
+          <text x="748" y="77" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">re-solves; judge checks</text>
+          <text x="748" y="92" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">intent vs call; round-trip</text>
+          <text x="748" y="114" text-anchor="middle" fill="var(--svg-muted)" font-size="10">drop disagreements</text>
+
+          <rect x="830" y="20" width="140" height="118" rx="9" fill="var(--svg-purple-bg)" stroke="var(--purple)"/>
+          <text x="900" y="42" text-anchor="middle" fill="var(--purple)" font-size="12" font-weight="700">7 Gate + split</text>
+          <text x="900" y="62" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">dedupe, diversity stats</text>
+          <text x="900" y="77" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">decontaminate vs ALL</text>
+          <text x="900" y="92" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">eval sets + canaries</text>
+          <text x="900" y="114" text-anchor="middle" fill="var(--svg-muted)" font-size="10">v6_synthetic_manifest</text>
+
+          <line x1="122" y1="79" x2="138" y2="79" stroke="var(--svg-muted)" stroke-width="1.5" marker-end="url(#ae)"/>
+          <line x1="258" y1="79" x2="274" y2="79" stroke="var(--svg-muted)" stroke-width="1.5" marker-end="url(#ae)"/>
+          <line x1="394" y1="79" x2="410" y2="79" stroke="var(--svg-muted)" stroke-width="1.5" marker-end="url(#ae)"/>
+          <line x1="530" y1="79" x2="546" y2="79" stroke="var(--svg-muted)" stroke-width="1.5" marker-end="url(#ae)"/>
+          <line x1="666" y1="79" x2="682" y2="79" stroke="var(--svg-muted)" stroke-width="1.5" marker-end="url(#ae)"/>
+          <line x1="812" y1="79" x2="828" y2="79" stroke="var(--svg-muted)" stroke-width="1.5" marker-end="url(#ae)"/>
+
+          <rect x="10" y="176" width="960" height="72" rx="10" fill="var(--svg-warn-bg)" stroke="var(--warn)" stroke-dasharray="5 3"/>
+          <text x="490" y="200" text-anchor="middle" fill="var(--warn)" font-size="12.5" font-weight="700">Targeted synthesis loop (closes on S0/S2 findings)</text>
+          <text x="490" y="220" text-anchor="middle" fill="var(--svg-text)" font-size="11">v5 / v6 failures on dev, per-capability error classes and L4 mined rows steer which arg types and negative kinds step 1 samples next</text>
+          <text x="490" y="238" text-anchor="middle" fill="var(--svg-muted)" font-size="10.5">Generated only from train-side schemas. Eval-side tool names are never used as seeds.</text>
+          <path d="M 900 138 L 900 162 L 490 162 L 490 174" fill="none" stroke="var(--warn)" stroke-width="1.4" marker-end="url(#aw)"/>
+          <path d="M 66 176 L 66 140" fill="none" stroke="var(--warn)" stroke-width="1.4" marker-end="url(#aw)"/>
+
+          <rect x="10" y="266" width="960" height="46" rx="9" fill="var(--svg-panel-2)" stroke="var(--purple)" stroke-dasharray="6 4"/>
+          <text x="490" y="294" text-anchor="middle" fill="var(--purple)" font-size="11.5">Generators (Qwen flash), verifiers, and LLM baselines (google/gemma-4-26B-A4B-it, gpt-oss-120b) use distinct model families to avoid circular eval.</text>
+          </g>
+        </svg>
+        <figcaption><strong>Figure 3 — Synthetic data engine.</strong> Labels come from the deterministic aligner and schema validation, not from LLM self-report. A second LLM and a judge filter semantic errors. Output is written to <code>v6_synthetic_manifest.json</code>.</figcaption>
+      </figure>
+
+      <h3>4.2 Design rules</h3>
+      <ul>
+        <li><strong>Control grounding style per argument.</strong> Verbatim values become Stratum F; derived values or absent required args become Stratum A. Track the F:A ratio per slice.</li>
+        <li><strong>Break the LLM's style prior.</strong> Add terse, elliptical, typo and ASR-style variants, and cap synthetic share per batch. Run a separate post-S2 sweep (<code>0 / 25 / 50%</code> on one backbone first; expand to <code>75%</code> and second backbone only on a positive trend).</li>
+        <li><strong>Generate contrastive supervision natively.</strong> Emit linked minimal pairs and hard negatives with <code>pair_id</code> metadata across Normal, Agentic, and Decision tasks.</li>
+        <li><strong>Verify with independence.</strong> Auto-label with the aligner, then require an independent model to re-solve + judge intent. Pilot pass gate: <strong>≤2.0% audited label error</strong> and <strong>≥85% verification yield</strong>.</li>
+        <li><strong>Extend the contamination gate.</strong> Decontaminate tool names, schema n-grams and utterance n-grams against <em>every</em> eval set (Hermes/xLAM splits, BFCL, τ²-bench, DecideBench) and the canary.</li>
+        <li><strong>Separate manifest.</strong> Write <code>generator_model</code>, <code>prompt_version</code>, <code>domain</code>, <code>capability</code>, <code>verify_flags</code>, and <code>pair_id</code> to <code>v6_synthetic_manifest.json</code>; leave <code>v5_manifest.json</code> and frozen v5 splits untouched.</li>
+        <li><strong>Pilot inside the 5K budget (not spent twice).</strong> Generate the first <strong>1,000 verified rows</strong> covering G1–G4; if the pilot passes, generate the remaining 4,000 verified rows and log the 1K / 2.5K / 5K curve (R6 = 5K endpoint).</li>
+      </ul>
+
+      <h3>4.3 Capability map (general function calling first)</h3>
+      <table>
+        <thead><tr><th>#</th><th>Capability</th><th>Why it fits an extractive model</th><th>What to synthesize</th><th>How to evaluate</th><th>Tier / risk</th></tr></thead>
+        <tbody>
+          <tr><td>G1</td><td><strong>Normal calls (Tier 1)</strong></td><td>Core mechanism. Unseen-tool generalization is the gap.</td><td>Generic mixed-type schemas, paraphrased utterances, near-duplicate sibling tools (~600)</td><td>OOD <code>tool acc</code> &amp; Stratum F EM, BFCL <code>simple</code>/<code>multiple</code></td><td><span class="g">Tier 1</span>, low risk</td></tr>
+          <tr><td>G2</td><td><strong>Agentic chains (Tier 1)</strong></td><td>Values from earlier tool outputs in <code>recent_context</code> are already Stratum F.</td><td>Multi-hop trajectories with simulated tool outputs, ID passing, pagination (~1,000)</td><td>τ²-bench, held-out trajectories, prefetch hit rate</td><td><span class="g">Tier 1</span>, low–med</td></tr>
+          <tr><td>G3</td><td><strong>Decision (Tier 1)</strong></td><td>Tool head over intent/option anchors including <code>none</code> (0-param H1).</td><td>DecideBench-style option sets (train-side only, canary-checked) (~500)</td><td>DecideBench Acc, Pair Acc, Same-Pred</td><td><span class="g">Tier 1</span>, med (leak care)</td></tr>
+          <tr><td>G4</td><td><strong>Hard negatives across Normal, Agentic &amp; Decision (Tier 1)</strong></td><td>Drives contrastive separation and abstain-and-route across all Tier-1 tasks.</td><td>Normal irrelevance/near-dup; Agentic premature/stale-ID/no-tool mid-chain; Decision minimal-pair flips &amp; <code>none</code> traps (~2,600)</td><td>Stratum A wrong-call, BFCL <code>irrelevance</code>, DecideBench Pair Acc / Same-Pred, τ²-bench errors</td><td><span class="g">Tier 1</span>, med (FN labels)</td></tr>
+          <tr><td>N2</td><td><strong>Complex params</strong> (arrays, nested objects)</td><td>Multi-span positives exist; <code>router_schema</code> gained +5.3–5.9 pp on <code>xlam_eval</code> (<code>v5_eval_report.md</code> §1) by offloading them.</td><td>Arrays (1..N), nested objects, optional fields</td><td>Complex-only EM; coverage shift</td><td><span class="y">Tier 2</span>, med</td></tr>
+          <tr><td>N3</td><td><strong>Parallel multi-call</strong></td><td>Multi-call supervision (<code>call_tool_targets</code>) already exists.</td><td>2–4 independent calls per turn</td><td>Set-level call F1 &amp; per-call EM</td><td><span class="y">Tier 2</span>, med</td></tr>
+          <tr><td>N5</td><td><strong>Robust input style</strong> (ASR, typos, terse)</td><td>Matches low-latency voice-agent use case.</td><td>Noise variants with spans re-aligned</td><td>Clean vs noisy paired eval</td><td><span class="y">Tier 2</span>, low risk</td></tr>
+          <tr><td>N6</td><td><strong>Missing-slot → clarification</strong></td><td>Per-slot groundedness exposes "ask for X".</td><td>Required-arg dropped/ambiguous pairs</td><td>Slot ungrounded P/R</td><td><span class="y">Tier 2</span>, <strong>gated on B3</strong></td></tr>
+          <tr><td>N1</td><td><strong>Niche vertical domains</strong> (finance, health, SaaS, DevOps, legal)</td><td>Pure schema diversity.</td><td>Domain-specific schemas + held-out domain dev</td><td>Human-audited domain gold</td><td><span class="r">Tier 3</span> (post-Tier 1)</td></tr>
+          <tr><td>N7</td><td><strong>Large tool libraries</strong> (50–500 tools)</td><td>UB-32K + prefix KV caching fit directly.</td><td>Large toolboxes with confusable siblings</td><td>Tool acc vs library size</td><td><span class="r">Tier 3</span>, med</td></tr>
+          <tr><td>N8</td><td><strong>Form filling / DST</strong></td><td>Form = pseudo-tool; separate product surface.</td><td>Multi-turn slot carry-over forms</td><td>Field F1 (reported separately)</td><td><span class="r">Tier 3</span>, scope risk</td></tr>
+          <tr><td>N9</td><td><strong>Multilingual / code-mixed</strong></td><td>Backbones are English-centric; new backbone breaks parity.</td><td>Probe only: EN schema + foreign utterance</td><td>Probe accuracy first</td><td><span class="r">Defer</span></td></tr>
+        </tbody>
+      </table>
+
+      <figure>
+        <svg viewBox="0 0 920 245" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="capability roadmap">
+          <g font-family="-apple-system,Segoe UI,sans-serif">
+          <text x="460" y="24" text-anchor="middle" fill="var(--svg-text)" font-size="13" font-weight="700">Capability roadmap (Tier 1 first; reorder Tier 2/3 after S0 and pilot)</text>
+          <rect x="20" y="44" width="280" height="182" rx="10" fill="var(--svg-green-bg)" stroke="var(--success)"/>
+          <text x="160" y="68" text-anchor="middle" fill="var(--success)" font-size="13" font-weight="700">Tier 1 · general function calling</text>
+          <text x="160" y="94" text-anchor="middle" fill="var(--svg-text)" font-size="12">G1 normal calls (~600)</text>
+          <text x="160" y="114" text-anchor="middle" fill="var(--svg-text)" font-size="12">G2 agentic chains (~1,000)</text>
+          <text x="160" y="134" text-anchor="middle" fill="var(--svg-text)" font-size="12">G3 decision (~500)</text>
+          <text x="160" y="158" text-anchor="middle" fill="var(--danger)" font-size="11.5" font-weight="600">+ G4 multi-task hard negs (~2,600)</text>
+          <text x="160" y="184" text-anchor="middle" fill="var(--svg-muted)" font-size="11">Gate: ≥ −0.5 pp on v5 splits.</text>
+
+          <rect x="320" y="44" width="280" height="182" rx="10" fill="var(--svg-blue-bg)" stroke="var(--accent)"/>
+          <text x="460" y="68" text-anchor="middle" fill="var(--accent)" font-size="13" font-weight="700">Tier 2 · extend the decoder</text>
+          <text x="460" y="94" text-anchor="middle" fill="var(--svg-text)" font-size="12">N2 arrays / nested objects</text>
+          <text x="460" y="114" text-anchor="middle" fill="var(--svg-text)" font-size="12">N3 parallel multi-call</text>
+          <text x="460" y="134" text-anchor="middle" fill="var(--svg-text)" font-size="12">N5 noisy input · N6 clarify (if B3)</text>
+          <text x="460" y="164" text-anchor="middle" fill="var(--svg-muted)" font-size="11">Decoder, resolver and router changes.</text>
+          <text x="460" y="184" text-anchor="middle" fill="var(--svg-muted)" font-size="11">Shifts coverage; re-calibrate gate.</text>
+
+          <rect x="620" y="44" width="280" height="182" rx="10" fill="var(--svg-purple-bg)" stroke="var(--purple)"/>
+          <text x="760" y="68" text-anchor="middle" fill="var(--purple)" font-size="13" font-weight="700">Tier 3 · niche + new surfaces</text>
+          <text x="760" y="94" text-anchor="middle" fill="var(--svg-text)" font-size="12">N1 niche verticals, N7 big libs</text>
+          <text x="760" y="114" text-anchor="middle" fill="var(--svg-text)" font-size="12">N8 form filling / DST</text>
+          <text x="760" y="134" text-anchor="middle" fill="var(--svg-text)" font-size="12">N9 multilingual (probe only)</text>
+          <text x="760" y="164" text-anchor="middle" fill="var(--svg-muted)" font-size="11">New metrics, possibly new backbone.</text>
+          <text x="760" y="184" text-anchor="middle" fill="var(--svg-muted)" font-size="11">Starts only after Tier 1 gates pass.</text>
+          </g>
+        </svg>
+        <figcaption><strong>Figure 4 — Capability roadmap.</strong> Tier 1 focuses strictly on general function calling (normal, agentic, decision + hard negatives).</figcaption>
+      </figure>
+
+      <div class="callout w"><b class="t">Evaluation caveat for synthetic data</b>
+        A capability counts as delivered only if it (a) improves a <em>human-audited</em> gold set (<strong>~300 total stratified rows</strong> for Tier 1 inside the 5K budget; ~300 per future Tier 2/3 capability), (b) holds on domain-held-out synthetic data, and (c) stays within <strong>≥ −0.5 pp</strong> on all natural v5 splits.
+      </div>
+    </section>
+
+    <!-- ============================================================ -->
+    <section id="sec-5">
+      <h2>5. Warm-start training recipe &amp; engineering prerequisites</h2>
+      <p>Reuse the exact proven continual baseline (<code>configs/v5_continual_*.yaml</code>, <code>scripts/data/build_v5_continual_mix.py</code>) and change strictly one factor per S2 run.</p>
+      <div class="mono">init_from            = convoicon/spancall-lean-v5-{modernbert-8k,ultrabert-32k}
+lr_encoder / lr_head = 5e-6 / 2e-5   layerwise_decay = 1.0 (baseline; LLRD 0.85 is a separate factor)
+batch_size           = 4             gradient_accumulation_steps = 8   (effective_batch_size = 32)
+label_smoothing      = 0.05          lambda_pointer = 1.5  lambda_tool = 1.0   pointer_focal_gamma = 1.0
+replay baseline      = 45% clean v5 replay (1,350 / 3,000, matching v5-continual; R0 controls mix changes)
+selection            = macro_mean(exact_call) over ["dev_decide_unseen", "dev_agent", "dev_replay"]
+                       (+ target synthetic dev for R6); probe_split = "dev_replay" every 30 steps; restore_best_on_exit
+seeds                = 3 per promoted config; compare by mean ± sd against S0 noise floor</div>
+
+      <div class="callout w"><b class="t">Trainer &amp; SDK engineering prerequisites (explicit tasks before their runs)</b>
+        <ul>
+          <li><strong>L1 (before S1):</strong> add learned-gate policy field + feature aggregator (<code>min_span_prob</code>, <code>#tools</code>, <code>#params</code>, <code>entity_class</code>) in <code>spancall/sdk/router/core.py</code> and Rust/CT2 parity tests.</li>
+          <li><strong>Loss-weight ramp (before R2/R5):</strong> add step-based <code>lambda</code> ramp (0 → target over first 20% of steps) to <code>LeanLossContainer</code> — scoped <em>only</em> to runs with new loss terms.</li>
+          <li><strong>Paired micro-batch sampler (before R3/R5):</strong> guarantee <code>shuffle_f</code> / <code>swap_f</code> / minimal-pair twins land in the same <code>batch_size = 4</code> micro-batch.</li>
+          <li><strong>EMA state (before S1/S4):</strong> add exponential moving average weight tracking to <code>spancall/lean/trainer/core.py</code>.</li>
+          <li><strong><code>v6_synthetic_manifest.json</code> writer (before Pilot/R6):</strong> write synthetic provenance without touching <code>v5_manifest.json</code>.</li>
+        </ul>
+      </div>
+
+      <figure>
+        <svg viewBox="0 0 920 198" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="target batch mix">
+          <g font-family="-apple-system,Segoe UI,sans-serif">
+          <text x="460" y="24" text-anchor="middle" fill="var(--svg-text)" font-size="13" font-weight="700">Target v6 contrastive mix (tested against the proven 45%-replay baseline via R0 control)</text>
+          <rect x="40" y="42" width="378" height="42" fill="var(--svg-green-bg)" stroke="var(--success)"/><text x="229" y="68" text-anchor="middle" fill="var(--svg-text)" font-size="12" font-weight="600">Clean v5 replay · 45% (baseline)</text>
+          <rect x="418" y="42" width="210" height="42" fill="var(--svg-red-bg)" stroke="var(--danger)"/><text x="523" y="68" text-anchor="middle" fill="var(--svg-text)" font-size="11.5" font-weight="600">Hard negs (Norm/Agent/Dec) · 25%</text>
+          <rect x="628" y="42" width="126" height="42" fill="var(--svg-blue-bg)" stroke="var(--accent)"/><text x="691" y="68" text-anchor="middle" fill="var(--svg-text)" font-size="11.5" font-weight="600">Pos synth · 15%</text>
+          <rect x="754" y="42" width="63" height="42" fill="var(--svg-warn-bg)" stroke="var(--warn)"/><text x="785" y="68" text-anchor="middle" fill="var(--svg-text)" font-size="11">Twins · 7.5%</text>
+          <rect x="817" y="42" width="63" height="42" fill="var(--svg-purple-bg)" stroke="var(--purple)"/><text x="848" y="68" text-anchor="middle" fill="var(--svg-text)" font-size="11">Pairs · 7.5%</text>
+          <text x="460" y="112" text-anchor="middle" fill="var(--svg-muted)" font-size="11.5">R0 holds 45% replay fixed so mix changes are never confounded with new loss terms. Post-S2 grid tests 0/25/50% synth share on 1 backbone first.</text>
+          <text x="460" y="136" text-anchor="middle" fill="var(--svg-muted)" font-size="11.5">Mined hard cases (L4) are applied as per-row upweighting, not a separate slice. Every slice is train-only (v5 contamination gate + v6 manifest).</text>
+          <text x="460" y="160" text-anchor="middle" fill="var(--svg-muted)" font-size="11.5">Twins = shuffle_f (invariance) or swap_f (equivariance) via paired sampler (L5). Pairs = same-schema contrasting rows (C1).</text>
+          </g>
+        </svg>
+        <figcaption><strong>Figure 5 — Target batch composition (45%-replay anchored).</strong> Preserves v5-continual's 45% replay floor while dedicating 25% to multi-task hard negatives.</figcaption>
+      </figure>
+    </section>
+
+    <!-- ============================================================ -->
+    <section id="sec-6">
+      <h2>6. Experiment protocol, owners &amp; quantified gates</h2>
+      <table>
+        <thead><tr><th>Step</th><th>What &amp; Pre-Registered Primary Metric</th><th>Quantified Gate &amp; Kill/Pivot Rule</th><th>Owner &amp; Est. Compute</th></tr></thead>
+        <tbody>
+          <tr><td>S0</td><td>Error taxonomy of v5 and v5-continual on <code>dev</code> / OOD + measure actual train error rate (for L4). Reproduce v5-continual across 3 seeds to establish noise floor <code>σ</code>.</td><td><strong>Kill/pivot:</strong> skip L6 if boundary errors &lt;5% of dev errors; skip A1 slot↔span component of L9 if same-type slot collisions &lt;5%; use OOF mining if train error ≥3% else flip-mining.</td><td>ML Lead · ~3 GPU-h</td></tr>
+          <tr><td>S1</td><td>L1 learned gate (inner-CV inside <code>calib</code>; reserve held-out fold, noting <code>hermes_calib</code> n=480) + L7 seed-soup linear-interpolation check.</td><td><strong>Pass:</strong> L1 beats calib-frozen <code>tau_acc_opt</code> (<code>0.94/0.997</code> base; <code>0.92/0.97</code> continual) by ≥+1.0 pp precision or +3.0 pp coverage at matched operating point on held-out calib folds; soup passes 0-barrier check.</td><td>ML + SDK Lead · CPU (&lt;1 h) + router PR</td></tr>
+          <tr><td>Pilot</td><td>Generate first <strong>1,000 verified rows</strong> (part of 5K budget, stratified G1–G4) with Qwen flash + aligner + independent verifier + human spot audit.</td><td><strong>Pass:</strong> audited label error <strong>≤2.0%</strong> AND verification yield <strong>≥85%</strong>. If failed, fix prompts/verifier before generating remaining 4K.</td><td>Data Lead · ~1.2K raw API + ~2 h audit</td></tr>
+          <tr><td>S2</td><td><strong>R0</strong> (mix-only control, 45% replay) + single-factor runs <strong>R1–R5</strong> (non-synthetic: L2, L3, L5, L4, L9) + <strong>R6</strong> (synthetic 5K endpoint, logging 1K/2.5K/5K curve) + optional LLRD 0.85 factor. Pre-register 1 primary metric per run; apply Holm–Bonferroni.</td><td><strong>Pass:</strong> primary metric gain <strong>≥2σ</strong> above <code>v5-continual</code> (and R0) after Holm–Bonferroni, AND every guard split within <strong>≥ −0.5 pp</strong>.</td><td>ML Lead · ~1 GPU-h/run × 3 seeds (~24–36 GPU-h)</td></tr>
+          <tr><td>S2.5</td><td>Post-S2 synthetic-share grid: <code>0 / 25 / 50%</code> on 1 backbone (expand to <code>75%</code> and 2nd backbone only if 50% beats 25% by ≥1σ).</td><td><strong>Stopping rule:</strong> stop expanding grid if 50% ≤ 25% on macro dev.</td><td>ML Lead · ~9 GPU-h</td></tr>
+          <tr><td>S3</td><td>Greedy forward stacking of S2 winners (3 seeds × 2 backbones); re-test pairwise interactions.</td><td><strong>Pass:</strong> stack beats the <em>best single S2 run</em> by <strong>≥2σ</strong> AND all guard splits ≥ −0.5 pp.</td><td>ML Lead · ~12–18 GPU-h</td></tr>
+          <tr><td>S4</td><td>Seed soup (if S1 barrier check passed), H1-only UB↔MB mutual distillation, re-calibrate gate on <code>calib</code>, export FP16/CT2, Rust parity tests, then <strong>ONE</strong> final test evaluation.</td><td><strong>Pass:</strong> paired bootstrap <code>p &lt; 0.05</code> vs v5 and <code>v5-continual</code>, Rust parity passes, <code>verify_paper_claims.py</code> passes.</td><td>ML + Runtime Lead · ~6 GPU-h</td></tr>
+        </tbody>
+      </table>
+
+      <h3>Pre-registered primary metrics &amp; guards</h3>
+      <ul>
+        <li><strong>Primary by run:</strong> R1 (L2) → OOD <code>tool acc</code> &amp; Stratum F EM; R2 (L3) → Stratum A wrong-call &amp; mixed <code>all_EM</code>; R3 (L5) → permutation-consistency &amp; DecideBench 1-pass Acc; R4 (L4) → macro dev <code>exact_call</code>; R5 (L9) → DecideBench Pair Acc / Same-Pred (+ multi-arg OOD if A1 active); R6 (L8) → 3-way Tier-1 macro mean.</li>
+        <li><strong>Guards (all runs):</strong> ID Stratum F EM on <code>hermes_eval</code> and <code>xlam_eval</code> (≥ −0.5 pp), BFCL <code>simple</code>/<code>multiple</code>, B=1 latency (unchanged except L1 feature calc &lt;1 ms), and Rust/CT2 export parity.</li>
+      </ul>
+    </section>
+
+    <!-- ============================================================ -->
+    <section id="sec-7">
+      <h2>7. Contrastive method disposition table</h2>
+      <table>
+        <thead><tr><th>Method</th><th>Status in v6</th><th>Reason &amp; Detail Link</th></tr></thead>
+        <tbody>
+          <tr><td><a href="#m-a1">A1. Symmetric Slot↔Span InfoNCE</a></td><td class="y">Modify, conditional (S0 ≥5%)</td><td>Per-slot candidate axis needs <code>(start,end)</code> matching across same-type slots.</td></tr>
+          <tr><td><a href="#m-a2">A2. Hard-Candidate / Near-Boundary Margin</a></td><td class="y">Modify → L6 (S0 ≥5%)</td><td>Restrict to near-boundary / overlapping candidates.</td></tr>
+          <tr><td><a href="#m-a3">A3. Multi-Span ZLPR</a></td><td class="r">Drop</td><td>Absolute thresholds conflict with softmax-normalized decoder; calibration shift.</td></tr>
+          <tr><td><a href="#m-b1">B1. Drop-Gold + Gate-Aligned Margin</a></td><td class="g">Modify → L3 / G4</td><td>Use resolver's gate quantity (<code>joint_margin</code> / top-tool prob), not <code>logsumexp</code>. Keep <code>distractor_f</code> positive.</td></tr>
+          <tr><td><a href="#m-b2">B2. &lt;|none|&gt; Anchor SupCon</a></td><td class="r">Drop for v6</td><td>Packed <code>build_input_multi</code> renders <code>&lt;|none|&gt;</code>, but SupCon alters H1 calibration and Rust parity expectations.</td></tr>
+          <tr><td><a href="#m-b3">B3. Slot Groundability Margin</a></td><td class="y">Defer</td><td>Fold into L3 if S0 shows missing-value errors dominate; gates Tier-2 N6.</td></tr>
+          <tr><td><a href="#m-c1">C1. Minimal-Pair / Counterfactual</a></td><td class="g">Keep → L9 / G4</td><td>Same-schema contrasting pairs via paired sampler; targets DecideBench &amp; agentic intent flips.</td></tr>
+          <tr><td><a href="#m-c2">C2. Cross-Schema Hard-Neg Packing</a></td><td class="g">Keep → L9</td><td>Zero loss change, train-only tool index. Independent of <code>batch_size = 4</code>.</td></tr>
+          <tr><td><a href="#m-c3">C3. Prefix-Causal Dual-View InfoNCE</a></td><td class="y">Defer</td><td>v4.1 only; anchors live in suffix; <code>batch_size = 4</code> gives too few in-batch negatives.</td></tr>
+          <tr><td><a href="#m-d1">D1 / D2. Invariance &amp; Equivariance</a></td><td class="g">Keep → L5</td><td><code>shuffle_f</code> = invariance KL; <code>swap_f</code> = equivariance pair (different gold call). Needs paired sampler.</td></tr>
+          <tr><td><a href="#m-e1">E1. Two-Stage Warmup</a></td><td class="y">Defer</td><td>Redundant with warm start from v5.</td></tr>
+          <tr><td><a href="#m-e2">E2. Hard-Case Mining</a></td><td class="g">Keep → L4</td><td>S0 measures actual train error first; choose OOF mining vs. flip-mining from data.</td></tr>
+          <tr><td><a href="#m-f1">F1. Whole-Call Ranking</a></td><td class="y">Defer</td><td>Decoder is non-differentiable and costly; not DPO (no reference). Revisit after S3.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- ============================================================ -->
+    <section id="sec-8">
+      <h2>8. Open items (when configuring env)</h2>
+      <div class="callout d"><b class="t">Decisions to pin during env setup</b>
+        <ul>
+          <li><strong>Exact model IDs:</strong> pin exact HF/API IDs for the generator (placeholder <code>qwen 3.8 flash</code>) and independent verifier (distinct from <code>google/gemma-4-26B-A4B-it</code> and <code>gpt-oss-120b</code>).</li>
+          <li><strong>Primary S3 optimization metric:</strong> confirm equal-weight Tier-1 macro mean vs. prioritizing one axis.</li>
+          <li><strong>Human audit staffing:</strong> confirm who audits the ~300-row Tier-1 gold set (and pilot spot check), or independent frontier LLM judge + 100-row human spot check.</li>
+          <li><strong>Tier 2/3 boundary:</strong> confirm Tier 2 moves to v6.1 and whether Tier 3 is in scope.</li>
+          <li><strong>Compute budget:</strong> confirm GPU hours (~50–70 GPU-h for full S0–S4 on 1 backbone + S3/S4 on 2nd backbone).</li>
+          <li><strong>Re-openable locked decision — template:</strong> default stays on v5 packed template (recommended). Only re-open for v4.1 prefix-causal v6 if KV-cache latency outweighs drop-in v5 parity.</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- ============================================================ -->
+    <!-- PART II: CONTRASTIVE TECHNICAL REFERENCE                     -->
+    <!-- ============================================================ -->
+    <div class="part-banner">
+      <div class="kicker">Part II · Technical Reference</div>
+      <h2>Contrastive Training Methods, Equations &amp; Figures</h2>
+      <p>Complete architectural and mathematical reference for all 6 contrastive families (13 methods) evaluated for SpanCall v6, with each method explicitly tagged by its post-review status from Part I.</p>
+    </div>
+
+    <section id="sec-9">
+      <h2>9. Architecture &amp; Training-Only Contrastive Hook Points</h2>
+      <p>
+        Every contrastive loss attaches to existing tensors of <code>LeanSpanCallModel</code> (<code>spancall/lean/model.py</code>) during training only and is discarded at export time, preserving identical backbone/head weights for Rust Metal and CTranslate2 inference.
+      </p>
+      <figure>
+        <svg viewBox="0 0 980 420" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="SpanCall v6 Contrastive Hook Points">
+          <defs>
+            <marker id="h-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1L10 5L0 9z" fill="var(--svg-muted)"/></marker>
+            <marker id="h-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1L10 5L0 9z" fill="var(--accent)"/></marker>
+            <marker id="h-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1L10 5L0 9z" fill="var(--accent-2)"/></marker>
+            <marker id="h-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1L10 5L0 9z" fill="var(--purple)"/></marker>
+            <marker id="h-warn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1L10 5L0 9z" fill="var(--warn)"/></marker>
+          </defs>
+          <g font-family="-apple-system,Segoe UI,sans-serif">
+          <rect x="14" y="14" width="952" height="226" rx="12" fill="var(--svg-bg)" stroke="var(--svg-stroke)" stroke-width="1.2"/>
+          <text x="30" y="36" fill="var(--success)" font-size="11.5" font-weight="700" letter-spacing="0.05em">INFERENCE-PRESERVED CORE (EXPORTED TO RUST / CANDLE / CT2 — ZERO EXTRA ENCODER LATENCY)</text>
+
+          <rect x="14" y="256" width="952" height="152" rx="12" fill="var(--svg-panel-2)" stroke="var(--purple)" stroke-dasharray="6 4" stroke-width="1.2"/>
+          <text x="30" y="278" fill="var(--purple)" font-size="11.5" font-weight="700" letter-spacing="0.05em">TRAINING-ONLY CONTRASTIVE LOSS &amp; SAMPLING LAYER (DISCARDED AT EXPORT)</text>
+
+          <rect x="30" y="58" width="165" height="145" rx="8" fill="var(--svg-panel)" stroke="var(--svg-stroke)"/>
+          <text x="112" y="82" text-anchor="middle" fill="var(--svg-text)" font-size="13" font-weight="700">Input Sequence</text>
+          <text x="112" y="102" text-anchor="middle" fill="var(--svg-muted)" font-size="11">[CLS] + Packed Schema</text>
+          <text x="112" y="120" text-anchor="middle" fill="var(--accent)" font-size="11">&lt;|tool|&gt; &lt;|param|&gt; &lt;|none|&gt;</text>
+          <text x="112" y="138" text-anchor="middle" fill="var(--svg-muted)" font-size="11">+ Context + Utterance</text>
+          <rect x="42" y="152" width="141" height="38" rx="5" fill="var(--svg-blue-bg)" stroke="var(--accent)" stroke-opacity="0.5"/>
+          <text x="112" y="168" text-anchor="middle" fill="var(--accent)" font-size="10.5" font-weight="600">Paired Views / Hard Negs</text>
+          <text x="112" y="182" text-anchor="middle" fill="var(--svg-muted)" font-size="10">(batch_size = 4, accum = 8)</text>
+
+          <rect x="235" y="58" width="185" height="145" rx="8" fill="var(--svg-blue-bg)" stroke="var(--accent)" stroke-width="1.5"/>
+          <text x="327" y="86" text-anchor="middle" fill="var(--svg-text)" font-size="13.5" font-weight="700">Shared Encoder</text>
+          <text x="327" y="106" text-anchor="middle" fill="var(--accent)" font-size="11.5">ModernBERT-large (8K)</text>
+          <text x="327" y="122" text-anchor="middle" fill="var(--accent)" font-size="11.5">UltraBERT-380M (32K)</text>
+          <line x1="255" y1="136" x2="400" y2="136" stroke="var(--svg-stroke)"/>
+          <text x="327" y="154" text-anchor="middle" fill="var(--svg-muted)" font-size="11">Warm-start from v5</text>
+          <text x="327" y="170" text-anchor="middle" fill="var(--accent-2)" font-size="11">layerwise_decay = 1.0</text>
+          <text x="327" y="190" text-anchor="middle" fill="var(--svg-text)" font-size="11" font-family="monospace">H ∈ R^(B × L × d)</text>
+
+          <rect x="460" y="58" width="155" height="65" rx="8" fill="var(--svg-teal-bg)" stroke="var(--accent-2)"/>
+          <text x="537" y="80" text-anchor="middle" fill="var(--svg-text)" font-size="12.5" font-weight="700">H1: ToolHead</text>
+          <text x="537" y="97" text-anchor="middle" fill="var(--svg-muted)" font-size="10.5">MLP([H_anchor ; H_CLS])</text>
+          <text x="537" y="113" text-anchor="middle" fill="var(--accent-2)" font-size="10.5" font-family="monospace">z_tool ∈ R^(B × T)</text>
+
+          <rect x="460" y="138" width="155" height="65" rx="8" fill="var(--svg-purple-bg)" stroke="var(--purple)"/>
+          <text x="537" y="160" text-anchor="middle" fill="var(--svg-text)" font-size="12.5" font-weight="700">H3: LeanPointerHead</text>
+          <text x="537" y="177" text-anchor="middle" fill="var(--svg-muted)" font-size="10.5">q_k^T K_s + q_k^T K_e + r</text>
+          <text x="537" y="193" text-anchor="middle" fill="var(--purple)" font-size="10.5" font-family="monospace">M ∈ R^(B × K × C)</text>
+
+          <rect x="665" y="88" width="138" height="84" rx="8" fill="var(--svg-green-bg)" stroke="var(--success)"/>
+          <text x="734" y="112" text-anchor="middle" fill="var(--svg-text)" font-size="12.5" font-weight="700">Resolver &amp; Gate</text>
+          <text x="734" y="131" text-anchor="middle" fill="var(--svg-muted)" font-size="10.5">joint_margin / hit</text>
+          <text x="734" y="148" text-anchor="middle" fill="var(--success)" font-size="10.5">+ L1 gate (if promoted)</text>
+
+          <rect x="838" y="96" width="112" height="68" rx="8" fill="var(--svg-panel)" stroke="var(--success)" stroke-dasharray="3 2"/>
+          <text x="894" y="121" text-anchor="middle" fill="var(--success)" font-size="12" font-weight="700">v6 Weights</text>
+          <text x="894" y="139" text-anchor="middle" fill="var(--svg-muted)" font-size="10.5">Drop-in for</text>
+          <text x="894" y="153" text-anchor="middle" fill="var(--svg-muted)" font-size="10.5">Rust / CT2</text>
+
+          <line x1="195" y1="130" x2="233" y2="130" stroke="var(--svg-muted)" stroke-width="1.6" marker-end="url(#h-arr)"/>
+          <line x1="420" y1="109" x2="458" y2="92" stroke="var(--accent-2)" stroke-width="1.6" marker-end="url(#h-teal)"/>
+          <line x1="420" y1="152" x2="458" y2="170" stroke="var(--purple)" stroke-width="1.6" marker-end="url(#h-purple)"/>
+          <line x1="615" y1="92" x2="663" y2="118" stroke="var(--svg-muted)" stroke-width="1.5" marker-end="url(#h-arr)"/>
+          <line x1="615" y1="170" x2="663" y2="144" stroke="var(--svg-muted)" stroke-width="1.5" marker-end="url(#h-arr)"/>
+          <line x1="803" y1="130" x2="836" y2="130" stroke="var(--success)" stroke-width="1.5" marker-end="url(#h-arr)"/>
+
+          <!-- Training-only boxes -->
+          <rect x="30" y="294" width="175" height="98" rx="8" fill="var(--svg-blue-bg)" stroke="var(--accent)"/>
+          <text x="117" y="314" text-anchor="middle" fill="var(--accent)" font-size="11.5" font-weight="700">Family D (L5) · KEEP</text>
+          <text x="117" y="332" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">• shuffle_f invariance KL</text>
+          <text x="117" y="348" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">• swap_f equivariance pair</text>
+          <text x="117" y="366" text-anchor="middle" fill="var(--svg-muted)" font-size="10">(paired micro-batch sampler)</text>
+          <text x="117" y="382" text-anchor="middle" fill="var(--svg-muted)" font-size="9.5">C3 Prefix-KV InfoNCE [Defer]</text>
+
+          <rect x="220" y="294" width="180" height="98" rx="8" fill="var(--svg-teal-bg)" stroke="var(--accent-2)"/>
+          <text x="310" y="314" text-anchor="middle" fill="var(--accent-2)" font-size="11.5" font-weight="700">Family B (L3/G4) · KEEP</text>
+          <text x="310" y="332" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">• Drop-gold + real-gate margin</text>
+          <text x="310" y="348" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">• distractor_f stays positive</text>
+          <text x="310" y="366" text-anchor="middle" fill="var(--svg-muted)" font-size="10">B3 slot groundability [Defer]</text>
+          <text x="310" y="382" text-anchor="middle" fill="var(--danger)" font-size="9.5">B2 &lt;|none|&gt; SupCon [Drop]</text>
+
+          <rect x="415" y="294" width="180" height="98" rx="8" fill="var(--svg-purple-bg)" stroke="var(--purple)"/>
+          <text x="505" y="314" text-anchor="middle" fill="var(--purple)" font-size="11.5" font-weight="700">Family A (L6/L9) · COND.</text>
+          <text x="505" y="332" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">• A1 Sym Slot↔Span (if S0≥5%)</text>
+          <text x="505" y="348" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">• A2 Near-boundary (if S0≥5%)</text>
+          <text x="505" y="366" text-anchor="middle" fill="var(--svg-muted)" font-size="10">(same-type span matching)</text>
+          <text x="505" y="382" text-anchor="middle" fill="var(--danger)" font-size="9.5">A3 ZLPR [Drop]</text>
+
+          <rect x="610" y="294" width="175" height="98" rx="8" fill="var(--svg-warn-bg)" stroke="var(--warn)"/>
+          <text x="697" y="314" text-anchor="middle" fill="var(--warn)" font-size="11.5" font-weight="700">Family C &amp; E (L4/L9) · KEEP</text>
+          <text x="697" y="332" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">• C1 Minimal-pair margin</text>
+          <text x="697" y="348" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">• C2 Hard-neg tool packing</text>
+          <text x="697" y="366" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">• E2 OOF / flip mining (L4)</text>
+          <text x="697" y="382" text-anchor="middle" fill="var(--svg-muted)" font-size="9.5">E1 2-stage warmup [Defer]</text>
+
+          <rect x="800" y="294" width="150" height="98" rx="8" fill="var(--svg-panel)" stroke="var(--svg-stroke)"/>
+          <text x="875" y="314" text-anchor="middle" fill="var(--svg-muted)" font-size="11.5" font-weight="700">Family F · DEFER</text>
+          <text x="875" y="334" text-anchor="middle" fill="var(--svg-muted)" font-size="10.5">• F1 Whole-call listwise</text>
+          <text x="875" y="350" text-anchor="middle" fill="var(--svg-muted)" font-size="10.5">  ranking over decoded</text>
+          <text x="875" y="366" text-anchor="middle" fill="var(--svg-muted)" font-size="10.5">  beams (revisit post-S3)</text>
+
+          <path d="M 327 203 L 327 248 L 117 248 L 117 292" fill="none" stroke="var(--accent)" stroke-dasharray="4 3" stroke-width="1.3" marker-end="url(#h-blue)"/>
+          <path d="M 537 123 L 537 131 L 436 131 L 436 266 L 310 266 L 310 292" fill="none" stroke="var(--accent-2)" stroke-dasharray="4 3" stroke-width="1.3" marker-end="url(#h-teal)"/>
+          <path d="M 537 203 L 537 272 L 505 272 L 505 292" fill="none" stroke="var(--purple)" stroke-dasharray="4 3" stroke-width="1.3" marker-end="url(#h-purple)"/>
+          <path d="M 734 172 L 734 266 L 697 266 L 697 292" fill="none" stroke="var(--warn)" stroke-dasharray="4 3" stroke-width="1.3" marker-end="url(#h-warn)"/>
+          </g>
+        </svg>
+        <figcaption><strong>Figure 6 — SpanCall v6 Contrastive Hook Points (Post-Review).</strong> Every active, conditional, deferred, and dropped family mapped onto the actual <code>LeanSpanCallModel</code> tensors.</figcaption>
+      </figure>
+    </section>
+
+    <!-- ============================================================ -->
+    <section id="sec-10">
+      <h2>10. Family A — Intra-Sample Structural Contrast</h2>
+
+      <div class="method-card" id="m-a1">
+        <div class="method-header">
+          <h3 class="method-title">A1. Symmetric Slot ↔ Span InfoNCE (Same-Type Slots via Span Matching)</h3>
+          <div class="tags"><span class="tag y">Status: Conditional (S0 ≥5% collisions)</span><span class="tag b">Lever: L9</span></div>
+        </div>
+        <p>
+          Because <code>M(k, c)</code> is type-filtered per slot, slot <code>k'</code> only shares candidates with slot <code>k</code> when both share a compatible entity/type class (e.g., <code>origin</code> vs. <code>destination</code>, <code>start_date</code> vs. <code>end_date</code>). Match spans by <code>(start, end)</code> across same-type active slots (scoring from raw <code>start_logits + end_logits + r</code>) and add column-wise InfoNCE over uniquely owned gold spans:
+        </p>
+        <div class="mono">L_row = (1 / |K_pos|)  Σ_{k ∈ K_pos}  [ logsumexp_c( M(k, c) / temp ) - M(k, c*_k) / temp ]
+L_col = (1 / |K_uniq|) Σ_{k ∈ K_uniq} [ logsumexp_{k' ∈ SameType(k)}( M(k', c*_k) / temp ) - M(k, c*_k) / temp ]</div>
+      </div>
+
+      <figure>
+        <svg viewBox="0 0 920 278" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Symmetric Slot-Span Matrix">
+          <defs>
+            <marker id="a1-b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1L10 5L0 9z" fill="var(--accent)"/></marker>
+            <marker id="a1-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1L10 5L0 9z" fill="var(--purple)"/></marker>
+          </defs>
+          <g font-family="-apple-system,Segoe UI,sans-serif">
+          <rect x="16" y="14" width="420" height="250" rx="10" fill="var(--svg-bg)" stroke="var(--svg-stroke)"/>
+          <text x="226" y="38" text-anchor="middle" fill="var(--svg-muted)" font-size="12.5" font-weight="700">v5: Row-Only Softmax (Per-Slot Candidate Axis)</text>
+          <text x="155" y="68" text-anchor="middle" fill="var(--svg-muted)" font-size="11">"NYC"</text>
+          <text x="225" y="68" text-anchor="middle" fill="var(--svg-muted)" font-size="11">"LAX"</text>
+          <text x="295" y="68" text-anchor="middle" fill="var(--svg-muted)" font-size="11">"May 4"</text>
+          <text x="365" y="68" text-anchor="middle" fill="var(--svg-muted)" font-size="11">"2"</text>
+          <text x="108" y="102" text-anchor="end" fill="var(--svg-text)" font-size="11.5" font-family="monospace">origin</text>
+          <text x="108" y="144" text-anchor="end" fill="var(--svg-text)" font-size="11.5" font-family="monospace">dest</text>
+          <text x="108" y="186" text-anchor="end" fill="var(--svg-text)" font-size="11.5" font-family="monospace">date</text>
+
+          <rect x="122" y="80" width="64" height="34" rx="5" fill="var(--svg-green-bg)" stroke="var(--success)"/><text x="154" y="101" text-anchor="middle" fill="var(--success)" font-size="11" font-weight="700">+pos</text>
+          <rect x="192" y="80" width="64" height="34" rx="5" fill="var(--svg-panel)" stroke="var(--svg-stroke)"/><text x="224" y="101" text-anchor="middle" fill="var(--svg-muted)" font-size="11">neg</text>
+          <rect x="262" y="80" width="64" height="34" rx="5" fill="var(--svg-panel-2)" stroke="var(--svg-stroke)" stroke-dasharray="2 2"/><text x="294" y="101" text-anchor="middle" fill="var(--svg-muted)" font-size="9.5">type-mask</text>
+          <rect x="332" y="80" width="64" height="34" rx="5" fill="var(--svg-panel-2)" stroke="var(--svg-stroke)" stroke-dasharray="2 2"/>
+
+          <rect x="122" y="122" width="64" height="34" rx="5" fill="var(--svg-red-bg)" stroke="var(--danger)" stroke-dasharray="3 2"/><text x="154" y="143" text-anchor="middle" fill="var(--danger)" font-size="10.5" font-weight="600">collision!</text>
+          <rect x="192" y="122" width="64" height="34" rx="5" fill="var(--svg-green-bg)" stroke="var(--success)"/><text x="224" y="143" text-anchor="middle" fill="var(--success)" font-size="11" font-weight="700">+pos</text>
+          <rect x="262" y="122" width="64" height="34" rx="5" fill="var(--svg-panel-2)" stroke="var(--svg-stroke)" stroke-dasharray="2 2"/>
+          <rect x="332" y="122" width="64" height="34" rx="5" fill="var(--svg-panel-2)" stroke="var(--svg-stroke)" stroke-dasharray="2 2"/>
+
+          <rect x="122" y="164" width="64" height="34" rx="5" fill="var(--svg-panel-2)" stroke="var(--svg-stroke)" stroke-dasharray="2 2"/>
+          <rect x="192" y="164" width="64" height="34" rx="5" fill="var(--svg-panel-2)" stroke="var(--svg-stroke)" stroke-dasharray="2 2"/>
+          <rect x="262" y="164" width="64" height="34" rx="5" fill="var(--svg-green-bg)" stroke="var(--success)"/><text x="294" y="185" text-anchor="middle" fill="var(--success)" font-size="11" font-weight="700">+pos</text>
+          <rect x="332" y="164" width="64" height="34" rx="5" fill="var(--svg-panel-2)" stroke="var(--svg-stroke)" stroke-dasharray="2 2"/>
+
+          <line x1="122" y1="216" x2="392" y2="216" stroke="var(--accent)" stroke-width="2" marker-end="url(#a1-b)"/>
+          <text x="258" y="236" text-anchor="middle" fill="var(--accent)" font-size="11">Row softmax only: same-type slots (origin/dest) can collide</text>
+          <text x="258" y="252" text-anchor="middle" fill="var(--svg-muted)" font-size="10">Type filtering already isolates cross-type slots (e.g. date)</text>
+
+          <rect x="466" y="14" width="438" height="250" rx="10" fill="var(--svg-bg)" stroke="var(--purple)" stroke-width="1.4"/>
+          <text x="685" y="38" text-anchor="middle" fill="var(--svg-text)" font-size="12.5" font-weight="700">v6 (A1): Same-Type Span-Matched Column InfoNCE</text>
+          <text x="605" y="68" text-anchor="middle" fill="var(--svg-muted)" font-size="11">"NYC"</text>
+          <text x="675" y="68" text-anchor="middle" fill="var(--svg-muted)" font-size="11">"LAX"</text>
+          <text x="745" y="68" text-anchor="middle" fill="var(--svg-muted)" font-size="11">"May 4"</text>
+          <text x="815" y="68" text-anchor="middle" fill="var(--svg-muted)" font-size="11">"2"</text>
+          <text x="558" y="102" text-anchor="end" fill="var(--svg-text)" font-size="11.5" font-family="monospace">origin</text>
+          <text x="558" y="144" text-anchor="end" fill="var(--svg-text)" font-size="11.5" font-family="monospace">dest</text>
+          <text x="558" y="186" text-anchor="end" fill="var(--svg-text)" font-size="11.5" font-family="monospace">date</text>
+
+          <rect x="568" y="75" width="72" height="86" rx="6" fill="var(--svg-purple-bg)" stroke="var(--purple)" stroke-dasharray="3 2"/>
+          <rect x="638" y="75" width="72" height="86" rx="6" fill="var(--svg-purple-bg)" stroke="var(--purple)" stroke-dasharray="3 2"/>
+
+          <rect x="572" y="80" width="64" height="34" rx="5" fill="var(--svg-green-bg)" stroke="var(--success)"/><text x="604" y="101" text-anchor="middle" fill="var(--success)" font-size="11" font-weight="700">+pos</text>
+          <rect x="642" y="80" width="64" height="34" rx="5" fill="var(--svg-panel)" stroke="var(--svg-stroke)"/><text x="674" y="101" text-anchor="middle" fill="var(--purple)" font-size="10.5" font-weight="600">push ↓</text>
+          <rect x="712" y="80" width="64" height="34" rx="5" fill="var(--svg-panel-2)" stroke="var(--svg-stroke)" stroke-dasharray="2 2"/>
+          <rect x="782" y="80" width="64" height="34" rx="5" fill="var(--svg-panel-2)" stroke="var(--svg-stroke)" stroke-dasharray="2 2"/>
+
+          <rect x="572" y="122" width="64" height="34" rx="5" fill="var(--svg-panel)" stroke="var(--svg-stroke)"/><text x="604" y="143" text-anchor="middle" fill="var(--purple)" font-size="10.5" font-weight="600">push ↓</text>
+          <rect x="642" y="122" width="64" height="34" rx="5" fill="var(--svg-green-bg)" stroke="var(--success)"/><text x="674" y="143" text-anchor="middle" fill="var(--success)" font-size="11" font-weight="700">+pos</text>
+          <rect x="712" y="122" width="64" height="34" rx="5" fill="var(--svg-panel-2)" stroke="var(--svg-stroke)" stroke-dasharray="2 2"/>
+          <rect x="782" y="122" width="64" height="34" rx="5" fill="var(--svg-panel-2)" stroke="var(--svg-stroke)" stroke-dasharray="2 2"/>
+
+          <rect x="572" y="164" width="64" height="34" rx="5" fill="var(--svg-panel-2)" stroke="var(--svg-stroke)" stroke-dasharray="2 2"/>
+          <rect x="642" y="164" width="64" height="34" rx="5" fill="var(--svg-panel-2)" stroke="var(--svg-stroke)" stroke-dasharray="2 2"/>
+          <rect x="712" y="164" width="64" height="34" rx="5" fill="var(--svg-green-bg)" stroke="var(--success)"/><text x="744" y="185" text-anchor="middle" fill="var(--success)" font-size="11" font-weight="700">+pos</text>
+          <rect x="782" y="164" width="64" height="34" rx="5" fill="var(--svg-panel-2)" stroke="var(--svg-stroke)" stroke-dasharray="2 2"/>
+
+          <line x1="572" y1="216" x2="842" y2="216" stroke="var(--accent)" stroke-width="2" marker-end="url(#a1-b)"/>
+          <line x1="872" y1="80" x2="872" y2="156" stroke="var(--purple)" stroke-width="2" marker-end="url(#a1-p)"/>
+          <text x="708" y="236" text-anchor="middle" fill="var(--accent)" font-size="11">Column InfoNCE restricted to same-type slots matched by (start, end)</text>
+          <text x="708" y="252" text-anchor="middle" fill="var(--success)" font-size="10">Activated only if S0 confirms same-type slot collisions ≥ 5%</text>
+          </g>
+        </svg>
+        <figcaption><strong>Figure 7 — Method A1 (Same-Type Span-Matched Slot ↔ Span InfoNCE).</strong> Scoped specifically to same-type colliding slots because type masks already isolate cross-type candidates.</figcaption>
+      </figure>
+
+      <div class="grid-2">
+        <div class="method-card" id="m-a2" style="margin:0">
+          <div class="method-header">
+            <h3 class="method-title">A2. Near-Boundary Hard-Candidate Margin</h3>
+            <div class="tags"><span class="tag y">Conditional → L6 (S0 ≥5%)</span></div>
+          </div>
+          <p>Enforce margin <code>m_s</code> specifically against overlapping / off-by-one-token boundary candidates (<code>c ∈ Overlap(c*)</code>) while preserving exact-boundary targets:</p>
+          <div class="mono">L_A2 = softplus( m_s - (M(k, c*) - max_{c ∈ Overlap(c*)} M(k, c)) )</div>
+        </div>
+
+        <div class="method-card" id="m-a3" style="margin:0">
+          <div class="method-header">
+            <h3 class="method-title">A3. Multi-Span ZLPR Contrast</h3>
+            <div class="tags"><span class="tag r">Status: DROPPED</span></div>
+          </div>
+          <p>ZLPR introduces an absolute logit threshold <code>δ</code>, which conflicts with SpanCall's softmax-normalized candidate decoder and causes calibration shift. Dropped for v6.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ -->
+    <section id="sec-11">
+      <h2>11. Family B — Groundability &amp; Gate-Aligned Contrast</h2>
+
+      <div class="method-card" id="m-b1">
+        <div class="method-header">
+          <h3 class="method-title">B1. Multi-Task Hard Negatives + Real-Gate Margin</h3>
+          <div class="tags"><span class="tag g">Status: KEEP → L3 / G4</span><span class="tag b">High ROI</span></div>
+        </div>
+        <p>
+          Build must-abstain negatives from <code>abstention_a</code>, <code>ambiguous_a</code>, <code>adversarial_r7</code>, filtered drop-gold-tool rows, and G4 synthetic negatives (Normal, Agentic, Decision). <strong>Crucial rule:</strong> keep <code>distractor_f</code> as a Stratum F <em>positive</em> (it stays callable). Apply the contrastive margin directly on the quantity the resolver/router actually gates on — <code>g(x) = joint_margin(x)</code> (or top-tool prob margin) — <strong>not</strong> <code>logsumexp(z_tool)</code> (which scales with <code>T</code>), and mask H3 pointer loss on abstain rows:
+        </p>
+        <div class="mono">L_B1 = mean_{i ∈ F, j ∈ A_neg} [ softplus( m_g - (g(x_i) - g(x_j)) ) ]
+     where g(x) = resolver gate signal (joint_margin / top-1 vs top-2 tool margin)</div>
+      </div>
+
+      <figure>
+        <svg viewBox="0 0 920 268" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Gate-Aligned Hard Negative Contrast">
+          <defs><marker id="b1-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1L10 5L0 9z" fill="var(--svg-muted)"/></marker></defs>
+          <g font-family="-apple-system,Segoe UI,sans-serif">
+          <rect x="18" y="20" width="265" height="96" rx="8" fill="var(--svg-green-bg)" stroke="var(--success)"/>
+          <text x="150" y="42" text-anchor="middle" fill="var(--success)" font-size="12.5" font-weight="700">Callable Positive (x⁺ ∈ F)</text>
+          <text x="150" y="62" text-anchor="middle" fill="var(--svg-text)" font-size="11">• Natural F + distractor_f (stays F!)</text>
+          <text x="150" y="79" text-anchor="middle" fill="var(--svg-text)" font-size="11">• G1/G2/G3 verified synthetic F</text>
+          <text x="150" y="100" text-anchor="middle" fill="var(--success)" font-size="10.5" font-family="monospace">g(x⁺) = joint_margin → HIGH</text>
+
+          <rect x="18" y="146" width="265" height="102" rx="8" fill="var(--svg-red-bg)" stroke="var(--danger)"/>
+          <text x="150" y="168" text-anchor="middle" fill="var(--danger)" font-size="12.5" font-weight="700">Must-Abstain Negative (x⁻ ∈ A_neg)</text>
+          <text x="150" y="187" text-anchor="middle" fill="var(--svg-text)" font-size="10.5">• abstention_a / ambiguous_a / drop-gold</text>
+          <text x="150" y="203" text-anchor="middle" fill="var(--warn)" font-size="10.5">• G4 Normal + Agentic + Decision traps</text>
+          <text x="150" y="219" text-anchor="middle" fill="var(--svg-muted)" font-size="10">(pointer loss masked on x⁻)</text>
+          <text x="150" y="237" text-anchor="middle" fill="var(--danger)" font-size="10.5" font-family="monospace">g(x⁻) = joint_margin → LOW</text>
+
+          <rect x="322" y="76" width="152" height="114" rx="8" fill="var(--svg-blue-bg)" stroke="var(--accent)" stroke-width="1.4"/>
+          <text x="398" y="112" text-anchor="middle" fill="var(--svg-text)" font-size="13" font-weight="700">Shared Encoder</text>
+          <text x="398" y="132" text-anchor="middle" fill="var(--accent)" font-size="11.5">+ H1 / H3 Heads</text>
+          <text x="398" y="154" text-anchor="middle" fill="var(--svg-muted)" font-size="10.5">batch_size = 4</text>
+
+          <rect x="514" y="20" width="388" height="228" rx="10" fill="var(--svg-bg)" stroke="var(--accent-2)"/>
+          <text x="708" y="44" text-anchor="middle" fill="var(--svg-text)" font-size="13" font-weight="700">Resolver Gate Score Space g(x)</text>
+          <line x1="544" y1="134" x2="872" y2="134" stroke="var(--svg-stroke)" stroke-width="2"/>
+
+          <circle cx="588" cy="134" r="6.5" fill="var(--danger)"/>
+          <circle cx="606" cy="123" r="6" fill="var(--danger)" opacity="0.85"/>
+          <circle cx="622" cy="142" r="6" fill="var(--danger)" opacity="0.85"/>
+          <text x="604" y="172" text-anchor="middle" fill="var(--danger)" font-size="11" font-weight="600">Must-Abstain (A_neg)</text>
+          <text x="604" y="187" text-anchor="middle" fill="var(--svg-muted)" font-size="10">Normal / Agentic / Decision</text>
+
+          <rect x="656" y="84" width="102" height="100" rx="6" fill="var(--svg-teal-bg)" stroke="var(--accent-2)" stroke-dasharray="4 3"/>
+          <line x1="707" y1="74" x2="707" y2="194" stroke="var(--accent-2)" stroke-width="2"/>
+          <text x="707" y="68" text-anchor="middle" fill="var(--accent-2)" font-size="11" font-weight="700">tau_acc_opt / L1 Gate</text>
+          <text x="707" y="112" text-anchor="middle" fill="var(--accent-2)" font-size="11" font-weight="700">Margin m_g</text>
+
+          <circle cx="798" cy="134" r="6.5" fill="var(--success)"/>
+          <circle cx="816" cy="122" r="6" fill="var(--success)" opacity="0.85"/>
+          <circle cx="834" cy="140" r="6" fill="var(--success)" opacity="0.85"/>
+          <text x="818" y="172" text-anchor="middle" fill="var(--success)" font-size="11" font-weight="600">Callable (F)</text>
+          <text x="818" y="187" text-anchor="middle" fill="var(--svg-muted)" font-size="10">incl. distractor_f</text>
+
+          <text x="708" y="226" text-anchor="middle" fill="var(--svg-muted)" font-size="10.5">Directly separates the quantity the production gate actually reads</text>
+
+          <line x1="283" y1="68" x2="320" y2="110" stroke="var(--success)" stroke-width="1.6" marker-end="url(#b1-arr)"/>
+          <line x1="283" y1="197" x2="320" y2="156" stroke="var(--danger)" stroke-width="1.6" marker-end="url(#b1-arr)"/>
+          <line x1="474" y1="133" x2="512" y2="133" stroke="var(--accent-2)" stroke-width="1.6" marker-end="url(#b1-arr)"/>
+          </g>
+        </svg>
+        <figcaption><strong>Figure 8 — Method B1 (Gate-Aligned Hard-Negative Margin).</strong> Contrasts callable turns (including <code>distractor_f</code>) against multi-task must-abstain negatives directly on the resolver's gate signal.</figcaption>
+      </figure>
+
+      <div class="grid-2">
+        <div class="method-card" id="m-b2" style="margin:0">
+          <div class="method-header">
+            <h3 class="method-title">B2. Explicit &lt;|none|&gt; Anchor SupCon</h3>
+            <div class="tags"><span class="tag r">Status: DROPPED for v6</span></div>
+          </div>
+          <p>Although packed <code>build_input_multi</code> already renders <code>&lt;|none|&gt;</code>, adding SupCon readout supervision changes H1 calibration and Rust parity expectations. Dropped for v6.</p>
+        </div>
+
+        <div class="method-card" id="m-b3" style="margin:0">
+          <div class="method-header">
+            <h3 class="method-title">B3. Slot-Level Groundability Margin</h3>
+            <div class="tags"><span class="tag y">Status: DEFERRED (gates Tier-2 N6)</span></div>
+          </div>
+          <p>Contrasts <code>max_c M(k,c)</code> on groundable vs. missing-argument slots. Fold into L3 only if S0 shows missing-value errors dominate; required prerequisite before Tier-2 N6 (clarification).</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ -->
+    <section id="sec-12">
+      <h2>12. Family C — Cross-Example &amp; Hard-Negative Contrast</h2>
+
+      <div class="method-card" id="m-c1">
+        <div class="method-header">
+          <h3 class="method-title">C1. Minimal-Pair / Counterfactual Contrast</h3>
+          <div class="tags"><span class="tag g">Status: KEEP → L9 / G4</span><span class="tag b">Paired Sampler</span></div>
+        </div>
+        <p>
+          Co-batch same-schema contrasting turns <code>(x_1, x_2)</code> (from DecideBench-style decision pairs, agentic next-hop flips, or normal intent flips) inside the same <code>batch_size = 4</code> micro-batch and enforce simultaneous decision-flip margin + <code>H_CLS</code> repulsion:
+        </p>
+        <div class="mono">L_C1 = softplus( m_p - (z_1[t_1] - z_1[t_2]) ) + softplus( m_p - (z_2[t_2] - z_2[t_1]) )
+     + λ_rep · max(0, cos(H_CLS(x_1), H_CLS(x_2)) - ρ)</div>
+      </div>
+
+      <figure>
+        <svg viewBox="0 0 920 250" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Minimal-Pair Contrast">
+          <defs><marker id="c1-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1L10 5L0 9z" fill="var(--svg-muted)"/></marker></defs>
+          <g font-family="-apple-system,Segoe UI,sans-serif">
+          <rect x="20" y="14" width="880" height="34" rx="7" fill="var(--svg-blue-bg)" stroke="var(--accent)" stroke-opacity="0.5"/>
+          <text x="460" y="36" text-anchor="middle" fill="var(--accent)" font-size="12" font-weight="600">Shared Candidate Schema T = { cancel_order (t₁), check_order_status (t₂), refund_order (t₃) }</text>
+
+          <rect x="20" y="64" width="265" height="72" rx="8" fill="var(--svg-blue-bg)" stroke="var(--accent)"/>
+          <text x="152" y="84" text-anchor="middle" fill="var(--accent)" font-size="12" font-weight="700">Pair Member x₁ (gold = t₁)</text>
+          <text x="152" y="104" text-anchor="middle" fill="var(--svg-text)" font-size="11">"Please <tspan fill="var(--success)" font-weight="700">cancel</tspan> my order #4821"</text>
+          <text x="152" y="122" text-anchor="middle" fill="var(--svg-muted)" font-size="10">Co-batched via paired sampler</text>
+
+          <rect x="20" y="154" width="265" height="72" rx="8" fill="var(--svg-purple-bg)" stroke="var(--purple)"/>
+          <text x="152" y="174" text-anchor="middle" fill="var(--purple)" font-size="12" font-weight="700">Pair Member x₂ (gold = t₂)</text>
+          <text x="152" y="194" text-anchor="middle" fill="var(--svg-text)" font-size="11">"Please <tspan fill="var(--warn)" font-weight="700">check on</tspan> my order #4821"</text>
+          <text x="152" y="212" text-anchor="middle" fill="var(--svg-muted)" font-size="10">Minimal intent flip → different tool</text>
+
+          <rect x="330" y="72" width="140" height="56" rx="8" fill="var(--svg-panel)" stroke="var(--accent)"/>
+          <text x="400" y="97" text-anchor="middle" fill="var(--svg-text)" font-size="12" font-weight="700">Encoder + H1</text>
+          <text x="400" y="114" text-anchor="middle" fill="var(--accent)" font-size="10.5">z₁, H_CLS(x₁)</text>
+
+          <rect x="330" y="162" width="140" height="56" rx="8" fill="var(--svg-panel)" stroke="var(--purple)"/>
+          <text x="400" y="187" text-anchor="middle" fill="var(--svg-text)" font-size="12" font-weight="700">Encoder + H1</text>
+          <text x="400" y="204" text-anchor="middle" fill="var(--purple)" font-size="10.5">z₂, H_CLS(x₂)</text>
+          <line x1="400" y1="128" x2="400" y2="162" stroke="var(--svg-muted)" stroke-dasharray="3 3"/>
+
+          <rect x="520" y="64" width="380" height="162" rx="10" fill="var(--svg-warn-bg)" stroke="var(--warn)"/>
+          <text x="710" y="88" text-anchor="middle" fill="var(--warn)" font-size="13" font-weight="700">Cross-Pair Contrastive Objective (C1)</text>
+
+          <rect x="540" y="102" width="340" height="48" rx="6" fill="var(--svg-panel)" stroke="var(--svg-stroke)"/>
+          <text x="710" y="121" text-anchor="middle" fill="var(--svg-text)" font-size="11" font-family="monospace">1. Logit Flip Margin:</text>
+          <text x="710" y="139" text-anchor="middle" fill="var(--success)" font-size="10.5" font-family="monospace">z₁[t₁] - z₁[t₂] ≥ m   AND   z₂[t₂] - z₂[t₁] ≥ m</text>
+
+          <rect x="540" y="160" width="340" height="50" rx="6" fill="var(--svg-panel)" stroke="var(--svg-stroke)"/>
+          <text x="710" y="179" text-anchor="middle" fill="var(--svg-text)" font-size="11" font-family="monospace">2. [CLS] Feature Repulsion:</text>
+          <text x="710" y="197" text-anchor="middle" fill="var(--purple)" font-size="10.5" font-family="monospace">cos(H_CLS(x₁), H_CLS(x₂)) ≤ ρ  (focus on diff tokens)</text>
+
+          <line x1="285" y1="100" x2="328" y2="100" stroke="var(--accent)" stroke-width="1.5" marker-end="url(#c1-arr)"/>
+          <line x1="285" y1="190" x2="328" y2="190" stroke="var(--purple)" stroke-width="1.5" marker-end="url(#c1-arr)"/>
+          <line x1="470" y1="100" x2="518" y2="124" stroke="var(--accent)" stroke-width="1.5" marker-end="url(#c1-arr)"/>
+          <line x1="470" y1="190" x2="518" y2="170" stroke="var(--purple)" stroke-width="1.5" marker-end="url(#c1-arr)"/>
+          </g>
+        </svg>
+        <figcaption><strong>Figure 9 — Method C1 (Minimal-Pair / Counterfactual Contrast).</strong> Putting same-schema contrasting turns in the same gradient step eliminates topic-prior collapse across Decision, Agentic, and Normal FC.</figcaption>
+      </figure>
+
+      <div class="grid-2">
+        <div class="method-card" id="m-c2" style="margin:0">
+          <div class="method-header">
+            <h3 class="method-title">C2. Cross-Schema Hard-Negative Tool Packing</h3>
+            <div class="tags"><span class="tag g">Status: KEEP → L9</span><span class="tag b">Zero Loss Change</span></div>
+          </div>
+          <p>Retrieve top-<code>k</code> nearest-neighbor tools from a <strong>train-only</strong> tool embedding index and pack them directly into the cross-encoder prompt as extra <code>&lt;|tool|&gt;</code> distractors. Works cleanly at <code>batch_size = 4</code> with no cross-batch leakage.</p>
+        </div>
+
+        <div class="method-card" id="m-c3" style="margin:0">
+          <div class="method-header">
+            <h3 class="method-title">C3. Prefix-Causal Dual-View In-Batch InfoNCE</h3>
+            <div class="tags"><span class="tag y">Status: DEFERRED (v4.1 only)</span></div>
+          </div>
+          <p>In <code>v4.1</code> prefix-causal mode, pooled prefix description tokens are query-blind, enabling leak-free in-batch InfoNCE. Deferred for v6 because (a) v6 stays on the v5 packed template and (b) micro-batch <code>batch_size = 4</code> (<code>grad_accum = 8</code>) yields too few in-batch negatives.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ -->
+    <section id="sec-13">
+      <h2>13. Families D, E &amp; F — Invariance, Mining &amp; Sequence Ranking</h2>
+      <div class="grid-2">
+        <div class="method-card" id="m-d1" style="margin:0">
+          <div class="method-header">
+            <h3 class="method-title">D1 / D2. Invariance (<code>shuffle_f</code>) &amp; Equivariance (<code>swap_f</code>)</h3>
+            <div class="tags"><span class="tag g">Status: KEEP → L5</span></div>
+          </div>
+          <p><strong>D1 (Invariance):</strong> pair <code>x</code> with its <code>shuffle_f</code> permutation <code>π(x)</code> in the same micro-batch; un-permute logits and apply symmetric KL. <strong>D2 (Equivariance):</strong> pair <code>x</code> with <code>swap_f(x)</code> — enforce tool-logit invariance while supervising the <em>swapped</em> gold span targets (never label-invariant KL on spans).</p>
+        </div>
+
+        <div class="method-card" id="m-e2" style="margin:0">
+          <div class="method-header">
+            <h3 class="method-title">E1 / E2. Warmup [Defer] &amp; Hard-Case Mining [Keep → L4]</h3>
+            <div class="tags"><span class="tag g">E2 → L4</span><span class="tag y">E1 Deferred</span></div>
+          </div>
+          <p id="m-e1"><strong>E1</strong> (two-stage contrastive warmup) is redundant with v5 warm-starting. <strong>E2 (L4)</strong> uses S0's measured train error rate to pick group-by-tool OOF error mining (if train error ≥3%) or perturbation-flip / UB-vs-MB disagreement mining (if scarce).</p>
+        </div>
+      </div>
+
+      <div class="method-card" id="m-f1">
+        <div class="method-header">
+          <h3 class="method-title">F1. Whole-Call Listwise Ranking over Decoded Hypotheses</h3>
+          <div class="tags"><span class="tag y">Status: DEFERRED (revisit post-S3)</span></div>
+        </div>
+        <p>Ranks the gold call <code>y*</code> against top-<code>N</code> decoded beams + empty call <code>y_∅</code> under a joint call score. Deferred because the Python beam decoder (<code>max_nodes = 50,000</code>) is non-differentiable and costly inside the training loop; revisit only if S3 shows a residual gap between per-head loss and whole-call EM.</p>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+(function () {
+  const root = document.documentElement;
+  const btn = document.getElementById("themeToggle");
+  const saved = localStorage.getItem("spancall_v6_theme");
+  const initial = saved === "dark" ? "dark" : "light";
+
+  function apply(theme) {
+    root.setAttribute("data-theme", theme);
+    btn.textContent = theme === "dark" ? "☀️ Bright" : "🌙 Dark";
+    localStorage.setItem("spancall_v6_theme", theme);
+  }
+
+  apply(initial);
+  btn.addEventListener("click", () => {
+    const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+    apply(next);
+  });
+})();
+</script>
+</body>
+</html>

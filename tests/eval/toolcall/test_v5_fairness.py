@@ -103,3 +103,30 @@ def test_stratify_by_arg_count() -> None:
     assert out["1_arg"]["exact_payload_match"] == 1.0
     assert out["2_arg"]["exact_payload_match"] == 0.0
     assert out["3plus_arg"]["exact_payload_match"] == 1.0
+
+
+@pytest.mark.parametrize("payload", [None, {}, {"city": "Paris"}])
+@pytest.mark.parametrize("hit", [False, True])
+def test_true_negative_uses_decision_even_with_candidate_payload(hit, payload):
+    sample = _sample("negative", "", {}, Stratum.A)
+    pred = {"hit": hit, "tool_name": "book", "payload": payload, "payload_partial": {"x": 1}}
+    ev = ToolCallEvaluator()
+    row = ev._score_one(sample, pred, None)
+    assert row["correct"] == row["tool_correct"] == (not hit)
+    assert row["payload_equal"] == (payload is None)
+    assert not row["gate_correct"]
+    metrics = ev.evaluate([sample], [pred])
+    assert metrics.exact_payload_match == float(not hit)
+    a = metrics.metrics_by_stratum["A"]
+    assert a["exact_payload_match"] == a["stratum_a_no_call_rate"] == float(not hit)
+    assert a["stratum_a_wrong_call_rate"] == float(hit)
+    assert a["stratum_a_correct_call_rate"] == 0
+
+
+@pytest.mark.parametrize("stratum", [Stratum.F, Stratum.A])
+def test_gold_zero_argument_call_still_requires_a_hit(stratum):
+    sample = _sample("positive", "ping", {}, stratum)
+    pred = {"hit": False, "tool_name": "ping", "payload": {}}
+    ev = ToolCallEvaluator()
+    assert ev.evaluate([sample], [pred]).exact_payload_match == 0
+    assert ev.evaluate([sample], [dict(pred, hit=True)]).exact_payload_match == 1

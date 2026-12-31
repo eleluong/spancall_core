@@ -383,7 +383,6 @@ impl ModernBertAttention {
                 || xs_c.apply(&self.proj),
             );
         }
-        let _ = fused;
         #[cfg(target_os = "macos")]
         if crate::metal_fused::metal_fused_enabled(dev, orig_dtype) {
             let qkv_proj = trace_tensor_op(
@@ -436,6 +435,24 @@ impl ModernBertAttention {
                 true,
                 origin,
                 || {
+                    if is_local
+                        && seq_len >= 4096
+                        && fused.radius > 0
+                        && self.attention_head_size <= 128
+                        && self.attention_head_size % 32 == 0
+                    {
+                        return crate::metal_fused::fused_banded_attn_f16(
+                            &q_dt,
+                            &k_dt,
+                            &v,
+                            scale as f32,
+                            0,
+                            0,
+                            fused.radius,
+                            fused.block_p,
+                            fused.key_pad,
+                        );
+                    }
                     let raw = if use_metal_sdpa {
                         let sdpa_mask = match attention_mask {
                             Some(mask) => Some(mask.broadcast_as((
@@ -472,6 +489,7 @@ impl ModernBertAttention {
                 || xs_c.apply(&self.proj),
             );
         }
+        let _ = fused;
         let qkv = trace_tensor_op(
             hook,
             dev,
@@ -1047,22 +1065,35 @@ impl ModernBertAttention {
     }
 }
 
-/// Bias-free LayerNorm backed by Candle's single fused `ops::layer_norm` kernel
-/// (which requires `bias.is_some()` and accumulates mean/var in F32 internally).
-/// Passing a pre-allocated zero bias avoids the ~12-kernel unfused fallback.
-struct FusedNoBiasLayerNorm(LayerNorm);
+/// Bias-free LayerNorm backed by Candle's fused `ops::layer_norm` kernel on CPU/CUDA
+/// and custom bias-free `metal_fused::fused_layernorm_f16` on Metal F16.
+struct FusedNoBiasLayerNorm {
+    inner: LayerNorm,
+    weight: Tensor,
+    eps: f64,
+}
 
 impl FusedNoBiasLayerNorm {
     fn load(size: usize, eps: f64, vb: VarBuilder) -> Result<Self> {
         let weight = vb.get(size, "weight")?;
         let zero_bias = Tensor::zeros(size, weight.dtype(), weight.device())?;
-        Ok(Self(LayerNorm::new(weight, zero_bias, eps)))
+        Ok(Self {
+            inner: LayerNorm::new(weight.clone(), zero_bias, eps),
+            weight,
+            eps,
+        })
     }
 }
 
 impl Module for FusedNoBiasLayerNorm {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        self.0.forward(&xs.contiguous()?)
+        #[cfg(target_os = "macos")]
+        if crate::metal_fused::metal_fused_enabled(xs.device(), xs.dtype())
+            && self.weight.dtype() == DType::F16
+        {
+            return crate::metal_fused::fused_layernorm_f16(xs, &self.weight, self.eps);
+        }
+        self.inner.forward(&xs.contiguous()?)
     }
 }
 
@@ -1240,9 +1271,11 @@ impl ModernBertLayer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn forward_with_hook<H: ModelHook>(
+    fn forward_with_hook_prenorm<H: ModelHook>(
         &self,
         xs: &Tensor,
+        pre_normed: Option<&Tensor>,
+        next_norm: Option<&FusedNoBiasLayerNorm>,
         global_rope: (&Tensor, &Tensor),
         local_rope: (&Tensor, &Tensor),
         global_attention_mask: Option<&Tensor>,
@@ -1253,23 +1286,26 @@ impl ModernBertLayer {
         pass: &'static str,
         origin: Instant,
         hook: &mut H,
-    ) -> Result<Tensor> {
+    ) -> Result<(Tensor, Option<Tensor>)> {
         let dev = xs.device();
         let is_local = self.uses_local_attention;
         let residual = xs.clone();
-        let normed = match &self.attn_norm {
-            Some(norm) => trace_tensor_op(
-                hook,
-                dev,
-                pass,
-                Some(layer_idx),
-                Some(is_local),
-                OpKind::AttnNorm,
-                xs.is_contiguous(),
-                origin,
-                || xs.apply(norm),
-            )?,
-            None => xs.clone(),
+        let normed = match pre_normed {
+            Some(n) => n.clone(),
+            None => match &self.attn_norm {
+                Some(norm) => trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::AttnNorm,
+                    xs.is_contiguous(),
+                    origin,
+                    || xs.apply(norm),
+                )?,
+                None => xs.clone(),
+            },
         };
         let (attention_mask, (cos, sin)) = if is_local {
             (local_attention_mask, local_rope)
@@ -1289,16 +1325,49 @@ impl ModernBertLayer {
             origin,
             hook,
         )?;
-        let post_attn = self.finish_mlp_with_hook(
+        self.finish_mlp_with_hook_fused(
             attn_out,
             &residual,
+            next_norm,
             layer_idx,
             is_local,
             pass,
             origin,
             hook,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with_hook<H: ModelHook>(
+        &self,
+        xs: &Tensor,
+        global_rope: (&Tensor, &Tensor),
+        local_rope: (&Tensor, &Tensor),
+        global_attention_mask: Option<&Tensor>,
+        local_attention_mask: Option<&Tensor>,
+        use_metal_sdpa: bool,
+        fused: FusedCudaCfg<'_>,
+        layer_idx: usize,
+        pass: &'static str,
+        origin: Instant,
+        hook: &mut H,
+    ) -> Result<Tensor> {
+        let (out, _) = self.forward_with_hook_prenorm(
+            xs,
+            None,
+            None,
+            global_rope,
+            local_rope,
+            global_attention_mask,
+            local_attention_mask,
+            use_metal_sdpa,
+            fused,
+            layer_idx,
+            pass,
+            origin,
+            hook,
         )?;
-        Ok(post_attn)
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1438,33 +1507,128 @@ impl ModernBertLayer {
         origin: Instant,
         hook: &mut H,
     ) -> Result<Tensor> {
+        let (out, _) = self.finish_mlp_with_hook_fused(
+            attn_out,
+            residual,
+            None,
+            layer_idx,
+            is_local,
+            pass,
+            origin,
+            hook,
+        )?;
+        Ok(out)
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn finish_mlp_with_hook_fused<H: ModelHook>(
+        &self,
+        attn_out: Tensor,
+        residual: &Tensor,
+        next_norm: Option<&FusedNoBiasLayerNorm>,
+        layer_idx: usize,
+        is_local: bool,
+        pass: &'static str,
+        origin: Instant,
+        hook: &mut H,
+    ) -> Result<(Tensor, Option<Tensor>)> {
         let dev = residual.device();
-        let post_attn = trace_tensor_op(
-            hook,
-            dev,
-            pass,
-            Some(layer_idx),
-            Some(is_local),
-            OpKind::AttnResidual,
-            attn_out.is_contiguous(),
-            origin,
-            || attn_out + residual,
-        )?;
-        let mlp_in = trace_tensor_op(
-            hook,
-            dev,
-            pass,
-            Some(layer_idx),
-            Some(is_local),
-            OpKind::MlpNorm,
-            post_attn.is_contiguous(),
-            origin,
-            || post_attn.apply(&self.mlp_norm),
-        )?;
+        #[cfg(target_os = "macos")]
+        let use_metal_add_norm = crate::metal_fused::metal_fused_enabled(dev, attn_out.dtype())
+            && self.mlp_norm.weight.dtype() == DType::F16;
+        #[cfg(not(target_os = "macos"))]
+        let use_metal_add_norm = false;
+
+        let (post_attn, mlp_in) = if use_metal_add_norm {
+            #[cfg(target_os = "macos")]
+            {
+                let mut post_opt: Option<Tensor> = None;
+                let mlp_in = trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::MlpNorm,
+                    attn_out.is_contiguous(),
+                    origin,
+                    || {
+                        let (sum_t, norm_t) = crate::metal_fused::fused_add_layernorm_f16(
+                            &attn_out,
+                            residual,
+                            &self.mlp_norm.weight,
+                            self.mlp_norm.eps,
+                        )?;
+                        post_opt = Some(sum_t);
+                        Ok(norm_t)
+                    },
+                )?;
+                (post_opt.unwrap(), mlp_in)
+            }
+            #[cfg(not(target_os = "macos"))]
+            unreachable!()
+        } else {
+            let post_attn = trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::AttnResidual,
+                attn_out.is_contiguous(),
+                origin,
+                || attn_out + residual,
+            )?;
+            let mlp_in = trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::MlpNorm,
+                post_attn.is_contiguous(),
+                origin,
+                || post_attn.apply(&self.mlp_norm),
+            )?;
+            (post_attn, mlp_in)
+        };
+
         let mlp_out = self
             .mlp
             .forward_with_hook(&mlp_in, layer_idx, is_local, pass, origin, hook)?;
-        trace_tensor_op(
+
+        #[cfg(target_os = "macos")]
+        if use_metal_add_norm {
+            if let Some(nn) = next_norm {
+                if nn.weight.dtype() == DType::F16 {
+                    let mut next_normed_opt: Option<Tensor> = None;
+                    let sum_t = trace_tensor_op(
+                        hook,
+                        dev,
+                        pass,
+                        Some(layer_idx),
+                        Some(is_local),
+                        OpKind::MlpResidual,
+                        mlp_out.is_contiguous(),
+                        origin,
+                        || {
+                            let (sum_t, norm_t) = crate::metal_fused::fused_add_layernorm_f16(
+                                &mlp_out,
+                                &post_attn,
+                                &nn.weight,
+                                nn.eps,
+                            )?;
+                            next_normed_opt = Some(norm_t);
+                            Ok(sum_t)
+                        },
+                    )?;
+                    return Ok((sum_t, next_normed_opt));
+                }
+            }
+        }
+        let _ = next_norm;
+        let out = trace_tensor_op(
             hook,
             dev,
             pass,
@@ -1474,7 +1638,8 @@ impl ModernBertLayer {
             mlp_out.is_contiguous(),
             origin,
             || &post_attn + mlp_out,
-        )
+        )?;
+        Ok((out, None))
     }
 }
 
@@ -1697,7 +1862,14 @@ impl ModernBertEncoder {
 
         let mut global_mask_opt: Option<Tensor> = None;
         let mut local_mask_opt: Option<Tensor> = None;
-        let needs_sliding = seq_len > self.local_attention_size / 2 + 1;
+        #[cfg(target_os = "macos")]
+        let use_metal_banded = seq_len >= 4096
+            && crate::metal_fused::metal_fused_enabled(xs.device(), xs.dtype())
+            && self.attention_head_size <= 128
+            && self.attention_head_size % 32 == 0;
+        #[cfg(not(target_os = "macos"))]
+        let use_metal_banded = false;
+        let needs_sliding = !use_metal_banded && seq_len > self.local_attention_size / 2 + 1;
         if !fused.enabled && (has_padding || needs_sliding) {
             // Prepare both global and local masks under MaskPrep timing when hooks are enabled.
             let prep_dummy = trace_tensor_op(
@@ -1761,9 +1933,18 @@ impl ModernBertEncoder {
         let l_cos = l_cos_opt.expect("l_cos");
         let l_sin = l_sin_opt.expect("l_sin");
 
+        let n_layers = self.layers.len();
+        let mut pre_normed: Option<Tensor> = None;
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            xs = layer.forward_with_hook(
+            let next_norm = if layer_idx + 1 < n_layers {
+                self.layers[layer_idx + 1].attn_norm.as_ref()
+            } else {
+                Some(&self.final_norm)
+            };
+            let (next_xs, next_pre) = layer.forward_with_hook_prenorm(
                 &xs,
+                pre_normed.as_ref(),
+                next_norm,
                 (&g_cos, &g_sin),
                 (&l_cos, &l_sin),
                 global_mask_opt.as_ref(),
@@ -1775,6 +1956,8 @@ impl ModernBertEncoder {
                 origin,
                 hook,
             )?;
+            xs = next_xs;
+            pre_normed = next_pre;
         }
         trace_tensor_op(
             hook,
@@ -1785,7 +1968,10 @@ impl ModernBertEncoder {
             OpKind::FinalNorm,
             xs.is_contiguous(),
             origin,
-            || xs.apply(&self.final_norm),
+            || match pre_normed.take() {
+                Some(final_h) => Ok(final_h),
+                None => xs.apply(&self.final_norm),
+            },
         )
     }
 

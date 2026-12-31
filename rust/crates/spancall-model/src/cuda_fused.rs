@@ -313,6 +313,24 @@ extern "C" __global__ void geglu_f16(
     float gelu = 0.5f * a * (1.0f + erff(a * 0.7071067811865475f));
     out[out_idx] = f32_to_f16(gelu * b);
 }
+
+// x: [M, 2 * I] (f16) -> out: [M, I] (f16)
+extern "C" __global__ void swiglu_f16(
+    const unsigned short* __restrict__ x,
+    unsigned short* __restrict__ out,
+    int M,
+    int I
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int m = blockIdx.y;
+    if (m >= M || i >= I) return;
+    size_t in_idx = (size_t)m * (size_t)(2 * I) + (size_t)i;
+    size_t out_idx = (size_t)m * (size_t)I + (size_t)i;
+    float a = f16_to_f32(x[in_idx]);
+    float b = f16_to_f32(x[in_idx + (size_t)I]);
+    float silu = a / (1.0f + expf(-a));
+    out[out_idx] = f32_to_f16(silu * b);
+}
 "#;
 
 static FUSED_PTX_SRC: OnceLock<std::result::Result<String, String>> = OnceLock::new();
@@ -722,27 +740,29 @@ pub fn fused_scale_mask_softmax_f16(
     }
 }
 
-struct GegluOp;
+struct GateActOp {
+    kernel_name: &'static str,
+}
 
-impl CustomOp1 for GegluOp {
+impl CustomOp1 for GateActOp {
     fn name(&self) -> &'static str {
-        "spancall_fused_geglu_f16"
+        self.kernel_name
     }
 
     fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
-        candle_core::bail!("GegluOp only supports CUDA")
+        candle_core::bail!("{} only supports CUDA", self.kernel_name)
     }
 
     fn cuda_fwd(&self, storage: &CudaStorage, layout: &Layout) -> Result<(CudaStorage, Shape)> {
         if !layout.is_contiguous() {
-            candle_core::bail!("GegluOp expects contiguous input");
+            candle_core::bail!("{} expects contiguous input", self.kernel_name);
         }
         let dims = layout.dims();
         let last = *dims
             .last()
-            .ok_or_else(|| candle_core::Error::Msg("GegluOp expects rank >= 1".into()))?;
+            .ok_or_else(|| candle_core::Error::Msg("GateActOp expects rank >= 1".into()))?;
         if last % 2 != 0 {
-            candle_core::bail!("GegluOp expects even last dim, got {last}");
+            candle_core::bail!("GateActOp expects even last dim, got {last}");
         }
         let inter = last / 2;
         let m: usize = dims[..dims.len() - 1].iter().product();
@@ -753,7 +773,7 @@ impl CustomOp1 for GegluOp {
         let x_slice = storage.as_cuda_slice::<f16>()?.slice(layout.start_offset()..);
         let mut out = unsafe { dev.alloc::<f16>(m * inter)? };
         let func = dev.get_or_load_custom_func(
-            "geglu_f16",
+            self.kernel_name,
             FUSED_MODULE_NAME,
             compiled_ptx_src()?,
         )?;
@@ -770,7 +790,7 @@ impl CustomOp1 for GegluOp {
             launch.arg(&x_slice).arg(&mut out).arg(&m_i).arg(&i_i);
             launch
                 .launch(cfg)
-                .map_err(|e| candle_core::Error::Msg(format!("geglu_f16: {e}")))?;
+                .map_err(|e| candle_core::Error::Msg(format!("{}: {e}", self.kernel_name)))?;
         }
         Ok((
             CudaStorage::wrap_cuda_slice(out, dev.clone()),
@@ -782,7 +802,13 @@ impl CustomOp1 for GegluOp {
 /// Fused `gelu_erf(a) * b` on F16 `[B, L, 2*I]` -> `[B, L, I]`.
 pub fn fused_geglu_f16(proj: &Tensor) -> Result<Tensor> {
     let proj_c = proj.contiguous()?;
-    proj_c.apply_op1_no_bwd(&GegluOp)
+    proj_c.apply_op1_no_bwd(&GateActOp { kernel_name: "geglu_f16" })
+}
+
+/// Fused `silu(a) * b` on F16 `[B, L, 2*I]` -> `[B, L, I]`.
+pub fn fused_swiglu_f16(proj: &Tensor) -> Result<Tensor> {
+    let proj_c = proj.contiguous()?;
+    proj_c.apply_op1_no_bwd(&GateActOp { kernel_name: "swiglu_f16" })
 }
 
 #[cfg(test)]

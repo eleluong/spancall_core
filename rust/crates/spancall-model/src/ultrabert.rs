@@ -619,6 +619,24 @@ impl UltraBertAttention {
                     true,
                     origin,
                     || {
+                        if let Some(radius) = self.window {
+                            // Use analytic O(L*W) banded kernel on long sequences (L >= 4096) where
+                            // skipping >95% of keys beats Metal simdgroup_matrix SDPA and avoids
+                            // materializing a large O(L^2) mask.
+                            if l >= 4096 && self.head_dim <= 128 && self.head_dim % 32 == 0 {
+                                return crate::metal_fused::fused_banded_attn_f16(
+                                    &q,
+                                    &k,
+                                    &v,
+                                    self.scale as f32,
+                                    0,
+                                    0,
+                                    radius,
+                                    fused.block_p,
+                                    fused.key_pad,
+                                );
+                            }
+                        }
                         let attn_out = self.attend_qkv(
                             &q,
                             &k,
@@ -1237,11 +1255,13 @@ impl UltraBertSwiGlu {
         let up_proj = load_lin(d, m, "up_proj")?;
         let down_proj = load_lin(m, d, "down_proj")?;
 
-        // Fuse dense gate_proj + up_proj into one [2*M, D] GEMM on Metal F16
-        // where `metal_fused::fused_swiglu_f16` avoids strided `.chunk()` overhead.
+        // Fuse dense gate_proj + up_proj into one [2*M, D] GEMM on Metal F16 and CUDA F16
+        // where fused `swiglu_f16` avoids strided `.chunk()` overhead and cuts 24 GEMMs/pass.
         #[cfg(target_os = "macos")]
         let fuse_dense = crate::metal_fused::metal_fused_enabled(vb.device(), vb.dtype());
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
+        let fuse_dense = fused_cuda_enabled(vb.device(), vb.dtype(), 64);
+        #[cfg(all(not(target_os = "macos"), not(feature = "cuda")))]
         let fuse_dense = false;
 
         let gate_up = if fuse_dense {
@@ -1297,6 +1317,10 @@ impl UltraBertSwiGlu {
                     gu.is_contiguous(),
                     origin,
                     || {
+                        #[cfg(feature = "cuda")]
+                        if fused_cuda_enabled(dev, gu.dtype(), 64) {
+                            return crate::cuda_fused::fused_swiglu_f16(&gu);
+                        }
                         #[cfg(target_os = "macos")]
                         if crate::metal_fused::metal_fused_enabled(dev, gu.dtype()) {
                             return crate::metal_fused::fused_swiglu_f16(&gu);
@@ -1405,6 +1429,42 @@ impl UltraBertLayer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn forward_with_hook_prenorm<H: ModelHook>(
+        &self,
+        xs: &Tensor,
+        pre_normed: Option<&Tensor>,
+        next_norm: Option<&FusedRmsNorm>,
+        attention_mask: Option<&Tensor>,
+        cos: &Tensor,
+        sin: &Tensor,
+        use_metal_sdpa: bool,
+        fused: FusedCudaCfg<'_>,
+        layer_idx: usize,
+        pass: &'static str,
+        origin: Instant,
+        hook: &mut H,
+    ) -> Result<(Tensor, Option<Tensor>)> {
+        let is_local = self.attn.window.is_some();
+        let normed = match pre_normed {
+            Some(n) => n.clone(),
+            None => self.apply_attn_norm(xs, layer_idx, is_local, pass, origin, hook)?,
+        };
+        let attn_out = self.attn.forward_with_hook(
+            &normed,
+            attention_mask,
+            cos,
+            sin,
+            use_metal_sdpa,
+            fused,
+            layer_idx,
+            pass,
+            origin,
+            hook,
+        )?;
+        self.finish_mlp_with_hook_fused(xs, attn_out, next_norm, layer_idx, is_local, pass, origin, hook)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn forward_with_hook<H: ModelHook>(
         &self,
         xs: &Tensor,
@@ -1418,10 +1478,10 @@ impl UltraBertLayer {
         origin: Instant,
         hook: &mut H,
     ) -> Result<Tensor> {
-        let is_local = self.attn.window.is_some();
-        let normed = self.apply_attn_norm(xs, layer_idx, is_local, pass, origin, hook)?;
-        let attn_out = self.attn.forward_with_hook(
-            &normed,
+        let (out, _) = self.forward_with_hook_prenorm(
+            xs,
+            None,
+            None,
             attention_mask,
             cos,
             sin,
@@ -1432,7 +1492,7 @@ impl UltraBertLayer {
             origin,
             hook,
         )?;
-        self.finish_mlp_with_hook(xs, attn_out, layer_idx, is_local, pass, origin, hook)
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1537,33 +1597,127 @@ impl UltraBertLayer {
         origin: Instant,
         hook: &mut H,
     ) -> Result<Tensor> {
+        let (out, _) = self.finish_mlp_with_hook_fused(
+            xs,
+            attn_out,
+            None,
+            layer_idx,
+            is_local,
+            pass,
+            origin,
+            hook,
+        )?;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_mlp_with_hook_fused<H: ModelHook>(
+        &self,
+        xs: &Tensor,
+        attn_out: Tensor,
+        next_norm: Option<&FusedRmsNorm>,
+        layer_idx: usize,
+        is_local: bool,
+        pass: &'static str,
+        origin: Instant,
+        hook: &mut H,
+    ) -> Result<(Tensor, Option<Tensor>)> {
         let dev = xs.device();
-        let post_attn = trace_tensor_op(
-            hook,
-            dev,
-            pass,
-            Some(layer_idx),
-            Some(is_local),
-            OpKind::AttnResidual,
-            attn_out.is_contiguous(),
-            origin,
-            || xs + attn_out,
-        )?;
-        let mlp_in = trace_tensor_op(
-            hook,
-            dev,
-            pass,
-            Some(layer_idx),
-            Some(is_local),
-            OpKind::MlpNorm,
-            post_attn.is_contiguous(),
-            origin,
-            || self.mlp_norm.forward(&post_attn),
-        )?;
+        #[cfg(target_os = "macos")]
+        let use_metal_add_norm = crate::metal_fused::metal_fused_enabled(dev, attn_out.dtype())
+            && self.mlp_norm.weight.dtype() == DType::F16;
+        #[cfg(not(target_os = "macos"))]
+        let use_metal_add_norm = false;
+
+        let (post_attn, mlp_in) = if use_metal_add_norm {
+            #[cfg(target_os = "macos")]
+            {
+                let mut post_opt: Option<Tensor> = None;
+                let mlp_in = trace_tensor_op(
+                    hook,
+                    dev,
+                    pass,
+                    Some(layer_idx),
+                    Some(is_local),
+                    OpKind::MlpNorm,
+                    attn_out.is_contiguous(),
+                    origin,
+                    || {
+                        let (sum_t, norm_t) = crate::metal_fused::fused_add_rmsnorm_f16(
+                            &attn_out,
+                            xs,
+                            &self.mlp_norm.weight,
+                            self.mlp_norm.eps,
+                        )?;
+                        post_opt = Some(sum_t);
+                        Ok(norm_t)
+                    },
+                )?;
+                (post_opt.unwrap(), mlp_in)
+            }
+            #[cfg(not(target_os = "macos"))]
+            unreachable!()
+        } else {
+            let post_attn = trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::AttnResidual,
+                attn_out.is_contiguous(),
+                origin,
+                || xs + attn_out,
+            )?;
+            let mlp_in = trace_tensor_op(
+                hook,
+                dev,
+                pass,
+                Some(layer_idx),
+                Some(is_local),
+                OpKind::MlpNorm,
+                post_attn.is_contiguous(),
+                origin,
+                || self.mlp_norm.forward(&post_attn),
+            )?;
+            (post_attn, mlp_in)
+        };
+
         let mlp_out = self
             .mlp
             .forward_with_hook(&mlp_in, layer_idx, is_local, pass, origin, hook)?;
-        trace_tensor_op(
+
+        #[cfg(target_os = "macos")]
+        if use_metal_add_norm {
+            if let Some(nn) = next_norm {
+                if nn.weight.dtype() == DType::F16 {
+                    let mut next_normed_opt: Option<Tensor> = None;
+                    let sum_t = trace_tensor_op(
+                        hook,
+                        dev,
+                        pass,
+                        Some(layer_idx),
+                        Some(is_local),
+                        OpKind::MlpResidual,
+                        mlp_out.is_contiguous(),
+                        origin,
+                        || {
+                            let (sum_t, norm_t) = crate::metal_fused::fused_add_rmsnorm_f16(
+                                &mlp_out,
+                                &post_attn,
+                                &nn.weight,
+                                nn.eps,
+                            )?;
+                            next_normed_opt = Some(norm_t);
+                            Ok(sum_t)
+                        },
+                    )?;
+                    return Ok((sum_t, next_normed_opt));
+                }
+            }
+        }
+        let _ = next_norm;
+        let out = trace_tensor_op(
             hook,
             dev,
             pass,
@@ -1573,7 +1727,8 @@ impl UltraBertLayer {
             mlp_out.is_contiguous(),
             origin,
             || &post_attn + mlp_out,
-        )
+        )?;
+        Ok((out, None))
     }
 }
 
@@ -1806,8 +1961,15 @@ impl UltraBertEncoder {
             && matches!(h.dtype(), DType::BF16 | DType::F16 | DType::F32);
         let mask_dtype = if use_metal_sdpa { h.dtype() } else { DType::F32 };
         let use_fused = fused_cuda_enabled(dev, h.dtype(), head_dim);
+        #[cfg(target_os = "macos")]
+        let use_metal_banded = seq_len >= 4096
+            && crate::metal_fused::metal_fused_enabled(dev, h.dtype())
+            && head_dim <= 128
+            && head_dim % 32 == 0;
+        #[cfg(not(target_os = "macos"))]
+        let use_metal_banded = false;
 
-        let key_pad_u32 = if use_fused && has_padding {
+        let key_pad_u32 = if (use_fused || use_metal_banded) && has_padding {
             Some(attention_mask.to_dtype(DType::U32)?.contiguous()?)
         } else {
             None
@@ -1840,7 +2002,7 @@ impl UltraBertEncoder {
         };
 
         let mut win_masks: HashMap<usize, Option<Tensor>> = HashMap::new();
-        if !use_fused {
+        if !use_fused && !use_metal_banded {
             for layer in &self.layers {
                 if let Some(w) = layer.attn.window {
                     if !win_masks.contains_key(&w) {
@@ -1860,6 +2022,8 @@ impl UltraBertEncoder {
         // Hoist RoPE (cos, sin) slicing once per unique theta for this seq_len.
         let rope_slices = self.slice_ropes_for_range(0, seq_len, h.dtype(), use_fused)?;
 
+        let n_layers = self.layers.len();
+        let mut pre_normed: Option<Tensor> = None;
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let (cos, sin) = &rope_slices[&layer.attn.rope_theta.to_bits()];
             let layer_mask = match layer.attn.window {
@@ -1871,8 +2035,15 @@ impl UltraBertEncoder {
                 block_p: 0,
                 key_pad: key_pad_u32.as_ref(),
             };
-            h = layer.forward_with_hook(
+            let next_norm = if layer_idx + 1 < n_layers {
+                self.layers[layer_idx + 1].attn_norm.as_ref()
+            } else {
+                Some(&self.final_norm)
+            };
+            let (next_h, next_pre) = layer.forward_with_hook_prenorm(
                 &h,
+                pre_normed.as_ref(),
+                next_norm,
                 layer_mask,
                 cos,
                 sin,
@@ -1883,6 +2054,8 @@ impl UltraBertEncoder {
                 origin,
                 hook,
             )?;
+            h = next_h;
+            pre_normed = next_pre;
         }
         trace_tensor_op(
             hook,
@@ -1893,7 +2066,10 @@ impl UltraBertEncoder {
             OpKind::FinalNorm,
             h.is_contiguous(),
             origin,
-            || self.final_norm.forward(&h),
+            || match pre_normed.take() {
+                Some(final_h) => Ok(final_h),
+                None => self.final_norm.forward(&h),
+            },
         )
     }
 

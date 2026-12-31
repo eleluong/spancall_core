@@ -24,6 +24,10 @@ struct Args {
     #[arg(long, default_value_t = false)]
     synthetic: bool,
 
+    /// Use production 380M/395M dimensions (24L/28L, d=1024) for --synthetic
+    #[arg(long, default_value_t = false)]
+    full_scale: bool,
+
     /// Synthetic backbone architecture: modernbert | ultrabert
     #[arg(long, default_value = "modernbert")]
     backbone: String,
@@ -119,6 +123,7 @@ fn summarize_ms(mut samples: Vec<f64>) -> (f64, f64, f64) {
 
 fn build_synthetic_engine(
     backbone: &str,
+    full_scale: bool,
     device: &Device,
     compute_type: ComputeType,
 ) -> anyhow::Result<SpanCallEngine> {
@@ -132,51 +137,120 @@ fn build_synthetic_engine(
     let vb = VarBuilder::from_varmap(&varmap, dtype, device);
     let vb_heads = VarBuilder::from_varmap(&varmap, DType::F32, device);
 
-    let (cfg_json, hidden_dim, head_dim, backbone_type) = if backbone.eq_ignore_ascii_case("ultrabert") {
-        let cfg = r#"{
-            "vocab_size": 512,
-            "hidden_size": 128,
-            "num_hidden_layers": 4,
-            "num_attention_heads": 4,
-            "num_key_value_heads": 4,
-            "head_dim": 32,
-            "intermediate_size": 256,
-            "max_position_embeddings": 1024,
-            "attention_windows": [64, 64, null, 64],
-            "rope_theta": [10000.0, 10000.0, 2560000.0, 10000.0]
-        }"#;
-        (cfg, 128usize, 64usize, "ultrabert")
-    } else {
-        let cfg = r#"{
-            "vocab_size": 512,
-            "hidden_size": 128,
-            "num_hidden_layers": 4,
-            "num_attention_heads": 4,
-            "intermediate_size": 256,
-            "max_position_embeddings": 1024,
-            "local_attention": 64,
-            "global_attn_every_n_layers": 2
-        }"#;
-        (cfg, 128usize, 64usize, "modernbert")
-    };
+    let (cfg_json, hidden_dim, head_dim, backbone_type, max_seq_len) =
+        if backbone.eq_ignore_ascii_case("ultrabert") {
+            if full_scale {
+                let mut wins = Vec::with_capacity(24);
+                let mut thetas = Vec::with_capacity(24);
+                for i in 0..24 {
+                    if (i + 1) % 3 == 0 {
+                        wins.push("null");
+                        thetas.push("2560000.0");
+                    } else {
+                        wins.push("64");
+                        thetas.push("10000.0");
+                    }
+                }
+                let cfg = format!(
+                    r#"{{
+                        "vocab_size": 1024,
+                        "hidden_size": 1024,
+                        "num_hidden_layers": 24,
+                        "num_attention_heads": 8,
+                        "num_key_value_heads": 8,
+                        "head_dim": 128,
+                        "intermediate_size": 3072,
+                        "max_position_embeddings": 8192,
+                        "attention_windows": [{}],
+                        "rope_theta": [{}]
+                    }}"#,
+                    wins.join(","),
+                    thetas.join(",")
+                );
+                (cfg, 1024usize, 256usize, "ultrabert", 8192usize)
+            } else {
+                let cfg = r#"{
+                    "vocab_size": 512,
+                    "hidden_size": 128,
+                    "num_hidden_layers": 4,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 4,
+                    "head_dim": 32,
+                    "intermediate_size": 256,
+                    "max_position_embeddings": 1024,
+                    "attention_windows": [64, 64, null, 64],
+                    "rope_theta": [10000.0, 10000.0, 2560000.0, 10000.0]
+                }"#
+                .to_string();
+                (cfg, 128usize, 64usize, "ultrabert", 1024usize)
+            }
+        } else if full_scale {
+            let cfg = r#"{
+                "vocab_size": 1024,
+                "hidden_size": 1024,
+                "num_hidden_layers": 28,
+                "num_attention_heads": 16,
+                "intermediate_size": 2624,
+                "max_position_embeddings": 8192,
+                "local_attention": 128,
+                "global_attn_every_n_layers": 3
+            }"#
+            .to_string();
+            (cfg, 1024usize, 256usize, "modernbert", 8192usize)
+        } else {
+            let cfg = r#"{
+                "vocab_size": 512,
+                "hidden_size": 128,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 4,
+                "intermediate_size": 256,
+                "max_position_embeddings": 1024,
+                "local_attention": 64,
+                "global_attn_every_n_layers": 2
+            }"#
+            .to_string();
+            (cfg, 128usize, 64usize, "modernbert", 1024usize)
+        };
 
     // Populate VarMap via initial load, then set deterministic weights, then reload with quant if needed.
     {
         if backbone_type == "ultrabert" {
-            let _ = UltraBertEncoder::load(vb.clone(), cfg_json)?;
+            let _ = UltraBertEncoder::load(vb.clone(), &cfg_json)?;
         } else {
-            let _ = ModernBertEncoder::load(vb.clone(), cfg_json)?;
+            let _ = ModernBertEncoder::load(vb.clone(), &cfg_json)?;
         }
         let _ = ToolHead::load(vb_heads.pp("tool_head"), hidden_dim)?;
         let _ = LeanPointerHead::load(vb_heads.pp("pointer_head"), hidden_dim, head_dim, 16)?;
     }
 
-    // Deterministic non-zero weights for meaningful parity/perf checks.
+    // Deterministic zero-mean Xavier-scaled weights for meaningful parity/perf checks
+    // (keeps all 24-28 layers well within F16 dynamic range with zero NaNs).
     for (name, var) in varmap.data().lock().unwrap().iter() {
         let n = var.elem_count();
-        let vals: Vec<f32> = (0..n)
-            .map(|i| (((i * 31 + name.len() * 17) % 23) as f32 - 11.0) * 0.02)
-            .collect();
+        let dims = var.dims();
+        let fan_in = dims.last().copied().unwrap_or(1).max(1) as f32;
+        let scale = if full_scale {
+            0.35 / fan_in.sqrt()
+        } else {
+            0.5 / fan_in.sqrt()
+        };
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        for b in name.bytes() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(b as u64 + 1);
+        }
+        let vals: Vec<f32> = if name.contains("norm") {
+            (0..n).map(|i| 0.95 + ((i % 11) as f32) * 0.01).collect()
+        } else {
+            (0..n)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let u = ((seed >> 40) as f32) / ((1u64 << 24) as f32); // [0, 1)
+                    (u * 2.0 - 1.0) * scale
+                })
+                .collect()
+        };
         let t = Tensor::from_vec(vals, var.shape(), device)?.to_dtype(var.dtype())?;
         var.set(&t)?;
     }
@@ -189,13 +263,13 @@ fn build_synthetic_engine(
     let encoder = if backbone_type == "ultrabert" {
         BackboneEncoder::UltraBert(UltraBertEncoder::load_with_quant(
             vb.clone(),
-            cfg_json,
+            &cfg_json,
             qctx.as_ref(),
         )?)
     } else {
         BackboneEncoder::ModernBert(ModernBertEncoder::load_with_quant(
             vb.clone(),
-            cfg_json,
+            &cfg_json,
             qctx.as_ref(),
         )?)
     };
@@ -209,7 +283,7 @@ fn build_synthetic_engine(
             "hidden_dim": {hidden_dim},
             "head_dim": {head_dim},
             "max_span_width": 16,
-            "max_seq_len": 1024
+            "max_seq_len": {max_seq_len}
         }}"#
     ))?;
 
@@ -251,7 +325,7 @@ fn main() -> anyhow::Result<()> {
     let engine = if let Some(ref dir) = args.model_dir {
         SpanCallEngine::load_with_compute_type(dir, device.clone(), compute_type)?
     } else if args.synthetic {
-        build_synthetic_engine(&args.backbone, &device, compute_type)?
+        build_synthetic_engine(&args.backbone, args.full_scale, &device, compute_type)?
     } else {
         anyhow::bail!("Provide --model-dir <path> or --synthetic");
     };
@@ -450,9 +524,9 @@ fn main() -> anyhow::Result<()> {
     }
 
     if args.parity_check {
-        let (ids, mask, tool_pos, _, _, _) = make_inputs(1, lens[0].min(64));
+        let (ids, mask, tool_pos, _, _, _) = make_inputs(1, lens[0].min(192));
         let ref_engine = if args.synthetic {
-            build_synthetic_engine(&args.backbone, &Device::Cpu, ComputeType::Float32)?
+            build_synthetic_engine(&args.backbone, args.full_scale, &Device::Cpu, ComputeType::Float32)?
         } else {
             let dir = args.model_dir.as_ref().unwrap();
             SpanCallEngine::load_with_compute_type(dir, Device::Cpu, ComputeType::Float32)?

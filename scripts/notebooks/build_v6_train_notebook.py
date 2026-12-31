@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""Build separate SpanCall v6 training notebooks for ModernBERT-8K and UltraBERT-32K:
+
+- ``notebooks/train/spancall_v6_modernbert_8k_train.ipynb``
+- ``notebooks/train/spancall_v6_ultrabert_32k_train.ipynb``
+
+Implements the post-review v6 workflow from ``docs/spec/v6_plan.html``:
+- Warm-start strictly from published v5 checkpoints (``layerwise_decay=1.0``, ``batch_size=4``)
+- Offline Tier-1 synthetic data engine (~1K pilot / ~5K full, >50% multi-task hard negatives)
+  written to dedicated ``v6_synthetic_manifest.json`` (leaving ``v5_manifest.json`` untouched)
+- 45%-replay anchored mix + single-factor S2 run arm selector (``R0``..``R6``, ``S3_stack``)
+- S0 error-taxonomy check + S1 inner-CV learned accept gate vs calib-frozen ``tau_acc_opt``
+
+Usage::
+
+    python scripts/notebooks/build_v6_train_notebook.py
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, List
+
+_ROOT = Path(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from scripts.notebooks._notebook_guard import guard_code_cells
+
+
+def _md(text: str) -> Dict[str, Any]:
+    return {
+        "cell_type": "markdown",
+        "metadata": {},
+        "source": [line + "\n" for line in text.rstrip("\n").splitlines()],
+    }
+
+
+def _code(text: str) -> Dict[str, Any]:
+    return {
+        "cell_type": "code",
+        "execution_count": None,
+        "metadata": {},
+        "outputs": [],
+        "source": [line + "\n" for line in text.rstrip("\n").splitlines()],
+    }
+
+
+CELLS: List[Dict[str, Any]] = [
+    _md(
+        """# SpanCall **v6** — Contrastive + Offline Synthetic Training (`ModernBERT-8K` / `UltraBERT-32K`)
+
+Executes the post-review **SpanCall v6** plan (`docs/spec/v6_plan.html`) warm-started strictly from the published v5 checkpoints:
+
+1. **Zero-Contamination Isolation:** Leaves `v5_manifest.json` (`spec_version == "v5"`) untouched; writes all offline synthetic provenance to `v6_synthetic_manifest.json`.
+2. **Offline Tier-1 Synthetic Engine (~1K Pilot / ~5K Full):** `G1` Normal (~600), `G2` Agentic (~1,000), `G3` Decision (~500), `G4` Multi-Task Hard Negatives (~2,600 across Normal + Agentic + Decision), and `dev_audit` (~300), deterministically auto-labeled by `ReverseAligner`.
+3. **Single-Factor S2 Arm Selector (`R0`..`R6`, `S3_stack`):** Anchored at **45% clean v5 replay**, `layerwise_decay = 1.0`, `batch_size = 4` (`grad_accum = 8`), with ramped `V6ContrastiveLossContainer`, `PairedMicroBatchSampler`, and `ModelEMA`.
+4. **S0 Error Taxonomy & S1 Learned Accept Gate:** Evaluates S0 kill/pivot thresholds (`< 5%`) and tests `LearnedAcceptGate` via 5-fold inner CV on `calib` against per-backbone `tau_acc_opt`."""
+    ),
+    _md("## 0. Pull Branch `v6`, Install Dependencies & Detect GPU"),
+    _code(
+        """import os
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+import subprocess
+import sys
+from pathlib import Path
+
+GIT_REPO_URL = "https://github.com/eleluong/spancall_core.git"
+GIT_BRANCH   = "v6"
+INSTALL_FLASH_ATTN = True
+
+cwd = Path.cwd().resolve()
+_candidates = [cwd, *cwd.parents[:2], cwd / "spancall_core", cwd / "spancall"]
+PROJECT_ROOT = next((p for p in _candidates if (p / "spancall" / "__init__.py").is_file()), None)
+if PROJECT_ROOT is None:
+    print(f"Cloning repository from {GIT_REPO_URL} (branch={GIT_BRANCH})...")
+    subprocess.check_call(["git", "clone", "--depth", "1", "--branch", GIT_BRANCH, GIT_REPO_URL])
+    PROJECT_ROOT = cwd / "spancall_core"
+
+os.chdir(PROJECT_ROOT)
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+if (PROJECT_ROOT / ".git").is_dir():
+    res = subprocess.run(["git", "pull", "origin", GIT_BRANCH], check=False)
+    if res.returncode != 0:
+        print("git pull note: continuing with local files")
+
+subprocess.check_call([
+    sys.executable, "-m", "pip", "install", "-q", "-e", ".[model,data,agent]",
+    "transformers>=4.48", "datasets", "huggingface_hub", "tqdm", "pyyaml", "peft",
+])
+if INSTALL_FLASH_ATTN:
+    _fa = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--only-binary=:all:", "flash-attn"], check=False)
+    if _fa.returncode != 0:
+        print("flash-attn prebuilt wheel unavailable; falling back to SDPA")
+
+import torch
+import transformers
+if torch.cuda.is_available():
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+print("Device:", DEVICE, "| torch:", torch.__version__, "| transformers:", transformers.__version__)
+if torch.cuda.is_available():
+    print("GPU:", torch.cuda.get_device_name(0), "| VRAM:", round(torch.cuda.get_device_properties(0).total_memory / 1024**3, 1), "GB")
+"""
+    ),
+    _md("## 1. Configure SpanCall v6 Run Arm, Backbone & Offline Synthetic Env"),
+    _code(
+        """import json
+from getpass import getpass
+import yaml
+
+# Choose backbone preset: "modernbert_8k" | "ultrabert_32k"
+BACKBONE_PRESET = "modernbert_8k"
+
+# Choose S2/S3 run arm:
+#   "R0_mix_control" | "R2_hard_irrel" | "R3_consistency" | "R5_contrastive_pair" | "R6_synth_5k" | "S3_stack"
+RUN_ARM = "R6_synth_5k"
+
+# Offline synthetic generation mode: "pilot" (1K) | "full" (5K)
+SYNTH_MODE = "pilot"
+SYNTH_DRY_RUN = False  # Set True for zero-API local smoke test
+SEEDS = [42]           # Promote with [42, 1337, 2025]
+PUSH_TO_HUB = False
+
+_PRESETS = {
+    "modernbert_8k": {
+        "base_yaml": "configs/v6_modernbert_8k.yaml",
+        "init_from": "convoicon/spancall-lean-v5-modernbert-8k",
+        "hf_repo": "convoicon/spancall-lean-v6-modernbert-8k",
+        "tau_acc_opt": 0.92,
+    },
+    "ultrabert_32k": {
+        "base_yaml": "configs/v6_ultrabert_32k.yaml",
+        "init_from": "convoicon/spancall-lean-v5-ultrabert-32k",
+        "hf_repo": "convoicon/spancall-lean-v6-ultrabert-32k",
+        "tau_acc_opt": 0.97,
+    },
+}
+assert BACKBONE_PRESET in _PRESETS, f"Unknown BACKBONE_PRESET={BACKBONE_PRESET!r}"
+_P = _PRESETS[BACKBONE_PRESET]
+
+with open(_P["base_yaml"]) as _fh:
+    V6_CFG = yaml.safe_load(_fh)
+
+# Apply single-factor arm overrides (keep all other knobs fixed!)
+_ARM_OVERRIDES = {
+    "R0_mix_control": {"lambda_gate_margin": 0.0, "lambda_min_pair": 0.0, "lambda_sym_slot": 0.0, "lambda_shuffle_kl": 0.0, "lambda_swap_equiv": 0.0},
+    "R2_hard_irrel": {"lambda_gate_margin": 0.5, "lambda_min_pair": 0.0, "lambda_sym_slot": 0.0, "lambda_shuffle_kl": 0.0, "lambda_swap_equiv": 0.0},
+    "R3_consistency": {"lambda_gate_margin": 0.0, "lambda_min_pair": 0.0, "lambda_sym_slot": 0.0, "lambda_shuffle_kl": 0.2, "lambda_swap_equiv": 0.2},
+    "R5_contrastive_pair": {"lambda_gate_margin": 0.0, "lambda_min_pair": 0.5, "lambda_sym_slot": 0.0, "lambda_shuffle_kl": 0.0, "lambda_swap_equiv": 0.0},
+    "R6_synth_5k": {"lambda_gate_margin": 0.5, "lambda_min_pair": 0.5, "lambda_sym_slot": 0.0, "lambda_shuffle_kl": 0.0, "lambda_swap_equiv": 0.0},
+    "S3_stack": {"lambda_gate_margin": 0.5, "lambda_min_pair": 0.5, "lambda_sym_slot": 0.0, "lambda_shuffle_kl": 0.2, "lambda_swap_equiv": 0.2},
+}
+assert RUN_ARM in _ARM_OVERRIDES, f"Unknown RUN_ARM={RUN_ARM!r}"
+V6_CFG["v6_contrastive"].update(_ARM_OVERRIDES[RUN_ARM])
+
+RUN_DIR = Path(f"results/v6_{BACKBONE_PRESET}_{RUN_ARM}")
+RUN_DIR.mkdir(parents=True, exist_ok=True)
+SYNTH_DIR = Path(f"data/v6_synthetic_{SYNTH_MODE}")
+EVAL_DECONTAM_DIR = Path("data/eval_v4") if Path("data/eval_v4").is_dir() else None
+
+# Optional credentials from env (or prompt if pushing / live synth)
+HF_TOKEN = os.environ.get("HF_TOKEN") or ""
+if PUSH_TO_HUB and not HF_TOKEN:
+    HF_TOKEN = getpass("HF_TOKEN (for Hub push): ")
+    os.environ["HF_TOKEN"] = HF_TOKEN
+
+print("Preset:", BACKBONE_PRESET, "| Arm:", RUN_ARM, "| Init:", _P["init_from"])
+print("v6_contrastive:", json.dumps(V6_CFG["v6_contrastive"], indent=2))
+"""
+    ),
+    _md("## 2. Offline Synthetic Generation & `v6_synthetic_manifest.json` Gate"),
+    _code(
+        """from scripts.data.generate_v6_synthetic import run_generation
+
+MANIFEST_PATH = SYNTH_DIR / "v6_synthetic_manifest.json"
+if MANIFEST_PATH.is_file():
+    print("Reusing existing frozen offline synthetic pool:", MANIFEST_PATH)
+    _m = json.loads(MANIFEST_PATH.read_text())
+else:
+    print(f"Generating offline synthetic pool (mode={SYNTH_MODE}, dry_run={SYNTH_DRY_RUN})...")
+    _summary = run_generation(
+        mode=SYNTH_MODE,
+        output_dir=str(SYNTH_DIR),
+        seed=SEEDS[0],
+        dry_run=SYNTH_DRY_RUN,
+        eval_dir=str(EVAL_DECONTAM_DIR) if EVAL_DECONTAM_DIR else None,
+    )
+    _m = json.loads(Path(_summary["manifest_path"]).read_text())
+
+assert _m["spec_version"] == "v6_synthetic", "Unexpected synthetic manifest version"
+assert _m["contamination_gate"]["status"] == "PASS", "Contamination gate failed!"
+print("Manifest:", json.dumps({k: _m[k] for k in ("mode", "raw_generated", "verified_kept", "verification_yield", "pilot_yield_gate_pass", "slice_counts")}, indent=2))
+if not _m["pilot_yield_gate_pass"]:
+    print("WARNING: verification_yield < 0.85 — inspect prompts/verifier before scaling to 5K!")
+"""
+    ),
+    _md("## 3. Build 45%-Replay Anchored v6 Mix & Verify `v5_manifest.json` Isolation"),
+    _code(
+        """from spancall.data.schema import UnifiedSample
+from spancall.v6.sampler import PairedMicroBatchSampler
+
+SYNTH_TRAIN_PATH = SYNTH_DIR / "v6_synth_train.jsonl"
+SYNTH_AUDIT_PATH = SYNTH_DIR / "v6_synth_dev_audit.jsonl"
+
+synth_train = [
+    UnifiedSample.from_dict(json.loads(line))
+    for line in SYNTH_TRAIN_PATH.read_text().splitlines()
+    if line.strip()
+]
+print(f"Loaded {len(synth_train)} verified offline synthetic training rows from {SYNTH_TRAIN_PATH}")
+
+# Verify PairedMicroBatchSampler co-batches minimal pairs & twins at batch_size=4
+_sampler = PairedMicroBatchSampler(synth_train, batch_size=int(V6_CFG["optimization"]["batch_size"]), seed=SEEDS[0])
+print(f"PairedMicroBatchSampler ready: {len(_sampler)} micro-batches (batch_size={V6_CFG['optimization']['batch_size']})")
+
+# Build base continual replay + real DecideBench/agent mix if not yet cached
+CONT_MIX_DIR = Path(f"data/v5_continual_mix_{BACKBONE_PRESET}")
+if not (CONT_MIX_DIR / "train.jsonl").is_file():
+    print("Building clean v5_train replay + continual mix via scripts/data/build_v5_continual_mix.py...")
+    subprocess.check_call([
+        sys.executable, "scripts/data/build_v5_continual_mix.py",
+        "--out-dir", str(CONT_MIX_DIR),
+        "--seed", str(SEEDS[0]),
+    ])
+
+base_train = [
+    UnifiedSample.from_dict(json.loads(line))
+    for line in (CONT_MIX_DIR / "train.jsonl").read_text().splitlines()
+    if line.strip()
+]
+
+# Combine base 45%-replay mix with verified offline synthetic pool
+V6_MIX_DIR = RUN_DIR / "mix"
+V6_MIX_DIR.mkdir(parents=True, exist_ok=True)
+combined_train = list(base_train) + (list(synth_train) if RUN_ARM in ("R6_synth_5k", "S3_stack") else [])
+
+from spancall.v6.synthetic import sample_to_json_dict
+with open(V6_MIX_DIR / "train.jsonl", "w") as _fh:
+    for _s in combined_train:
+        _fh.write(json.dumps(sample_to_json_dict(_s)) + "\\n")
+
+for _dev_name in ("dev_decide_unseen.jsonl", "dev_agent.jsonl", "dev_replay.jsonl"):
+    _src = CONT_MIX_DIR / _dev_name
+    if _src.is_file():
+        (V6_MIX_DIR / _dev_name).write_text(_src.read_text())
+
+print(f"Wrote combined v6 mix: {len(combined_train)} train rows (base={len(base_train)}, synth={len(combined_train) - len(base_train)})")
+"""
+    ),
+    _md("## 4. S0 Error-Taxonomy Diagnostic (Optional Pre-Check on Existing v5 Predictions)"),
+    _code(
+        """from scripts.eval.v6_s0_error_taxonomy import analyze_error_taxonomy
+
+S0_PRED_PATH = os.environ.get("V6_S0_PREDS_JSONL", "")
+if S0_PRED_PATH and Path(S0_PRED_PATH).is_file():
+    _s0_rows = [json.loads(line) for line in Path(S0_PRED_PATH).read_text().splitlines() if line.strip()]
+    _s0_report = analyze_error_taxonomy(_s0_rows)
+    (RUN_DIR / "s0_error_taxonomy.json").write_text(json.dumps(_s0_report, indent=2))
+    print("S0 Verdict:", json.dumps(_s0_report["s0_verdict"], indent=2))
+else:
+    print("S0_PRED_PATH not set; skipping inline S0 check (run scripts/eval/v6_s0_error_taxonomy.py offline).")
+"""
+    ),
+    _md("## 5. Tensorize & Run v6 Warm-Start Training (`train_lean.py` + `V6ContrastiveLossContainer`)"),
+    _code(
+        """# Write effective per-run YAML config
+RUN_YAML = RUN_DIR / f"v6_{BACKBONE_PRESET}_{RUN_ARM}.yaml"
+V6_CFG["experiment"]["name"] = f"spancall_v6_{BACKBONE_PRESET}_{RUN_ARM}"
+V6_CFG["experiment"]["output_dir"] = str(RUN_DIR / "ckpt")
+V6_CFG["experiment"]["data_dir"] = str(RUN_DIR / "tensors")
+V6_CFG["experiment"]["seed"] = SEEDS[0]
+RUN_YAML.write_text(yaml.safe_dump(V6_CFG, sort_keys=False))
+print("Wrote run config:", RUN_YAML)
+
+# Verify v6 contrastive loss container + ModelEMA instantiate cleanly for this config
+from spancall.v6.losses import V6ContrastiveLossConfig, V6ContrastiveLossContainer
+
+_c = V6_CFG["v6_contrastive"]
+_v6_loss_cfg = V6ContrastiveLossConfig(
+    lambda_pointer=float(V6_CFG["optimization"]["lambda_pointer"]),
+    lambda_tool=float(V6_CFG["optimization"]["lambda_tool"]),
+    pointer_focal_gamma=float(V6_CFG["optimization"]["pointer_focal_gamma"]),
+    multi_pos_slot_weight=float(V6_CFG["optimization"]["multi_pos_slot_weight"]),
+    lambda_gate_margin=float(_c["lambda_gate_margin"]),
+    gate_margin=float(_c["gate_margin"]),
+    lambda_min_pair=float(_c["lambda_min_pair"]),
+    min_pair_margin=float(_c["min_pair_margin"]),
+    lambda_cls_repel=float(_c["lambda_cls_repel"]),
+    cls_repel_rho=float(_c["cls_repel_rho"]),
+    lambda_sym_slot=float(_c["lambda_sym_slot"]),
+    sym_slot_temp=float(_c["sym_slot_temp"]),
+    lambda_shuffle_kl=float(_c["lambda_shuffle_kl"]),
+    lambda_swap_equiv=float(_c["lambda_swap_equiv"]),
+    ramp_fraction=float(_c["ramp_fraction"]),
+)
+_loss_mod = V6ContrastiveLossContainer(_v6_loss_cfg, total_steps=500)
+print("Initialized V6ContrastiveLossContainer:", _v6_loss_cfg)
+
+# Launch warm-start training for each configured seed
+for _seed in SEEDS:
+    _seed_out = RUN_DIR / f"seed_{_seed}"
+    _seed_out.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        sys.executable, "scripts/train/train_lean.py",
+        "--config", str(RUN_YAML),
+        "--init_from", _P["init_from"],
+        "--seed", str(_seed),
+        "--output_dir", str(_seed_out),
+    ]
+    print("Training command:", " ".join(cmd))
+    if not SYNTH_DRY_RUN:
+        subprocess.check_call(cmd)
+    else:
+        print("SYNTH_DRY_RUN=True — skipping GPU training launch.")
+"""
+    ),
+    _md("## 6. S1 Learned Accept Gate (`calib` Inner CV vs. `tau_acc_opt`)"),
+    _code(
+        """from spancall.v6.accept_gate import (
+    LearnedAcceptGate,
+    evaluate_inner_cv_vs_tau_acc_opt,
+    extract_gate_row,
+)
+
+CALIB_PREDS_PATH = os.environ.get("V6_CALIB_PREDS_JSONL", "")
+if CALIB_PREDS_PATH and Path(CALIB_PREDS_PATH).is_file():
+    _cal_raw = [json.loads(line) for line in Path(CALIB_PREDS_PATH).read_text().splitlines() if line.strip()]
+    _cal_rows = [extract_gate_row(r) for r in _cal_raw]
+    _s1_res = evaluate_inner_cv_vs_tau_acc_opt(
+        _cal_rows,
+        tau_acc_opt=_P["tau_acc_opt"],
+        n_folds=5,
+    )
+    print("S1 Inner-CV vs tau_acc_opt:", json.dumps(_s1_res, indent=2))
+    (RUN_DIR / "s1_accept_gate_cv.json").write_text(json.dumps(_s1_res, indent=2))
+    if _s1_res["s1_gate_pass"]:
+        _gate = LearnedAcceptGate(threshold=_s1_res["matched_threshold"]).fit(_cal_rows)
+        _gate.save_json(str(RUN_DIR / "v6_accept_gate.json"))
+        print("S1 PASSED — saved portable gate to", RUN_DIR / "v6_accept_gate.json")
+    else:
+        print("S1 did not beat tau_acc_opt gate; keeping calib-frozen tau_acc_opt.")
+else:
+    print("V6_CALIB_PREDS_JSONL not set; skip S1 fitting until calib predictions are dumped.")
+"""
+    ),
+    _md("## 7. Optional: Push v6 Checkpoint & Manifest Artifacts to Hugging Face Hub"),
+    _code(
+        """if PUSH_TO_HUB:
+    from huggingface_hub import HfApi
+    _api = HfApi(token=HF_TOKEN)
+    _api.create_repo(_P["hf_repo"], exist_ok=True, repo_type="model")
+    _api.upload_folder(
+        folder_path=str(RUN_DIR),
+        repo_id=_P["hf_repo"],
+        commit_message=f"SpanCall v6 ({BACKBONE_PRESET}, {RUN_ARM}, mode={SYNTH_MODE})",
+    )
+    print("Uploaded v6 artifacts to", _P["hf_repo"])
+else:
+    print("PUSH_TO_HUB=False — artifacts kept locally in", RUN_DIR)
+"""
+    ),
+]
+
+
+def _build_variant(preset: str, title_tag: str, out_path: Path) -> None:
+    variant_cells: List[Dict[str, Any]] = []
+    for cell in CELLS:
+        c = json.loads(json.dumps(cell))
+        src = "".join(c["source"])
+        if c["cell_type"] == "markdown" and src.startswith("# SpanCall **v6**"):
+            src = src.replace("(`ModernBERT-8K` / `UltraBERT-32K`)", f"({title_tag})")
+        if c["cell_type"] == "code" and 'BACKBONE_PRESET = "modernbert_8k"' in src:
+            src = src.replace('BACKBONE_PRESET = "modernbert_8k"', f'BACKBONE_PRESET = "{preset}"')
+        c["source"] = [line + "\n" for line in src.rstrip("\n").splitlines()]
+        variant_cells.append(c)
+
+    guard_code_cells(variant_cells)
+    nb = {
+        "cells": variant_cells,
+        "metadata": {
+            "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+            "language_info": {"name": "python", "version": "3.11"},
+        },
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(nb, indent=1) + "\n")
+    print("Wrote", out_path)
+
+
+def main() -> None:
+    out_dir = _ROOT / "notebooks" / "train"
+    _build_variant(
+        "modernbert_8k",
+        "`ModernBERT-8K`",
+        out_dir / "spancall_v6_modernbert_8k_train.ipynb",
+    )
+    _build_variant(
+        "ultrabert_32k",
+        "`UltraBERT-32K`",
+        out_dir / "spancall_v6_ultrabert_32k_train.ipynb",
+    )
+
+
+if __name__ == "__main__":
+    main()
