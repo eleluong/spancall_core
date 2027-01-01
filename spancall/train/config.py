@@ -209,12 +209,54 @@ class AgentConfig:
 
 
 @dataclass
+class V6ContrastiveConfig:
+    """SpanCall v6 contrastive loss, paired sampling, and EMA knobs.
+
+    All loss weights and toggles default to OFF (``0.0`` / ``False``) so every
+    v4/v5 config remains bit-identical unless ``v6_contrastive:`` is explicitly
+    configured in the YAML.
+    """
+
+    lambda_gate_margin: float = 0.0
+    gate_margin: float = 1.5
+    lambda_min_pair: float = 0.0
+    min_pair_margin: float = 1.5
+    lambda_cls_repel: float = 0.1
+    cls_repel_rho: float = 0.5
+    lambda_sym_slot: float = 0.0
+    sym_slot_temp: float = 1.0
+    lambda_shuffle_kl: float = 0.0
+    lambda_swap_equiv: float = 0.0
+    ramp_fraction: float = 0.2
+    use_paired_sampler: bool = False
+    use_ema: bool = False
+    ema_decay: float = 0.999
+    replay_share: float = 0.45
+
+    def is_active(self) -> bool:
+        """Return True if any v6 contrastive loss term is enabled."""
+        return bool(
+            self.lambda_gate_margin > 0.0
+            or self.lambda_min_pair > 0.0
+            or self.lambda_sym_slot > 0.0
+            or self.lambda_shuffle_kl > 0.0
+            or self.lambda_swap_equiv > 0.0
+        )
+
+    @classmethod
+    def from_dict(cls, d: Mapping[str, Any]) -> "V6ContrastiveConfig":
+        """Build from the YAML ``v6_contrastive`` section; missing keys keep defaults."""
+        return cls(**_known_kwargs(cls, d))
+
+
+@dataclass
 class TrainingConfig:
     model: ModelConfig = field(default_factory=ModelConfig)
     data: DataConfig = field(default_factory=DataConfig)
     agent: AgentConfig = field(default_factory=AgentConfig)
     optimization: OptimizationConfig = field(default_factory=OptimizationConfig)
     calibration: CalibrationConfig = field(default_factory=CalibrationConfig)
+    v6_contrastive: V6ContrastiveConfig = field(default_factory=V6ContrastiveConfig)
     gradient_accumulation_steps: int = 1
     seed: int = 42
     output_dir: str = "results"
@@ -291,6 +333,7 @@ class TrainingConfig:
             agent=AgentConfig.from_dict(data.get("agent") or {}),
             optimization=OptimizationConfig.from_dict(data.get("optimization") or {}),
             calibration=CalibrationConfig.from_dict(data.get("calibration") or {}),
+            v6_contrastive=V6ContrastiveConfig.from_dict(data.get("v6_contrastive") or {}),
             gradient_accumulation_steps=training.get(
                 "gradient_accumulation_steps", cfg.gradient_accumulation_steps
             ),

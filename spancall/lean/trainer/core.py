@@ -86,16 +86,48 @@ class LeanTrainer(BaseTrainer):
         self.config = config
         self.tokenizer = tokenizer
         opt_cfg = getattr(config, "optimization", None) if config is not None else None
-        self.loss_container = loss_container or LeanLossContainer(
-            lambda_pointer=float(getattr(opt_cfg, "lambda_pointer", 1.0)) if opt_cfg else 1.0,
-            lambda_tool=float(getattr(opt_cfg, "lambda_tool", 1.0)) if opt_cfg else 1.0,
-            pointer_focal_gamma=float(getattr(opt_cfg, "pointer_focal_gamma", 0.0))
-            if opt_cfg
-            else 0.0,
-            multi_pos_slot_weight=float(getattr(opt_cfg, "multi_pos_slot_weight", 1.0))
-            if opt_cfg
-            else 1.0,
-        )
+        v6_cfg = getattr(config, "v6_contrastive", None) if config is not None else None
+        self._v6_cfg = v6_cfg
+        self._v6_active = bool(v6_cfg is not None and v6_cfg.is_active())
+        if loss_container is not None:
+            self.loss_container: Any = loss_container
+        elif self._v6_active:
+            from spancall.v6.losses import V6ContrastiveLossConfig, V6ContrastiveLossContainer
+
+            self.loss_container = V6ContrastiveLossContainer(
+                V6ContrastiveLossConfig(
+                    lambda_pointer=float(getattr(opt_cfg, "lambda_pointer", 1.0)) if opt_cfg else 1.0,
+                    lambda_tool=float(getattr(opt_cfg, "lambda_tool", 1.0)) if opt_cfg else 1.0,
+                    pointer_focal_gamma=float(getattr(opt_cfg, "pointer_focal_gamma", 0.0))
+                    if opt_cfg
+                    else 0.0,
+                    multi_pos_slot_weight=float(getattr(opt_cfg, "multi_pos_slot_weight", 1.0))
+                    if opt_cfg
+                    else 1.0,
+                    lambda_gate_margin=float(v6_cfg.lambda_gate_margin),
+                    gate_margin=float(v6_cfg.gate_margin),
+                    lambda_min_pair=float(v6_cfg.lambda_min_pair),
+                    min_pair_margin=float(v6_cfg.min_pair_margin),
+                    lambda_cls_repel=float(v6_cfg.lambda_cls_repel),
+                    cls_repel_rho=float(v6_cfg.cls_repel_rho),
+                    lambda_sym_slot=float(v6_cfg.lambda_sym_slot),
+                    sym_slot_temp=float(v6_cfg.sym_slot_temp),
+                    lambda_shuffle_kl=float(v6_cfg.lambda_shuffle_kl),
+                    lambda_swap_equiv=float(v6_cfg.lambda_swap_equiv),
+                    ramp_fraction=float(v6_cfg.ramp_fraction),
+                )
+            )
+        else:
+            self.loss_container = LeanLossContainer(
+                lambda_pointer=float(getattr(opt_cfg, "lambda_pointer", 1.0)) if opt_cfg else 1.0,
+                lambda_tool=float(getattr(opt_cfg, "lambda_tool", 1.0)) if opt_cfg else 1.0,
+                pointer_focal_gamma=float(getattr(opt_cfg, "pointer_focal_gamma", 0.0))
+                if opt_cfg
+                else 0.0,
+                multi_pos_slot_weight=float(getattr(opt_cfg, "multi_pos_slot_weight", 1.0))
+                if opt_cfg
+                else 1.0,
+            )
         self.lr_encoder = float(
             lr_encoder
             if lr_encoder is not None
@@ -145,6 +177,13 @@ class LeanTrainer(BaseTrainer):
             )
 
         self.model.to(self.device)
+
+        self.ema: Optional[Any] = None
+        if v6_cfg is not None and bool(getattr(v6_cfg, "use_ema", False)):
+            from spancall.v6.losses import ModelEMA
+
+            self.ema = ModelEMA(self.model, decay=float(getattr(v6_cfg, "ema_decay", 0.999)))
+        self._paired_sampler_epoch = 0
 
         if config is not None and getattr(config, "gradient_checkpointing", False):
             self._enable_gradient_checkpointing()
@@ -441,11 +480,28 @@ class LeanTrainer(BaseTrainer):
                 if "is_abstain" in b:
                     targs["abstain_mask"] = b["is_abstain"].bool()
 
+            if self._v6_active:
+                preds["cls_embedding"] = cls_h
+                if "_v6_min_pair_indices" in batch:
+                    targs["min_pair_indices"] = batch["_v6_min_pair_indices"]  # type: ignore[assignment]
+                if "_v6_shuffle_pairs" in batch:
+                    targs["shuffle_pairs"] = batch["_v6_shuffle_pairs"]  # type: ignore[assignment]
+                if "_v6_swap_pairs" in batch:
+                    targs["swap_pairs"] = batch["_v6_swap_pairs"]  # type: ignore[assignment]
+
         # Compute loss in fp32 for numerical stability
         fp32_preds = {
             k: (v.float() if isinstance(v, torch.Tensor) else v) for k, v in preds.items()
         }
-        loss_out = self.loss_container(fp32_preds, targs)
+        if hasattr(self.loss_container, "reset_ramp"):
+            loss_out = self.loss_container(
+                fp32_preds,
+                targs,
+                step=self.global_step,
+                width_bias=getattr(getattr(self.model, "pointer_head", None), "width_bias", None),
+            )
+        else:
+            loss_out = self.loss_container(fp32_preds, targs)
         total_loss = loss_out["loss"]
         scaled_loss = total_loss / accum_steps
 
@@ -481,6 +537,17 @@ class LeanTrainer(BaseTrainer):
             out_metrics["tool_loss"] = _log_loss(loss_out["tool"].item())
             out_metrics["tool"] = out_metrics["tool_loss"]
             out_metrics["tool_micro"] = _acc.value("tool")
+        for _v6_k in (
+            "v6_ramp_scale",
+            "v6_gate_margin",
+            "v6_min_pair",
+            "v6_sym_slot",
+            "v6_shuffle_kl",
+            "v6_swap_equiv",
+        ):
+            if _v6_k in loss_out:
+                _v = loss_out[_v6_k]
+                out_metrics[_v6_k] = float(_v.item() if isinstance(_v, torch.Tensor) else _v)
         # Raw sums/counts are returned so `run_stage` can aggregate them across
         # micro-batches without re-deriving them from a rounded mean.
         out_metrics["_pointer_sum"] = float(loss_out.get("pointer_sum", 0.0))
@@ -523,6 +590,8 @@ class LeanTrainer(BaseTrainer):
         self.optimizer.zero_grad(set_to_none=True)
         if self.scheduler is not None:
             self.scheduler.step()
+        if self.ema is not None:
+            self.ema.update(self.model)
         self.opt_step += 1
         self._accum_i = 0
 
@@ -532,6 +601,12 @@ class LeanTrainer(BaseTrainer):
         limit: Optional[int] = None,
     ) -> Dict[str, float]:
         """Evaluate either on a split name (e.g. 'dev') or a sequence of batch dicts."""
+        if self.ema is not None:
+            backup = self.ema.apply_to(self.model)
+            try:
+                return evaluate_trainer(self, split_or_batches=split_or_batches, limit=limit)
+            finally:
+                self.ema.restore(self.model, backup)
         return evaluate_trainer(self, split_or_batches=split_or_batches, limit=limit)
 
     # ------------------------------------------------------------------ #
@@ -564,8 +639,22 @@ class LeanTrainer(BaseTrainer):
             rows = [rows[i] for i in sorted(rng.sample(range(len(rows)), min(n, len(rows))))]
 
         if filter_empty_positives and rows and "pos_indices" in rows[0]:
+            _v6_cfg = getattr(self.config, "v6_contrastive", None) if self.config is not None else None
+            _keep_abstain = bool(
+                _v6_cfg is not None and float(getattr(_v6_cfg, "lambda_gate_margin", 0.0) or 0.0) > 0.0
+            )
 
             def _is_supervised_row(r: Dict[str, Any]) -> bool:
+                # Keep explicit must-abstain hard-negative rows ONLY when v6
+                # gate-margin loss (B1/L3) is active; plain CE trainers must
+                # filter them out since they carry PAD_INDEX tool/span targets.
+                if _keep_abstain:
+                    _ab = r.get("is_abstain")
+                    if isinstance(_ab, torch.Tensor):
+                        if bool(_ab.bool().any().item()):
+                            return True
+                    elif _ab:
+                        return True
                 if has_positive_targets(r):
                     return True
                 # Allow genuinely 0-parameter tool/decision rows (e.g. DecideBench)
@@ -657,6 +746,70 @@ class LeanTrainer(BaseTrainer):
             return packed
 
         if shuffle:
+            use_paired = bool(
+                self._v6_cfg is not None
+                and getattr(self._v6_cfg, "use_paired_sampler", False)
+                and bs >= 2
+                and any(
+                    isinstance(row.get("_v6_meta") or row.get("metadata"), dict)
+                    and (
+                        (row.get("_v6_meta") or row.get("metadata") or {}).get("pair_id")
+                        or (row.get("_v6_meta") or row.get("metadata") or {}).get("aug_type")
+                        in ("shuffle_f", "swap_f")
+                    )
+                    for row in rows
+                )
+            )
+            if use_paired:
+                from spancall.v6.sampler import PairedMicroBatchSampler
+
+                base_seed = int(getattr(self.config, "seed", 42) or 42) if self.config else 42
+                sampler = PairedMicroBatchSampler(rows, batch_size=bs, seed=base_seed)
+                is_live_rng = rng is None or rng is self._rng
+                sampler.set_epoch(self._paired_sampler_epoch if is_live_rng else 0)
+                if is_live_rng:
+                    self._paired_sampler_epoch += 1
+                # Respect `token_cap` (`max_tokens_per_batch`) while NEVER
+                # splitting a `pair_id` or twin unit across sub-batches.
+                for b_idx in sampler:
+                    if not b_idx:
+                        continue
+                    max_l = max(_seq_len(i) for i in b_idx)
+                    if len(b_idx) * max_l <= token_cap or len(b_idx) <= 2:
+                        yield [rows[i] for i in b_idx]
+                        continue
+                    # Group indices inside this micro-batch by pair_id / root_sample_id
+                    # so sub-batches respect token_cap without breaking pairs.
+                    units: List[List[int]] = []
+                    by_key: Dict[str, List[int]] = {}
+                    for i in b_idx:
+                        meta = rows[i].get("_v6_meta") or rows[i].get("metadata") or {}
+                        key = None
+                        if isinstance(meta, dict):
+                            if meta.get("pair_id"):
+                                key = f"p::{meta['pair_id']}"
+                            elif meta.get("root_sample_id"):
+                                key = f"r::{meta['root_sample_id']}"
+                        if key is not None:
+                            by_key.setdefault(key, []).append(i)
+                        else:
+                            units.append([i])
+                    units = list(by_key.values()) + units
+                    cur: List[int] = []
+                    cur_max = 0
+                    for u in units:
+                        u_max = max(_seq_len(i) for i in u)
+                        new_max = max(cur_max, u_max)
+                        if cur and (len(cur) + len(u)) * new_max > token_cap:
+                            yield [rows[i] for i in cur]
+                            cur = list(u)
+                            cur_max = u_max
+                        else:
+                            cur.extend(u)
+                            cur_max = new_max
+                    if cur:
+                        yield [rows[i] for i in cur]
+                return
             r = rng if rng is not None else self._rng
             idx = list(range(len(rows)))
             r.shuffle(idx)
@@ -703,6 +856,8 @@ class LeanTrainer(BaseTrainer):
         accum = self.accumulation_steps()
         steps_per_epoch = self._steps_per_epoch(rows, bs)
         total_steps = steps_per_epoch * num_epochs
+        if hasattr(self.loss_container, "reset_ramp"):
+            self.loss_container.reset_ramp(total_steps)
         opt_total_steps = max((total_steps + accum - 1) // accum, 1)
         opt_cfg = getattr(self.config, "optimization", None) if self.config is not None else None
         warmup_ratio = float(getattr(opt_cfg, "warmup_ratio", 0.06) or 0.06)
@@ -1036,6 +1191,13 @@ class LeanTrainer(BaseTrainer):
                     # and safe (no arbitrary-code-execution on load).
                     state = torch.load(str(best_cp), map_location="cpu", weights_only=True)
                     self.model.load_state_dict(state, strict=False)
+                    if self.ema is not None:
+                        # Re-sync EMA shadow to the restored best weights so post-stage
+                        # `evaluate("dev")` and `save_checkpoint(T2/checkpoints)` do not
+                        # revert to the overfit final epoch's EMA weights.
+                        self.ema.shadow = {
+                            k: v.detach().clone() for k, v in self.model.state_dict().items()
+                        }
                     restored = True
                     tqdm.write(
                         f"[lean-train:{stage}] restored BEST weights from epoch "
@@ -1223,7 +1385,16 @@ class LeanTrainer(BaseTrainer):
         out_p = Path(output_dir)
         out_p.mkdir(parents=True, exist_ok=True)
         model_path = out_p / "model.pt"
-        torch.save(self.model.state_dict(), model_path)
+        if self.ema is not None:
+            # Save EMA weights as the primary serving checkpoint and keep raw weights alongside.
+            backup = self.ema.apply_to(self.model)
+            try:
+                torch.save(self.model.state_dict(), model_path)
+            finally:
+                self.ema.restore(self.model, backup)
+            torch.save(self.model.state_dict(), out_p / "model_raw.pt")
+        else:
+            torch.save(self.model.state_dict(), model_path)
 
         meta = {
             "flow": "lean",
@@ -1236,10 +1407,43 @@ class LeanTrainer(BaseTrainer):
             # otherwise cannot tell the two arms of the ablation apart.
             "use_lora": bool(getattr(self, "lora_enabled", False)),
             "lora_param_count": int(getattr(self, "lora_param_count", 0)),
+            "v6_contrastive_active": bool(getattr(self, "_v6_active", False)),
+            "use_ema": bool(self.ema is not None),
+            "ema_decay": float(self.ema.decay) if self.ema is not None else None,
             **(metadata or {}),
         }
         with open(out_p / "provenance.json", "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=2)
+
+        if self.config is not None:
+            m_cfg = getattr(self.config, "model", None)
+            d_cfg = getattr(self.config, "data", None)
+            bb = getattr(m_cfg, "backbone_name", None) if m_cfg is not None else None
+            if bb:
+                resolve_cfg = {
+                    "version": "v6" if getattr(self, "_v6_active", False) else "v5",
+                    "backbone_name": str(bb),
+                    "trust_remote_code": bool(getattr(m_cfg, "trust_remote_code", False)),
+                    "head_dim": int(getattr(m_cfg, "head_dim", 256)),
+                    "max_seq_len": int(getattr(m_cfg, "max_seq_len", 8192)),
+                    "max_span_width": int(getattr(m_cfg, "max_span_width", 16)),
+                    "max_cands": 1024,
+                    "attn_implementation": str(getattr(m_cfg, "attn_implementation", "auto")),
+                    "torch_dtype": getattr(m_cfg, "torch_dtype", "bf16"),
+                    "resolve_mode": "two_step",
+                    "min_joint_margin": 0.02,
+                    "collapse_guard": True,
+                    "prevent_param_collapse": True,
+                    "max_calls": int(getattr(d_cfg, "max_calls", 1)) if d_cfg is not None else 1,
+                    "call_min_prob": float(getattr(d_cfg, "call_min_prob", 0.25))
+                    if d_cfg is not None
+                    else 0.25,
+                    "call_min_prob_ratio": float(getattr(d_cfg, "call_min_prob_ratio", 0.5))
+                    if d_cfg is not None
+                    else 0.5,
+                }
+                with open(out_p / "resolve_config.json", "w", encoding="utf-8") as rf:
+                    json.dump(resolve_cfg, rf, indent=2)
 
         return str(model_path)
 

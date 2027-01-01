@@ -30,11 +30,14 @@ except Exception:  # pragma: no cover
         return it
 
 
+_PRESERVED_PRIVATE_KEYS = frozenset({"_v6_meta", "_sample_id"})
+
+
 def _serialize_row(row: Dict[str, Any]) -> Dict[str, Any]:
     return {
         k: (v.tolist() if isinstance(v, torch.Tensor) else v)
         for k, v in row.items()
-        if not k.startswith("_")
+        if (not k.startswith("_")) or (k in _PRESERVED_PRIVATE_KEYS)
     }
 
 

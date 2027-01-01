@@ -219,7 +219,8 @@ if not _m["pilot_yield_gate_pass"]:
     ),
     _md("## 3. Build 45%-Replay Anchored v6 Mix & Verify `v5_manifest.json` Isolation"),
     _code(
-        """from spancall.data.schema import UnifiedSample
+        """import random
+from spancall.data.schema import UnifiedSample
 from spancall.v6.sampler import PairedMicroBatchSampler
 
 SYNTH_TRAIN_PATH = SYNTH_DIR / "v6_synth_train.jsonl"
@@ -252,10 +253,55 @@ base_train = [
     if line.strip()
 ]
 
-# Combine base 45%-replay mix with verified offline synthetic pool
+# Combine base continual mix with verified offline synthetic pool while
+# strictly enforcing >= target replay_share (default 45%) of the FINAL mix.
+# Simply concatenating base_train + synth_train dilutes replay from 45% -> ~31%,
+# causing pointer-boundary forgetting on Hermes.
 V6_MIX_DIR = RUN_DIR / "mix"
 V6_MIX_DIR.mkdir(parents=True, exist_ok=True)
-combined_train = list(base_train) + (list(synth_train) if RUN_ARM in ("R6_synth_5k", "S3_stack") else [])
+_target_replay = float(V6_CFG["v6_contrastive"].get("replay_share", 0.45))
+_synth_part = list(synth_train) if RUN_ARM in ("R6_synth_5k", "S3_stack") else []
+_replay_rows: list[UnifiedSample] = []
+_non_replay_base: list[UnifiedSample] = []
+for _s in base_train:
+    _is_rep = (
+        str(getattr(_s, "source_dataset", "") or "").lower().startswith(("hermes", "xlam"))
+        and not (getattr(_s, "metadata", None) or {}).get("v6_slice")
+    )
+    if _is_rep:
+        _replay_rows.append(_s)
+    else:
+        _non_replay_base.append(_s)
+_total_non_replay = len(_non_replay_base) + len(_synth_part)
+_needed_replay = int(round((_target_replay / max(1.0 - _target_replay, 1e-6)) * _total_non_replay))
+_extra_replay: list[UnifiedSample] = []
+if len(_replay_rows) < _needed_replay:
+    _shortfall = _needed_replay - len(_replay_rows)
+    _pool_paths = [Path("data/processed_v5/hermes_train.jsonl"), Path("data/processed_v5/xlam_train.jsonl")]
+    _seen_ids = {s.sample_id for s in _replay_rows}
+    _candidates: list[UnifiedSample] = []
+    for _pp in _pool_paths:
+        if _pp.is_file():
+            for _line in _pp.read_text().splitlines():
+                if not _line.strip():
+                    continue
+                _obj = json.loads(_line)
+                if _obj.get("sample_id") not in _seen_ids and str(_obj.get("stratum", "")).endswith("F"):
+                    _candidates.append(UnifiedSample.from_dict(_obj))
+    _rng_rep = random.Random(int(SEEDS[0]) + 601)
+    if len(_candidates) >= _shortfall:
+        _extra_replay = _rng_rep.sample(_candidates, _shortfall)
+    elif _replay_rows:
+        # Fallback: deterministic top-up from existing replay pool if raw v5 train files are absent
+        _extra_replay = [_replay_rows[i % len(_replay_rows)] for i in range(_shortfall)]
+combined_train = list(_replay_rows) + _extra_replay + _non_replay_base + _synth_part
+_eff_replay_share = (len(_replay_rows) + len(_extra_replay)) / max(len(combined_train), 1)
+print(
+    f"Rebalanced v6 mix: total={len(combined_train)} "
+    f"(replay={len(_replay_rows) + len(_extra_replay)} [{_eff_replay_share:.1%}], "
+    f"base_non_replay={len(_non_replay_base)}, synth={len(_synth_part)})"
+)
+assert _eff_replay_share >= _target_replay - 0.02, f"Replay share {_eff_replay_share:.3f} below target {_target_replay}"
 
 from spancall.v6.synthetic import sample_to_json_dict
 with open(V6_MIX_DIR / "train.jsonl", "w") as _fh:
@@ -422,6 +468,19 @@ for _seed in SEEDS:
     print("Training command:", " ".join(cmd))
     if not SYNTH_DRY_RUN:
         subprocess.check_call(cmd)
+        # Verify v6 contrastive losses actually fired in train_log.jsonl
+        _tlog = _seed_out / f"{V6_CFG['experiment']['name']}_seed{_seed}" / "train_log.jsonl"
+        if _tlog.is_file() and (
+            float(_c["lambda_gate_margin"]) > 0.0 or float(_c["lambda_min_pair"]) > 0.0
+        ):
+            _t_rows = [json.loads(l) for l in _tlog.read_text().splitlines() if l.strip()]
+            _has_v6 = any(
+                ("v6_ramp_scale" in r or "v6_gate_margin" in r or "v6_min_pair" in r)
+                for r in _t_rows
+                if r.get("event") == "train"
+            )
+            assert _has_v6, f"Expected v6 contrastive terms in {_tlog} but none were logged!"
+            print(f"Verified v6 contrastive loss telemetry in {_tlog}")
     else:
         print("SYNTH_DRY_RUN=True — skipping GPU training launch.")
 """
@@ -458,15 +517,42 @@ else:
     _md("## 7. Optional: Push v6 Checkpoint & Manifest Artifacts to Hugging Face Hub"),
     _code(
         """if PUSH_TO_HUB:
+    import shutil
     from huggingface_hub import HfApi
+
+    _seed0_dir = RUN_DIR / f"seed_{SEEDS[0]}" / f"{V6_CFG['experiment']['name']}_seed{SEEDS[0]}"
+    _best_dir = _seed0_dir / "best_checkpoint"
+    _release_dir = RUN_DIR / "hf_release"
+    if _release_dir.exists():
+        shutil.rmtree(_release_dir)
+    _release_dir.mkdir(parents=True, exist_ok=True)
+
+    # Package clean root-level release (~1.59 GB, directly loadable via SpanCallEngine.from_pretrained)
+    for _fname in ("model.pt", "resolve_config.json", "provenance.json"):
+        _src = _best_dir / _fname
+        if _src.is_file():
+            shutil.copy2(_src, _release_dir / _fname)
+    for _extra in (
+        _seed0_dir / "summary.json",
+        _seed0_dir / "train_log.jsonl",
+        RUN_YAML,
+        RUN_DIR / "v6_accept_gate.json",
+        RUN_DIR / "s1_accept_gate_cv.json",
+    ):
+        if _extra.is_file():
+            shutil.copy2(_extra, _release_dir / _extra.name)
+
+    assert (_release_dir / "model.pt").is_file(), f"Missing best_checkpoint/model.pt in {_best_dir}"
+    assert (_release_dir / "resolve_config.json").is_file(), f"Missing resolve_config.json in {_best_dir}"
+
     _api = HfApi(token=HF_TOKEN)
     _api.create_repo(_P["hf_repo"], exist_ok=True, repo_type="model")
     _api.upload_folder(
-        folder_path=str(RUN_DIR),
+        folder_path=str(_release_dir),
         repo_id=_P["hf_repo"],
-        commit_message=f"SpanCall v6 ({BACKBONE_PRESET}, {RUN_ARM}, mode={SYNTH_MODE})",
+        commit_message=f"SpanCall v6 clean release ({BACKBONE_PRESET}, {RUN_ARM}, mode={SYNTH_MODE})",
     )
-    print("Uploaded v6 artifacts to", _P["hf_repo"])
+    print("Uploaded clean root v6 release to", _P["hf_repo"])
 else:
     print("PUSH_TO_HUB=False — artifacts kept locally in", RUN_DIR)
 """

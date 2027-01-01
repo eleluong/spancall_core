@@ -183,7 +183,7 @@ def _tensorize_abstain_sample(
             jdh = stats.setdefault("jitter_draw_hist", {})
             jdh[int(row_pack_tools)] = int(jdh.get(int(row_pack_tools), 0)) + 1
 
-    return {
+    row: Dict[str, Any] = {
         "input_ids": torch.tensor(ids, dtype=torch.long),
         "attention_mask": torch.ones(len(ids), dtype=torch.long),
         "param_positions": torch.tensor([PAD_INDEX], dtype=torch.long),
@@ -201,3 +201,14 @@ def _tensorize_abstain_sample(
         "_n_tool_candidates": n_live_tools,
         "_lean_converted": True,
     }
+    if sample.sample_id:
+        row["_sample_id"] = str(sample.sample_id)
+    _sample_meta = getattr(sample, "metadata", None) or {}
+    _v6_meta = {
+        k: _sample_meta[k]
+        for k in ("pair_id", "aug_type", "root_sample_id", "v6_slice")
+        if _sample_meta.get(k) is not None
+    }
+    if _v6_meta:
+        row["_v6_meta"] = _v6_meta
+    return row

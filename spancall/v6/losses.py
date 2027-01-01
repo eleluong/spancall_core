@@ -338,6 +338,21 @@ class V6ContrastiveLossContainer(nn.Module):
         )
         self.ramp = LambdaRampSchedule(total_steps=total_steps, ramp_fraction=self.cfg.ramp_fraction)
 
+    @property
+    def lambda_pointer(self) -> float:
+        return float(self.base.lambda_pointer)
+
+    @property
+    def lambda_tool(self) -> float:
+        return float(self.base.lambda_tool)
+
+    def reset_ramp(self, total_steps: int) -> None:
+        """Reset step-based ramp schedule once the trainer knows exact stage steps."""
+        self.ramp = LambdaRampSchedule(
+            total_steps=max(int(total_steps), 1),
+            ramp_fraction=self.cfg.ramp_fraction,
+        )
+
     def forward(
         self,
         predictions: Dict[str, Any],

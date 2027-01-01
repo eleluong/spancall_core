@@ -327,13 +327,24 @@ def tensorize_sample_lean(
     if gt_idx >= len(t_entries):
         return None
 
+    # Helper to attach lightweight v6 pairing/slice metadata under _-prefixed
+    # keys so tensorized JSONL rows preserve pair_id / aug_type / root_sample_id
+    # for PairedMicroBatchSampler and V6ContrastiveLossContainer without
+    # affecting any tensor key contract.
+    _sample_meta = getattr(sample, "metadata", None) or {}
+    _v6_meta = {
+        k: _sample_meta[k]
+        for k in ("pair_id", "aug_type", "root_sample_id", "v6_slice")
+        if _sample_meta.get(k) is not None
+    }
+
     # H1-only 0-parameter tool/decision row (e.g. DecideBench D_split): no
     # pointer anchors to supervise, so emit padded param/candidate tensors
     # alongside the live H1 tool target.
     if not gt_tool.parameters:
         if stats is not None:
             stats["zero_param_rows"] = int(stats.get("zero_param_rows", 0)) + 1
-        return {
+        zero_row: Dict[str, Any] = {
             "input_ids": torch.tensor(ids, dtype=torch.long),
             "attention_mask": torch.ones(len(ids), dtype=torch.long),
             "param_positions": torch.tensor([PAD_INDEX], dtype=torch.long),
@@ -351,6 +362,11 @@ def tensorize_sample_lean(
             "_n_tool_candidates": int(sum(1 for p in tool_positions if p >= 0)),
             "_lean_converted": True,
         }
+        if sample.sample_id:
+            zero_row["_sample_id"] = str(sample.sample_id)
+        if _v6_meta:
+            zero_row["_v6_meta"] = _v6_meta
+        return zero_row
 
     # ---- Param anchors: the UNION across every supervised call (R0.4/J2) ----
     #
@@ -891,8 +907,13 @@ def tensorize_sample_lean(
         "cand_starts": torch.tensor(cand_start_rows, dtype=torch.long),
         "cand_ends": torch.tensor(cand_end_rows, dtype=torch.long),
         "pos_indices": torch.tensor(pos_rows, dtype=torch.long),
+        "is_abstain": torch.tensor(0, dtype=torch.long),
         "_lean_converted": True,
     }
+    if sample.sample_id:
+        row["_sample_id"] = str(sample.sample_id)
+    if _v6_meta:
+        row["_v6_meta"] = _v6_meta
 
     if multi_call:
         # Which calls share each anchor. Purely diagnostic, but it is the only

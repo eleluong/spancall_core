@@ -99,4 +99,53 @@ class LeanBatchCollate:
         if any(b.get("_lean_converted") for b in batch):
             out["_lean_converted"] = True  # type: ignore[assignment]
 
+        # Extract in-batch v6 pair indices from lightweight _v6_meta / metadata
+        # (no-op when rows carry no v6 pairing metadata).
+        by_pair: Dict[str, List[int]] = {}
+        orig_by_root: Dict[str, int] = {}
+        shuf_by_root: Dict[str, List[int]] = {}
+        swap_by_root: Dict[str, List[int]] = {}
+        for idx, row in enumerate(batch):
+            meta = row.get("_v6_meta") or row.get("metadata") or {}
+            if not isinstance(meta, dict):
+                continue
+            pid = meta.get("pair_id")
+            if pid:
+                by_pair.setdefault(str(pid), []).append(idx)
+            aug = str(meta.get("aug_type") or "")
+            rid = str(meta.get("root_sample_id") or "")
+            if aug == "shuffle_f" and rid:
+                shuf_by_root.setdefault(rid, []).append(idx)
+            elif aug == "swap_f" and rid:
+                swap_by_root.setdefault(rid, []).append(idx)
+            elif not aug:
+                sid = str(row.get("_sample_id") or row.get("sample_id") or "")
+                key = rid or sid
+                if key and key not in orig_by_root:
+                    orig_by_root[key] = idx
+
+        min_pairs = [
+            (idxs[0], idxs[1])
+            for idxs in by_pair.values()
+            if len(idxs) >= 2
+        ]
+        if min_pairs:
+            out["_v6_min_pair_indices"] = min_pairs  # type: ignore[assignment]
+        shuffle_pairs = [
+            (orig_by_root[rid], t_idx)
+            for rid, t_idxs in shuf_by_root.items()
+            if rid in orig_by_root
+            for t_idx in t_idxs
+        ]
+        if shuffle_pairs:
+            out["_v6_shuffle_pairs"] = shuffle_pairs  # type: ignore[assignment]
+        swap_pairs = [
+            (orig_by_root[rid], t_idx)
+            for rid, t_idxs in swap_by_root.items()
+            if rid in orig_by_root
+            for t_idx in t_idxs
+        ]
+        if swap_pairs:
+            out["_v6_swap_pairs"] = swap_pairs  # type: ignore[assignment]
+
         return out

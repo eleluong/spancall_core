@@ -293,3 +293,231 @@ def test_s1_learned_accept_gate_beats_tau_acc_opt_and_roundtrips() -> None:
     gate = LearnedAcceptGate().fit(rows)
     rt = LearnedAcceptGate.from_dict(gate.to_dict())
     assert rt.predict_proba(rows[:5]) == pytest.approx(gate.predict_proba(rows[:5]))
+
+
+# --------------------------------------------------------------------------- #
+# 6. End-to-End LeanTrainer v6 Wiring (Config + Collate + PairedSampler + EMA)
+# --------------------------------------------------------------------------- #
+def test_lean_trainer_wires_v6_contrastive_sampler_ema_and_resolve_config(tmp_path) -> None:
+    import json
+    import torch.nn as nn
+    from spancall.lean.model import LeanSpanCallModel
+    from spancall.lean.tensorize.collate import LeanBatchCollate, PAD_INDEX
+    from spancall.lean.trainer import LeanTrainer
+    from spancall.model.encoder import BaseEncoder
+    from spancall.train.config import TrainingConfig
+
+    class _StubEncoder(BaseEncoder, nn.Module):
+        def __init__(self, hidden_dim: int = 32, vocab_size: int = 128) -> None:
+            super().__init__()
+            self.hidden_dim = hidden_dim
+            self.emb = nn.Embedding(vocab_size, hidden_dim)
+            self.proj = nn.Linear(hidden_dim, hidden_dim)
+
+        def encode(self, input_ids: torch.Tensor, attention_mask: torch.Tensor, token_type_ids=None):
+            return self.proj(self.emb(input_ids))
+
+        def add_marker_tokens(self, tokens):
+            return 0
+
+        def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor, token_type_ids=None):
+            return self.encode(input_ids, attention_mask, token_type_ids)
+
+    # 1. Config YAML round-trip parses v6_contrastive
+    yaml_path = tmp_path / "v6_test.yaml"
+    yaml_path.write_text(
+        """
+experiment:
+  name: v6_wiring_test
+  seed: 42
+  output_dir: {out}
+  data_dir: {data}
+model:
+  backbone_name: answerdotai/ModernBERT-large
+  head_dim: 16
+  max_seq_len: 128
+  max_span_width: 8
+optimization:
+  batch_size: 4
+  effective_batch_size: 4
+  num_epochs: 1
+  learning_rate_encoder: 1.0e-3
+  learning_rate_head: 1.0e-3
+  lambda_pointer: 1.5
+  lambda_tool: 1.0
+v6_contrastive:
+  lambda_gate_margin: 0.5
+  gate_margin: 1.5
+  lambda_min_pair: 0.5
+  min_pair_margin: 1.5
+  lambda_cls_repel: 0.1
+  cls_repel_rho: 0.5
+  ramp_fraction: 0.0
+  use_paired_sampler: true
+  use_ema: true
+  ema_decay: 0.9
+""".format(out=tmp_path / "out", data=tmp_path / "data")
+    )
+    cfg = TrainingConfig.from_yaml(yaml_path)
+    assert cfg.v6_contrastive.is_active() is True
+    assert cfg.v6_contrastive.use_paired_sampler is True
+    assert cfg.v6_contrastive.use_ema is True
+
+    # 2. Write a tiny t2.jsonl containing: a pair_id minimal pair + a callable row + an abstain row
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {
+            "input_ids": [1, 2, 3, 4, 5, 6, 7, 8],
+            "attention_mask": [1] * 8,
+            "param_positions": [3],
+            "call_param_index": [0],
+            "n_calls": 1,
+            "utt_starts": [5],
+            "utt_ends": [7],
+            "cand_starts": [[5, 6]],
+            "cand_ends": [[5, 6]],
+            "pos_indices": [[0]],
+            "tool_positions": [1, 2],
+            "tool_targets": 0,
+            "call_tool_targets": [0],
+            "is_abstain": 0,
+            "_sample_id": "pair_a",
+            "_v6_meta": {"pair_id": "mp_1"},
+        },
+        {
+            "input_ids": [1, 2, 3, 4, 5, 6, 7, 8],
+            "attention_mask": [1] * 8,
+            "param_positions": [3],
+            "call_param_index": [0],
+            "n_calls": 1,
+            "utt_starts": [5],
+            "utt_ends": [7],
+            "cand_starts": [[5, 6]],
+            "cand_ends": [[5, 6]],
+            "pos_indices": [[1]],
+            "tool_positions": [1, 2],
+            "tool_targets": 1,
+            "call_tool_targets": [1],
+            "is_abstain": 0,
+            "_sample_id": "pair_b",
+            "_v6_meta": {"pair_id": "mp_1"},
+        },
+        {
+            "input_ids": [1, 2, 3, 4, 5, 6, 7, 8],
+            "attention_mask": [1] * 8,
+            "param_positions": [PAD_INDEX],
+            "call_param_index": [PAD_INDEX],
+            "n_calls": 0,
+            "utt_starts": [5],
+            "utt_ends": [7],
+            "cand_starts": [[PAD_INDEX]],
+            "cand_ends": [[PAD_INDEX]],
+            "pos_indices": [[PAD_INDEX]],
+            "tool_positions": [1, 2],
+            "tool_targets": PAD_INDEX,
+            "call_tool_targets": [PAD_INDEX],
+            "is_abstain": 1,
+            "_sample_id": "abstain_1",
+            "_v6_meta": {"v6_slice": "G3_hard_irrel"},
+        },
+        {
+            "input_ids": [1, 2, 3, 4, 5, 6, 7, 8],
+            "attention_mask": [1] * 8,
+            "param_positions": [3],
+            "call_param_index": [0],
+            "n_calls": 1,
+            "utt_starts": [5],
+            "utt_ends": [7],
+            "cand_starts": [[5, 6]],
+            "cand_ends": [[5, 6]],
+            "pos_indices": [[0]],
+            "tool_positions": [1, 2],
+            "tool_targets": 0,
+            "call_tool_targets": [0],
+            "is_abstain": 0,
+            "_sample_id": "single_1",
+        },
+    ]
+    (data_dir / "t2.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+    enc = _StubEncoder(hidden_dim=32)
+    model = LeanSpanCallModel(encoder=enc, head_dim=16, max_span_width=8, hidden_dim=32)
+    trainer = LeanTrainer(model=model, config=cfg, device="cpu", use_amp=False)
+
+    assert isinstance(trainer.loss_container, V6ContrastiveLossContainer)
+    assert trainer.ema is not None
+
+    # 3. load_rows must keep is_abstain=1 row when filter_empty_positives=True
+    loaded = trainer.load_rows("t2", filter_empty_positives=True)
+    assert len(loaded) == 4
+    assert any(r.get("is_abstain") == 1 for r in loaded)
+
+    # 4. Collate extracts _v6_min_pair_indices
+    t_rows = trainer.tensorize_rows(loaded)
+    collated = LeanBatchCollate()(t_rows)
+    assert collated.get("_v6_min_pair_indices") == [(0, 1)]
+
+    # 5. run_stage executes V6ContrastiveLossContainer, logs v6 metrics, and updates EMA
+    trainer.train(stages=("T2",))
+    run_dir = tmp_path / "out" / "v6_wiring_test_seed42"
+    tlog = run_dir / "train_log.jsonl"
+    assert tlog.is_file()
+    train_events = [
+        json.loads(line)
+        for line in tlog.read_text().splitlines()
+        if line.strip() and json.loads(line).get("event") == "train"
+    ]
+    assert train_events
+    assert "v6_ramp_scale" in train_events[0]
+    assert "v6_gate_margin" in train_events[0]
+    assert "v6_min_pair" in train_events[0]
+
+    # 6. save_checkpoint writes EMA model.pt, model_raw.pt, provenance.json, and resolve_config.json
+    ckpt_dir = run_dir / "T2" / "checkpoints"
+    assert (ckpt_dir / "model.pt").is_file()
+    assert (ckpt_dir / "model_raw.pt").is_file()
+    assert (ckpt_dir / "resolve_config.json").is_file()
+    prov = json.loads((ckpt_dir / "provenance.json").read_text())
+    assert prov["v6_contrastive_active"] is True
+    assert prov["use_ema"] is True
+    rc = json.loads((ckpt_dir / "resolve_config.json").read_text())
+    assert rc["version"] == "v6"
+    assert rc["backbone_name"] == "answerdotai/ModernBERT-large"
+
+    # 7. _serialize_row preserves _v6_meta and _sample_id (while stripping other _ keys)
+    from spancall.workflows.tensorize import _serialize_row
+
+    ser = _serialize_row(
+        {
+            "input_ids": torch.tensor([1, 2]),
+            "_v6_meta": {"pair_id": "mp_9"},
+            "_sample_id": "s9",
+            "_lean_converted": True,
+            "_n_tool_candidates": 2,
+        }
+    )
+    assert ser["_v6_meta"] == {"pair_id": "mp_9"}
+    assert ser["_sample_id"] == "s9"
+    assert "_lean_converted" not in ser
+    assert "_n_tool_candidates" not in ser
+
+    # 8. Paired make_batches respects max_tokens_per_batch without splitting a pair_id
+    long_rows = [
+        {"input_ids": torch.zeros(100, dtype=torch.long), "_v6_meta": {"pair_id": "p_long"}},
+        {"input_ids": torch.zeros(100, dtype=torch.long), "_v6_meta": {"pair_id": "p_long"}},
+        {"input_ids": torch.zeros(100, dtype=torch.long)},
+        {"input_ids": torch.zeros(100, dtype=torch.long)},
+    ]
+    epoch_before = trainer._paired_sampler_epoch
+    _ = list(trainer.make_batches(long_rows, batch_size=4, shuffle=True, rng=random.Random(0), max_tokens_per_batch=250))
+    # Probe RNG must not mutate live epoch counter
+    assert trainer._paired_sampler_epoch == epoch_before
+    sub_batches = list(trainer.make_batches(long_rows, batch_size=4, shuffle=True, max_tokens_per_batch=250))
+    assert len(sub_batches) >= 2
+    assert any(
+        sum(1 for r in b if (r.get("_v6_meta") or {}).get("pair_id") == "p_long") == 2
+        for b in sub_batches
+    )
+
+

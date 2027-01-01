@@ -16,7 +16,7 @@ from torch.utils.data import Sampler
 
 def _get_meta(item: Any) -> Mapping[str, Any]:
     if isinstance(item, Mapping):
-        return item.get("metadata") or {}
+        return item.get("metadata") or item.get("_v6_meta") or {}
     return getattr(item, "metadata", None) or {}
 
 
@@ -80,7 +80,7 @@ class PairedMicroBatchSampler(Sampler[List[int]]):
                 twins_by_root.setdefault(root_id, []).append(idx)
             elif not aug_type:
                 sid = (
-                    str(item.get("sample_id") or "")
+                    str(item.get("sample_id") or item.get("_sample_id") or "")
                     if isinstance(item, Mapping)
                     else str(getattr(item, "sample_id", "") or "")
                 )
