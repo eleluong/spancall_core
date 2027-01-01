@@ -455,6 +455,14 @@ class LeanTrainer(BaseTrainer):
                 if "param_positions" in b and (b["param_positions"] < 0).any():
                     t_pos = t_pos.clone()
                     t_pos[b["param_positions"] < 0] = -1
+                if (
+                    self._v6_cfg is not None
+                    and bool(getattr(self._v6_cfg, "mask_synthetic_pointer", False))
+                    and "_v6_synthetic_mask" in b
+                    and bool(b["_v6_synthetic_mask"].any())
+                ):
+                    t_pos = t_pos.clone()
+                    t_pos[b["_v6_synthetic_mask"].bool()] = -1
                 targs["pointer_positives"] = t_pos
 
             if "tool_positions" in b and b["tool_positions"].numel():

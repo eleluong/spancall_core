@@ -148,4 +148,11 @@ class LeanBatchCollate:
         if swap_pairs:
             out["_v6_swap_pairs"] = swap_pairs  # type: ignore[assignment]
 
+        synth_flags = [
+            bool((row.get("_v6_meta") or row.get("metadata") or {}).get("v6_slice"))
+            for row in batch
+        ]
+        if any(synth_flags):
+            out["_v6_synthetic_mask"] = torch.tensor(synth_flags, dtype=torch.bool)
+
         return out

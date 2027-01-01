@@ -232,6 +232,7 @@ class V6ContrastiveConfig:
     use_ema: bool = False
     ema_decay: float = 0.999
     replay_share: float = 0.45
+    mask_synthetic_pointer: bool = False
 
     def is_active(self) -> bool:
         """Return True if any v6 contrastive loss term is enabled."""

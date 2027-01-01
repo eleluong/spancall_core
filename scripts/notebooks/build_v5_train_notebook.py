@@ -682,7 +682,7 @@ if RUN_RUST_EVAL:
         for _sp in ("hermes_eval", "hermes_test_ood_schema", "xlam_eval", "xlam_test_ood_schema"):
             if _sp not in _ev_ds:
                 continue
-            _samples = [UnifiedSample.from_dict(dict(r)) for r in _ev_ds[_sp]]
+            _samples = [UnifiedSample.from_hf_row(r) for r in _ev_ds[_sp]]
             _preds, _lats = [], []
             for _s in _samples:
                 _t0 = time.perf_counter()
@@ -696,7 +696,8 @@ if RUN_RUST_EVAL:
                     "accept_probability": float(_r.confidence or 0.0),
                 })
             (RUST_EVAL_DIR / f"{_sp}_preds.jsonl").write_text("\\n".join(json.dumps(p) for p in _preds) + "\\n")
-            _rep = _evaluator.evaluate(_samples, _preds).to_dict()
+            _rep_obj = _evaluator.evaluate(_samples, _preds)
+            _rep = _rep_obj.to_dict() if hasattr(_rep_obj, "to_dict") else _rep_obj.__dict__
             _fm = (_rep.get("metrics_by_stratum") or {}).get("F", {})
             _am = (_rep.get("metrics_by_stratum") or {}).get("A", {})
             _p50 = statistics.median(_lats) if _lats else 0.0
@@ -737,6 +738,10 @@ if RUN_RUST_EVAL:
         (RUST_EVAL_DIR / "bfcl_v3_summary.json").write_text(json.dumps(_bfcl_summary, indent=2))
 
         # 6. Evaluate DecideBench v2 (raw zero-shot)
+        _decide_dir = PROJECT_ROOT / "data" / "decidebench"
+        if not (_decide_dir / "data" / "v2" / "examples.jsonl").is_file():
+            from huggingface_hub import snapshot_download as _snap_dl
+            _snap_dl(repo_id="choyiny/decidebench", repo_type="dataset", local_dir=str(_decide_dir), token=HF_TOKEN or None)
         _db_cfg = PROJECT_ROOT / "results" / "v5_external_eval" / "decidebench_v2" / "v5_modernbert_8k" / "cfg_raw_zero_shot.json"
         if not _db_cfg.is_file():
             _db_cfg = RUST_EVAL_DIR / "cfg_raw_zero_shot.json"
@@ -749,7 +754,7 @@ if RUN_RUST_EVAL:
             "--dataset", "test",
             "--config", str(_db_cfg),
             "--out", str(RUST_EVAL_DIR / "decidebench_raw_zero_shot.json"),
-        ])
+        ], env={**os.environ, "PYTHONPATH": str(PROJECT_ROOT)})
     finally:
         _srv_proc.terminate()
         _srv_proc.wait(timeout=10)

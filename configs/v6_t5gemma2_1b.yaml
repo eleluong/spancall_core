@@ -1,0 +1,105 @@
+# SpanCall v6 — Optimized Continual + Contrastive Config (google/t5gemma-2-1b-1b)
+#
+# Tuned for RTX 4500 32 GB (bf16 + SDPA + gradient checkpointing + fused AdamW):
+# - Warm-starts from convoicon/spancall-lean-v5-t5gemma2-1b (45.33% DecideBench raw ZS)
+# - True 50% clean Hermes+xLAM replay so H3 closes the 2-epoch extraction gap
+# - mask_synthetic_pointer=true: synthetic rows supervise H1/gate only (prevents
+#   Hermes pointer-boundary forgetting observed in ModernBERT v6 runs)
+# - ema_decay=0.99 matched to ~550 optimizer steps (0.99^550 ~ 0.004 vs 0.999^550 ~ 0.58)
+# - batch_size=8 (effective_batch_size=32, grad_accum=4, max_tokens_per_batch=16384)
+#   doubles paired/abstain co-batch density on 32 GB VRAM
+
+experiment:
+  name: "spancall_v6_t5gemma2_1b"
+  seed: 42
+  output_dir: "results/v6_t5gemma2_1b"
+  data_dir: "data/v6_mix_t5gemma2_1b"
+
+data:
+  fraction: 1.0
+  pack_tools: 6
+  jitter_pack_tools: true
+  max_calls: 1
+  call_min_prob: 0.25
+  call_min_prob_ratio: 0.5
+  recent:
+    k_recent: 64
+    context_budget_tokens: 5120
+
+model:
+  # T5Gemma 2 1B text encoder (26 layers, d=1152, MQA 4:1, 262K vocab, 32K native window)
+  backbone_name: "google/t5gemma-2-1b-1b"
+  init_from: "convoicon/spancall-lean-v5-t5gemma2-1b"
+  trust_remote_code: false
+  head_dim: 256
+  max_seq_len: 8192
+  max_span_width: 16
+  dropout: 0.1
+  attn_implementation: "sdpa"
+  torch_dtype: "bf16"
+
+optimization:
+  learning_rate_encoder: 1.0e-5
+  learning_rate_head: 5.0e-5
+  weight_decay: 0.01
+  warmup_ratio: 0.10
+  layerwise_decay: 1.0
+  batch_size: 8
+  effective_batch_size: 32
+  max_tokens_per_batch: 16384
+  optimizer: "adamw"
+  scheduler: "cosine_warmup"
+  min_lr_ratio: 0.10
+  label_smoothing: 0.05
+  num_epochs: 3
+  mixed_precision: "bf16"
+  early_stopping_patience: 2
+  early_stopping_min_delta: 1.0e-4
+  early_stopping_agg: "macro_mean"
+  restore_best_on_exit: true
+  max_pos: 1
+  lambda_pointer: 1.8
+  lambda_tool: 1.0
+  pointer_focal_gamma: 1.0
+  multi_pos_slot_weight: 1.5
+
+v6_contrastive:
+  lambda_gate_margin: 0.5
+  gate_margin: 1.5
+  lambda_min_pair: 0.5
+  min_pair_margin: 1.5
+  lambda_cls_repel: 0.1
+  cls_repel_rho: 0.5
+  lambda_sym_slot: 0.0
+  sym_slot_temp: 1.0
+  lambda_shuffle_kl: 0.0
+  lambda_swap_equiv: 0.0
+  ramp_fraction: 0.20
+  use_paired_sampler: true
+  use_ema: true
+  ema_decay: 0.99
+  replay_share: 0.50
+  mask_synthetic_pointer: true
+
+training:
+  gradient_accumulation_steps: 4
+  gradient_checkpointing: true
+  eval_splits:
+    - "dev_decide_unseen"
+    - "dev_agent"
+    - "dev_replay"
+  eval_limit: 500
+  probe_split: "dev_replay"
+  probe_every_steps: 30
+  probe_limit: 300
+  use_lora: false
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  lora_lr: 2.0e-4
+
+calibration:
+  target_precision: 0.95
+  confidence_level: 0.95
+  temperature_scaling: true
+  tau_acc_opt_baseline: 0.92

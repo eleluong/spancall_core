@@ -520,4 +520,20 @@ v6_contrastive:
         for b in sub_batches
     )
 
+    # 9. mask_synthetic_pointer=True loads from v6_t5gemma2_1b.yaml and masks H3 on synthetic rows
+    t5_cfg = TrainingConfig.from_yaml("configs/v6_t5gemma2_1b.yaml")
+    assert t5_cfg.v6_contrastive.mask_synthetic_pointer is True
+    assert t5_cfg.v6_contrastive.replay_share == pytest.approx(0.50)
+    assert t5_cfg.v6_contrastive.ema_decay == pytest.approx(0.99)
+    assert t5_cfg.optimization.batch_size == 8
+    assert t5_cfg.optimization.max_tokens_per_batch == 16384
+    synth_batch = LeanBatchCollate()(
+        [
+            {"input_ids": torch.tensor([1, 2]), "_v6_meta": {"v6_slice": "G1_normal_pos"}},
+            {"input_ids": torch.tensor([1, 2])},
+        ]
+    )
+    assert synth_batch["_v6_synthetic_mask"].tolist() == [True, False]
+
+
 
