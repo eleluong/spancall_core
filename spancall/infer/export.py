@@ -149,9 +149,11 @@ def normalize_candle_state_dict(
 def infer_backbone_type(
     backbone_name: str, backbone_config: Optional[Mapping[str, Any]] = None
 ) -> str:
-    """Infer Candle backbone kind (``modernbert`` or ``ultrabert``)."""
+    """Infer Candle backbone kind (``modernbert``, ``ultrabert``, or ``t5gemma2``)."""
     cfg_type = str((backbone_config or {}).get("model_type") or "").strip().lower()
     name_low = str(backbone_name or "").strip().lower()
+    if "t5gemma2" in cfg_type or "t5gemma2" in name_low or "t5gemma-2" in name_low:
+        return "t5gemma2"
     if "ultrabert" in cfg_type or "ultrabert" in name_low:
         return "ultrabert"
     if "modernbert" in cfg_type or "modernbert" in name_low:

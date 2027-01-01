@@ -41,6 +41,7 @@ fn default_context_budget_tokens() -> usize {
 pub enum BackboneKind {
     ModernBert,
     UltraBert,
+    T5Gemma2,
 }
 
 impl BackboneKind {
@@ -49,13 +50,15 @@ impl BackboneKind {
     /// missing-tensor errors.
     pub fn parse(s: &str) -> anyhow::Result<Self> {
         let low = s.to_ascii_lowercase();
-        if low.contains("ultrabert") {
+        if low.contains("t5gemma2") || low.contains("t5gemma-2") {
+            Ok(Self::T5Gemma2)
+        } else if low.contains("ultrabert") {
             Ok(Self::UltraBert)
         } else if low.contains("modernbert") || low.contains("modern-bert") {
             Ok(Self::ModernBert)
         } else {
             anyhow::bail!(
-                "unknown backbone type '{s}'; expected a tag containing 'modernbert' or 'ultrabert'"
+                "unknown backbone type '{s}'; expected a tag containing 'modernbert', 'ultrabert', or 't5gemma2'"
             )
         }
     }

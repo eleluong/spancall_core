@@ -141,6 +141,69 @@ class BaseEncoder(ABC):
         raise NotImplementedError
 
 
+def extract_text_encoder(backbone: nn.Module) -> nn.Module:
+    """Return the text-only encoder when given an encoder-decoder or multimodal model.
+
+    For ``T5Gemma2Model`` (Gemma 3 encoder-decoder + SigLIP vision tower),
+    ``backbone.encoder.text_model`` is the pure bidirectional ``T5Gemma2TextEncoder``
+    — dropping both the autoregressive decoder and the vision tower keeps VRAM,
+    checkpoint size, and inference latency lean. For standard encoder-only
+    backbones (ModernBERT, UltraBERT, DeBERTa) this is an identity no-op.
+    """
+    cfg = getattr(backbone, "config", None)
+    is_enc_dec = bool(getattr(cfg, "is_encoder_decoder", False))
+    if is_enc_dec:
+        enc = getattr(backbone, "encoder", None)
+        if enc is None and hasattr(backbone, "get_encoder"):
+            enc = backbone.get_encoder()
+        if enc is not None:
+            text_enc = getattr(enc, "text_model", None)
+            return text_enc if isinstance(text_enc, nn.Module) else enc
+    # Also unwrap if someone passed a multimodal T5Gemma2Encoder directly
+    if getattr(cfg, "model_type", None) == "t5gemma2_encoder" and hasattr(backbone, "text_model"):
+        text_enc = getattr(backbone, "text_model", None)
+        if isinstance(text_enc, nn.Module):
+            return text_enc
+    return backbone
+
+
+def build_backbone_from_config(backbone_cfg: Any, **from_cfg_kwargs: Any) -> nn.Module:
+    """Build a text-only backbone skeleton from a HF config without downloading weights.
+
+    For ``T5Gemma2Config`` (``model_type == "t5gemma2"``), instantiates
+    ``T5Gemma2TextEncoder`` directly from ``backbone_cfg.encoder.text_config``
+    so neither the decoder nor the SigLIP vision tower is allocated in memory.
+    """
+    if getattr(backbone_cfg, "model_type", None) == "t5gemma2":
+        enc_cfg = getattr(backbone_cfg, "encoder", None)
+        text_cfg = getattr(enc_cfg, "text_config", None)
+        if text_cfg is not None:
+            try:
+                from transformers.models.t5gemma2.modeling_t5gemma2 import T5Gemma2TextEncoder
+
+                attn = from_cfg_kwargs.get("attn_implementation")
+                if attn is not None:
+                    try:
+                        text_cfg._attn_implementation = attn
+                    except Exception:
+                        pass
+                eoi = getattr(backbone_cfg, "eoi_token_index", None)
+                if eoi is None:
+                    eoi = 256000
+                return T5Gemma2TextEncoder._from_config(text_cfg, eoi_token_index=eoi)
+            except Exception:
+                pass
+    from transformers import AutoModel
+
+    try:
+        mod = AutoModel.from_config(backbone_cfg, **from_cfg_kwargs)
+    except TypeError:
+        kwargs_no_attn = dict(from_cfg_kwargs)
+        kwargs_no_attn.pop("attn_implementation", None)
+        mod = AutoModel.from_config(backbone_cfg, **kwargs_no_attn)
+    return extract_text_encoder(mod)
+
+
 class SpanCallTransformerEncoder(BaseEncoder, nn.Module):
     """Transformer encoder wrapper supporting ModernBERT / DeBERTa / Qwen backbones.
 
@@ -198,7 +261,7 @@ class SpanCallTransformerEncoder(BaseEncoder, nn.Module):
         self.resolved_torch_dtype: Optional[torch.dtype] = resolved_dtype
 
         if backbone is not None:
-            self.backbone: nn.Module = backbone
+            self.backbone: nn.Module = extract_text_encoder(backbone)
         else:
             load_kwargs = dict(from_pretrained_kwargs)
             if self.trust_remote_code and "trust_remote_code" not in load_kwargs:
@@ -211,7 +274,8 @@ class SpanCallTransformerEncoder(BaseEncoder, nn.Module):
                 and "dtype" not in load_kwargs
             ):
                 load_kwargs["torch_dtype"] = resolved_dtype
-            self.backbone = AutoModel.from_pretrained(model_name_or_path, **load_kwargs)
+            loaded = AutoModel.from_pretrained(model_name_or_path, **load_kwargs)
+            self.backbone = extract_text_encoder(loaded)
             if self.attn_implementation is None:
                 self.attn_implementation = getattr(
                     getattr(self.backbone, "config", None), "_attn_implementation", None
@@ -341,8 +405,13 @@ class SpanCallTransformerEncoder(BaseEncoder, nn.Module):
             return added
 
         # resize_token_embeddings return value varies across transformers
-        # versions; read the resized embedding size back instead.
-        self.backbone.resize_token_embeddings(want)
+        # versions; pass mean_resizing=False because we perform our own fast
+        # mean/std initialization below (avoiding expensive covariance estimation
+        # on large vocabularies such as Gemma 3's 262K tokens).
+        try:
+            self.backbone.resize_token_embeddings(want, mean_resizing=False)
+        except TypeError:
+            self.backbone.resize_token_embeddings(want)
         emb = self.backbone.get_input_embeddings()
         new_num = int(emb.num_embeddings)
         if new_num > old_num:

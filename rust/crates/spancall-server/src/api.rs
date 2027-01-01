@@ -163,6 +163,7 @@ async fn info(State(state): State<AppState>) -> impl IntoResponse {
             rc.backbone_kind().ok().map(|k| match k {
                 BackboneKind::ModernBert => "modernbert".to_string(),
                 BackboneKind::UltraBert => "ultrabert".to_string(),
+                BackboneKind::T5Gemma2 => "t5gemma2".to_string(),
             })
         })
         .unwrap_or_else(|| "unknown".to_string());

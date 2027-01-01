@@ -142,6 +142,14 @@ _PRESETS = {
         "context_budget_tok": 12288,
         "hf_repo": "convoicon/spancall-lean-v5-ultrabert-32k",
     },
+    "t5gemma2_1b": {
+        "backbone": "google/t5gemma-2-1b-1b",
+        "base_yaml": "configs/v5_t5gemma2_1b.yaml",
+        "trust_remote_code": False,
+        "max_seq_len": 8192,
+        "context_budget_tok": 5120,
+        "hf_repo": "convoicon/spancall-lean-v5-t5gemma2-1b",
+    },
 }
 assert BACKBONE_PRESET in _PRESETS, f"Unknown BACKBONE_PRESET={BACKBONE_PRESET!r}"
 _P = _PRESETS[BACKBONE_PRESET]
@@ -559,6 +567,10 @@ PRESET_SPECS = {
         "title": "UltraBERT-32K (`dmis-lab/UltraBERT-380M`)",
         "out_name": "spancall_v5_ultrabert_32k_train.ipynb",
     },
+    "t5gemma2_1b": {
+        "title": "T5Gemma2-1B Text Encoder (`google/t5gemma-2-1b-1b`, 8K window)",
+        "out_name": "spancall_v5_t5gemma2_1b_train.ipynb",
+    },
 }
 
 
@@ -579,6 +591,175 @@ Canonical **SpanCall v5** training notebook (see [`docs/spec/v5_spec.md`](../../
         line.replace('BACKBONE_PRESET = "modernbert_8k"', f'BACKBONE_PRESET = "{preset}"')
         for line in cells[4]["source"]
     ]
+    if preset == "t5gemma2_1b":
+        cells[2]["source"] = [
+            line.replace('GIT_BRANCH   = "main"', 'GIT_BRANCH   = "v6"')
+            .replace('"transformers>=4.48"', '"transformers>=5.0"')
+            for line in cells[2]["source"]
+        ]
+        cells[4]["source"] = [
+            line.replace("MICRO_BATCH_SIZE       = 16", "MICRO_BATCH_SIZE       = 8")
+            .replace("GRAD_CHECKPOINTING     = False", "GRAD_CHECKPOINTING     = True")
+            .replace('ATTN_IMPLEMENTATION    = "auto"', 'ATTN_IMPLEMENTATION    = "sdpa"')
+            for line in cells[4]["source"]
+        ]
+        cells.append(_md("## 7. Rust Engine (`spancall-server`) Export, Parity & Frozen Benchmark Evaluation"))
+        cells.append(
+            _code(
+                """import platform
+import shutil
+import statistics
+import time
+from datasets import load_dataset
+from spancall import SpanCallEngine
+from spancall.data.schema import UnifiedSample
+from spancall.data.sources.bfcl import BFCLLoader, evaluate_bfcl_predictions
+from spancall.eval.toolcall.evaluator import ToolCallEvaluator
+
+RUN_RUST_EVAL = True
+RUST_COMPUTE_TYPE = "bfloat16" if (torch.cuda.is_available() and getattr(torch.cuda, "is_bf16_supported", lambda: False)()) else ("float16" if (torch.cuda.is_available() or platform.system() == "Darwin") else "float32")
+CANDLE_DIR = Path(RESULTS_DIR) / "candle_bundle"
+RUST_EVAL_DIR = Path(RESULTS_DIR) / "rust_eval"
+RUST_EVAL_DIR.mkdir(parents=True, exist_ok=True)
+RUST_SOCK = f"/tmp/spancall_{EXPERIMENT_NAME}.sock"
+
+if RUN_RUST_EVAL:
+    # 1. Export trained T5Gemma2-1B checkpoint to Candle safetensors bundle
+    _exp_dtype = "bf16" if RUST_COMPUTE_TYPE == "bfloat16" else ("fp16" if RUST_COMPUTE_TYPE == "float16" else "fp32")
+    subprocess.check_call([
+        sys.executable, "-m", "spancall.infer.export",
+        "--source", str(CHECKPOINT_DIR),
+        "--out", str(CANDLE_DIR),
+        "--backbone-dtype", _exp_dtype,
+    ])
+    print("Exported Candle bundle ->", CANDLE_DIR)
+
+    # 2. Build spancall-server if not already present (auto-selects CUDA on Linux GPU or Metal on macOS)
+    _server_bin = PROJECT_ROOT / "rust" / "target" / "release" / "spancall-server"
+    if not _server_bin.is_file():
+        if not shutil.which("cargo"):
+            subprocess.check_call("curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y", shell=True)
+            os.environ["PATH"] = f"{Path.home() / '.cargo' / 'bin'}:{os.environ.get('PATH', '')}"
+        _cargo_cmd = ["cargo", "build", "--release", "--manifest-path", "rust/Cargo.toml", "-p", "spancall-server"]
+        if torch.cuda.is_available():
+            _cargo_cmd += ["--features", "cuda"]
+        elif platform.system() == "Darwin":
+            _cargo_cmd += ["--features", "metal"]
+        print("Building Rust server:", " ".join(_cargo_cmd))
+        subprocess.check_call(_cargo_cmd)
+
+    # 3. Launch spancall-server on Unix socket
+    if Path(RUST_SOCK).exists():
+        Path(RUST_SOCK).unlink()
+    _rust_dev = "cuda" if torch.cuda.is_available() else ("metal" if platform.system() == "Darwin" else "cpu")
+    _srv_log = open(RUST_EVAL_DIR / "spancall_server.log", "w")
+    _srv_proc = subprocess.Popen(
+        [
+            str(_server_bin),
+            "--model-dir", str(CANDLE_DIR),
+            "--device", _rust_dev,
+            "--compute-type", RUST_COMPUTE_TYPE,
+            "--unix-socket", RUST_SOCK,
+        ],
+        stdout=_srv_log,
+        stderr=_srv_log,
+    )
+    try:
+        for _ in range(120):
+            if Path(RUST_SOCK).exists():
+                break
+            if _srv_proc.poll() is not None:
+                raise RuntimeError(f"spancall-server exited early; see {RUST_EVAL_DIR / 'spancall_server.log'}")
+            time.sleep(0.25)
+        assert Path(RUST_SOCK).exists(), "Timed out waiting for spancall-server socket"
+        _rust_engine = SpanCallEngine.from_remote(unix_socket=RUST_SOCK, resolve_mode="two_step", timeout_s=60.0)
+        print(f"Rust spancall-server live on {_rust_dev}/{RUST_COMPUTE_TYPE} ({RUST_SOCK})")
+
+        # 4. Evaluate frozen v5_eval splits (Hermes ID/OOD + xLAM ID/OOD)
+        _ev_ds = load_dataset(HF_DATASET_ID, "v5_eval", token=HF_TOKEN or None)
+        _evaluator = ToolCallEvaluator()
+        _core_summary = {}
+        for _sp in ("hermes_eval", "hermes_test_ood_schema", "xlam_eval", "xlam_test_ood_schema"):
+            if _sp not in _ev_ds:
+                continue
+            _samples = [UnifiedSample.from_dict(dict(r)) for r in _ev_ds[_sp]]
+            _preds, _lats = [], []
+            for _s in _samples:
+                _t0 = time.perf_counter()
+                _r = _rust_engine.resolve(_s.utterance, _s.tools, recent_context=_s.recent_context, now=_s.current_time_iso)
+                _lats.append((time.perf_counter() - _t0) * 1000.0)
+                _preds.append({
+                    "sample_id": _s.sample_id,
+                    "hit": bool(_r.hit),
+                    "tool_name": _r.tool_name,
+                    "payload": _r.payload or {},
+                    "accept_probability": float(_r.confidence or 0.0),
+                })
+            (RUST_EVAL_DIR / f"{_sp}_preds.jsonl").write_text("\\n".join(json.dumps(p) for p in _preds) + "\\n")
+            _rep = _evaluator.evaluate(_samples, _preds).to_dict()
+            _fm = (_rep.get("metrics_by_stratum") or {}).get("F", {})
+            _am = (_rep.get("metrics_by_stratum") or {}).get("A", {})
+            _p50 = statistics.median(_lats) if _lats else 0.0
+            _core_summary[_sp] = {"F": _fm, "A": _am, "p50_ms": _p50}
+            print(
+                f"[Rust {_sp:22s}] F(n={int(_fm.get('n',0)):4d}): "
+                f"exact={_fm.get('exact_payload_match',0)*100:5.2f}% "
+                f"hit={_fm.get('hit_rate',0)*100:5.2f}% "
+                f"tool={_fm.get('tool_accuracy',0)*100:5.2f}% "
+                f"pF1={_fm.get('param_f1',0)*100:5.2f}% | "
+                f"A no_call={_am.get('stratum_a_no_call_rate',0)*100:5.1f}% | p50={_p50:.1f}ms"
+            )
+        (RUST_EVAL_DIR / "core_v5_eval_summary.json").write_text(json.dumps(_core_summary, indent=2))
+
+        # 5. Evaluate BFCL v3 (simple / multiple / irrelevance)
+        _bfcl_summary = {}
+        for _cat in ("simple", "multiple", "irrelevance"):
+            _bsamples = list(BFCLLoader(category=_cat, token=HF_TOKEN or None).load())
+            _bpreds = {}
+            for _s in _bsamples:
+                _t0 = time.perf_counter()
+                _r = _rust_engine.resolve(_s.utterance, _s.tools, recent_context=_s.recent_context, now=_s.current_time_iso)
+                _bpreds[_s.sample_id] = {
+                    "sample_id": _s.sample_id,
+                    "hit": bool(_r.hit),
+                    "tool_name": _r.tool_name,
+                    "payload": _r.payload or {},
+                    "confidence": float(_r.confidence or 0.0),
+                    "latency_ms": (time.perf_counter() - _t0) * 1000.0,
+                }
+            _bm = evaluate_bfcl_predictions(_bsamples, _bpreds)
+            _bfcl_summary[_cat] = _bm
+            print(
+                f"[Rust BFCL {_cat:12s}] acc={_bm['accuracy']*100:5.2f}% "
+                f"(normal={(_bm['normal_acc'] or 0)*100:5.2f}%, complex={(_bm['complex_acc'] or 0)*100:5.2f}%) "
+                f"hit={_bm['hit_rate']*100:5.2f}% p50={_bm['p50_latency_ms']:.1f}ms"
+            )
+        (RUST_EVAL_DIR / "bfcl_v3_summary.json").write_text(json.dumps(_bfcl_summary, indent=2))
+
+        # 6. Evaluate DecideBench v2 (raw zero-shot)
+        _db_cfg = PROJECT_ROOT / "results" / "v5_external_eval" / "decidebench_v2" / "v5_modernbert_8k" / "cfg_raw_zero_shot.json"
+        if not _db_cfg.is_file():
+            _db_cfg = RUST_EVAL_DIR / "cfg_raw_zero_shot.json"
+            _db_cfg.write_text(json.dumps({"layouts": ["raw_q_state"], "desc_mode": "choose_if", "resolve_mode": "single_pass", "n_perms": 1, "pmi_alpha": 0.0}))
+        subprocess.check_call([
+            sys.executable, "scripts/decidebench/squeeze_decidebench.py",
+            "--backbone-name", EXPERIMENT_NAME,
+            "--backend", "rust",
+            "--unix-socket", RUST_SOCK,
+            "--dataset", "test",
+            "--config", str(_db_cfg),
+            "--out", str(RUST_EVAL_DIR / "decidebench_raw_zero_shot.json"),
+        ])
+    finally:
+        _srv_proc.terminate()
+        _srv_proc.wait(timeout=10)
+        _srv_log.close()
+        if Path(RUST_SOCK).exists():
+            Path(RUST_SOCK).unlink()
+        print("Stopped Rust spancall-server cleanly.")
+"""
+            )
+        )
     return cells
 
 

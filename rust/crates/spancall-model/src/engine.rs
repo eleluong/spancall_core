@@ -11,6 +11,7 @@ use crate::hooks::{trace_op, ModelHook, NoopHook, OpKind};
 use crate::kv_cache::{PrefixKvCache, PrefixKvPool};
 use crate::modernbert::ModernBertEncoder;
 use crate::quant::{safetensors_has_int8, QuantBundleContext};
+use crate::t5gemma2::T5Gemma2Encoder;
 use crate::ultrabert::UltraBertEncoder;
 
 pub trait SpanCallEncoder: Send + Sync {
@@ -75,6 +76,7 @@ pub struct Step2Row {
 pub enum BackboneEncoder {
     ModernBert(ModernBertEncoder),
     UltraBert(UltraBertEncoder),
+    T5Gemma2(T5Gemma2Encoder),
 }
 
 impl BackboneEncoder {
@@ -82,6 +84,7 @@ impl BackboneEncoder {
         match self {
             Self::ModernBert(e) => e.hidden_size(),
             Self::UltraBert(e) => e.hidden_size(),
+            Self::T5Gemma2(e) => e.hidden_size(),
         }
     }
 
@@ -89,6 +92,7 @@ impl BackboneEncoder {
         match self {
             Self::ModernBert(e) => e.max_position_embeddings(),
             Self::UltraBert(e) => e.max_position_embeddings(),
+            Self::T5Gemma2(e) => e.max_position_embeddings(),
         }
     }
 
@@ -105,6 +109,9 @@ impl BackboneEncoder {
                 e.forward_with_hook(input_ids, attention_mask, has_padding, pass, hook)
             }
             Self::UltraBert(e) => {
+                e.forward_with_hook(input_ids, attention_mask, has_padding, pass, hook)
+            }
+            Self::T5Gemma2(e) => {
                 e.forward_with_hook(input_ids, attention_mask, has_padding, pass, hook)
             }
         }
@@ -225,6 +232,9 @@ impl SpanCallEngine {
             ),
             BackboneKind::UltraBert => BackboneEncoder::UltraBert(
                 UltraBertEncoder::load_with_quant(vb_backbone, &cfg_text, qctx.as_ref())?,
+            ),
+            BackboneKind::T5Gemma2 => BackboneEncoder::T5Gemma2(
+                T5Gemma2Encoder::load_with_quant(vb_backbone, &cfg_text, qctx.as_ref())?,
             ),
         };
 
@@ -732,6 +742,9 @@ impl SpanCallEngine {
         match &self.encoder {
             BackboneEncoder::ModernBert(enc) => enc.forward_prefix_with_hook(&ids_t, "prefill", &mut hook),
             BackboneEncoder::UltraBert(enc) => enc.forward_prefix_with_hook(&ids_t, "prefill", &mut hook),
+            BackboneEncoder::T5Gemma2(_) => candle_core::bail!(
+                "prefix-causal KV prefill is not yet implemented for T5Gemma2Encoder"
+            ),
         }
     }
 
@@ -750,6 +763,9 @@ impl SpanCallEngine {
             BackboneEncoder::UltraBert(enc) => {
                 enc.forward_suffix_with_kv_hook(&ids_t, kv, "kv_suffix", &mut hook)
             }
+            BackboneEncoder::T5Gemma2(_) => candle_core::bail!(
+                "prefix-causal KV suffix is not yet implemented for T5Gemma2Encoder"
+            ),
         }
     }
 
@@ -768,6 +784,9 @@ impl SpanCallEngine {
             BackboneEncoder::UltraBert(enc) => {
                 enc.forward_block_causal_with_hook(&ids_t, prefix_len, "block_causal", &mut hook)
             }
+            BackboneEncoder::T5Gemma2(_) => candle_core::bail!(
+                "prefix-causal block-causal pass is not yet implemented for T5Gemma2Encoder"
+            ),
         }
     }
 

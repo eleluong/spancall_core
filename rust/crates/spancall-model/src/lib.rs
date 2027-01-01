@@ -11,6 +11,7 @@ pub mod hooks;
 pub mod kv_cache;
 pub mod modernbert;
 pub mod quant;
+pub mod t5gemma2;
 pub mod ultrabert;
 
 pub use config::{parse_compute_type, resolve_compute_type, BackboneKind, ComputeType, ResolveConfig};
@@ -25,4 +26,5 @@ pub use hooks::{
 pub use kv_cache::{LayerKv, PrefixKvCache, PrefixKvPool};
 pub use modernbert::ModernBertEncoder;
 pub use quant::{EmbeddingLayer, Int8CpuLinear, Int8Embedding, Int8Weight, LinearLayer, QuantBundleContext};
+pub use t5gemma2::{T5Gemma2Encoder, T5Gemma2TextConfig};
 pub use ultrabert::{UltraBertConfig, UltraBertEncoder};

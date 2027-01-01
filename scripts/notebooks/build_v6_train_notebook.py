@@ -520,7 +520,12 @@ else:
     import shutil
     from huggingface_hub import HfApi
 
-    _seed0_dir = RUN_DIR / f"seed_{SEEDS[0]}" / f"{V6_CFG['experiment']['name']}_seed{SEEDS[0]}"
+    _exp_name = f"spancall_v6_{BACKBONE_PRESET}_{RUN_ARM}"
+    _seed0_dir = RUN_DIR / f"seed_{SEEDS[0]}" / f"{_exp_name}_seed{SEEDS[0]}"
+    if not (_seed0_dir / "best_checkpoint" / "model.pt").is_file():
+        _matches = sorted((RUN_DIR / f"seed_{SEEDS[0]}").glob(f"*_seed{SEEDS[0]}/best_checkpoint/model.pt"))
+        if _matches:
+            _seed0_dir = _matches[0].parent.parent
     _best_dir = _seed0_dir / "best_checkpoint"
     _release_dir = RUN_DIR / "hf_release"
     if _release_dir.exists():

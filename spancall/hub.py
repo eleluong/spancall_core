@@ -50,6 +50,7 @@ def load_resolver(
     from spancall.lean.resolver import LeanResolver
     from spancall.model.encoder import (
         SpanCallTransformerEncoder,
+        build_backbone_from_config,
         resolve_attn_implementation,
         resolve_torch_dtype,
     )
@@ -97,11 +98,7 @@ def load_resolver(
         from_cfg_kwargs["trust_remote_code"] = True
     if eff_attn is not None:
         from_cfg_kwargs["attn_implementation"] = eff_attn
-    try:
-        backbone_mod = AutoModel.from_config(backbone_cfg, **from_cfg_kwargs)
-    except TypeError:
-        from_cfg_kwargs.pop("attn_implementation", None)
-        backbone_mod = AutoModel.from_config(backbone_cfg, **from_cfg_kwargs)
+    backbone_mod = build_backbone_from_config(backbone_cfg, **from_cfg_kwargs)
 
     encoder = SpanCallTransformerEncoder(
         model_name_or_path=backbone,

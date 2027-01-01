@@ -1,0 +1,92 @@
+# SpanCall v5 — Clean Baseline Training Configuration (google/t5gemma-2-1b-1b text encoder)
+#
+# Apples-to-apples control against v5 ModernBERT-8K:
+# - Original v5 clean Hermes + xLAM training mix (zero synthetic, zero contrastive)
+# - Original v5 LeanLossContainer (lambda_pointer=2.0, lambda_tool=0.2, focal_gamma=1.0)
+# - Text-only T5Gemma2TextEncoder extracted from google/t5gemma-2-1b-1b
+#   (26 layers, hidden_size=1152, 4 Q-heads / 1 KV-head MQA, 262K vocab, 32K native window)
+
+experiment:
+  name: "spancall_v5_t5gemma2_1b"
+  seed: 42
+  output_dir: "results/v5_t5gemma2_1b"
+
+data:
+  fraction: 1.0
+  pack_tools: 6
+  max_calls: 1
+  call_min_prob: 0.25
+  call_min_prob_ratio: 0.5
+  recent:
+    k_recent: 64
+    context_budget_tokens: 5120
+  sources:
+    - name: "hermes"
+      hub_id: "NousResearch/hermes-function-calling-v1"
+      configs:
+        - "func_calling_singleturn"
+        - "func_calling"
+        - "glaive_func_calling"
+        - "json_mode_agentic"
+        - "json_mode_singleturn"
+      local_path: null
+    - name: "xlam"
+      hub_id: "Salesforce/xlam-function-calling-60k"
+      single_call_only: true
+      local_path: null
+      path: null
+  stratum_mix:
+    natural_f: 0.55
+    paraphrase_f: 0.15
+    swap_distractor_f: 0.10
+    abstention_a: 0.20
+  schema_split:
+    train_ratio: 0.80
+    dev_ratio: 0.05
+    calib_ratio: 0.05
+    test_ood_schema_ratio: 0.10
+    seed: 42
+    id_holdout_ratio: 0.10
+
+model:
+  # T5Gemma 2 1B text encoder (26 layers, d=1152, MQA 4:1, 262K vocab, 32K native window).
+  backbone_name: "google/t5gemma-2-1b-1b"
+  trust_remote_code: false
+  head_dim: 256
+  max_seq_len: 8192
+  max_span_width: 16
+  dropout: 0.1
+  attn_implementation: "sdpa"
+  torch_dtype: "bf16"
+
+optimization:
+  learning_rate_encoder: 2.0e-5
+  learning_rate_head: 1.0e-4
+  weight_decay: 0.01
+  warmup_ratio: 0.06
+  layerwise_decay: 1.0
+  batch_size: 8
+  effective_batch_size: 128
+  max_tokens_per_batch: 16384
+  optimizer: "adamw"
+  scheduler: "cosine_warmup"
+  min_lr_ratio: 0.10
+  num_epochs: 3
+  mixed_precision: "bf16"
+  early_stopping_patience: 1
+  early_stopping_min_delta: 1.0e-4
+  restore_best_on_exit: true
+  max_pos: 1
+  lambda_pointer: 2.0
+  lambda_tool: 0.2
+  pointer_focal_gamma: 1.0
+  multi_pos_slot_weight: 1.5
+
+training:
+  gradient_accumulation_steps: 16
+  gradient_checkpointing: true
+
+calibration:
+  target_precision: 0.95
+  confidence_level: 0.95
+  temperature_scaling: true
