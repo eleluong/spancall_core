@@ -18,6 +18,7 @@ Organized index for **SpanCall v5** specifications, runtime/deployment guides, a
 - [`runtime/rust_python_parity_walkthrough.md`](runtime/rust_python_parity_walkthrough.md) — Step-by-step Rust vs. Python parity verification
 
 ## `benchmarks/` — Benchmarks & Experiment Ledger
+- [`benchmarks/v5_audit.md`](benchmarks/v5_audit.md) — Check v5 core summaries and paper tables, verify gold files and replay saved predictions
 - [`benchmarks/experiments.md`](benchmarks/experiments.md) — Experiment ledger and active **SpanCall v5 reporting contract**
 - [`benchmarks/decidebench_full_report.md`](benchmarks/decidebench_full_report.md) — Zero-training DecideBench v2 report & Apple Metal fused shader benchmarks
 

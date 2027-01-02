@@ -62,6 +62,7 @@ Applied **exclusively to `train_raw`** after splitting (`scripts/data/prepare_da
   ```
   Abstentions (`hit == False`) never receive exact-match credit. Uncommitted payload accuracy is logged separately as `uncommitted_payload_match`.
 - **Stratum `A` 3-Way Breakdown:**
+  - On a true negative (no gold calls), primary exact match credits `hit == False` even when the resolver retains a candidate payload. A gold call with zero arguments still requires a hit. The separate multi-call metrics score the reported call list.
   - `stratum_a_correct_call_rate` — emitted call matches gold (ungrounded rows with a valid gold call).
   - `stratum_a_wrong_call_rate` — emitted call is wrong or emitted on a natural negative (`gt_calls == []`).
   - `stratum_a_no_call_rate` — system abstained / emitted no tool call.
@@ -70,6 +71,7 @@ Applied **exclusively to `train_raw`** after splitting (`scripts/data/prepare_da
   - Report router accuracy and token savings on both extractable traffic (`F`) and mixed traffic (`F + A`), plus cross-corpus transfer.
 
 ### 2.2 Cross-System Fairness & Statistical Testing (`spancall/eval/v5_stats.py`, `scripts/eval/export_v5_results.py`)
+- **String values** must match in full after trimming surrounding whitespace, including punctuation. Complete ISO calendar dates compare as naive midnight. Timestamps with explicit offsets compare by instant and remain distinct from timezone-naive values.
 - **Nested parameters:** `payload_equal` symmetrically re-nests flattened dotted keys (`a.b` ↔ `{"a": {"b": ...}}`) so LLMs are never penalized by schema flattening.
 - **Unique ID enforcement:** `assert_unique_sample_ids` fails loudly on any duplicate `sample_id` in gold or prediction files.
 - **Cluster-resampled paired bootstrap (`n_boot = 10,000`):** Resamples by `source_conversation_id` / `root_sample_id` and exports both 95% CIs (`ci_lo`, `ci_hi`) and two-sided p-values (`p_two_sided`).

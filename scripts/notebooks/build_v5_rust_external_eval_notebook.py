@@ -134,8 +134,15 @@ print(
     _code(
         """from getpass import getpass
 
-# Switch between "v5_continual" and "v5_base"
-CHECKPOINT_SET = "v5_continual"
+# Switch between "v5_base" (main paper Tables 1–4) and "v5_continual" (Appendix Table 6)
+CHECKPOINT_SET = "v5_base"
+
+# Layer-fusion A/B toggle:
+#   ["unfused", "fused"] -> matched Unfused vs. Fused comparison (default)
+#   ["fused"]            -> fused-only run
+FUSION_MODES = ["unfused", "fused"]
+COOLDOWN_BETWEEN_MODES_S = 5.0
+FORCE_RERUN_RUST = False  # Set True to overwrite cached Rust outputs
 
 # Override compute type if desired:
 #   "int8_float16" | "int8_bfloat16" | "int8_float32" | "float16" | "bfloat16" | "float32" | "auto"
@@ -181,9 +188,12 @@ else:
         },
     ]
 
-RUN_DECIDEBENCH = True
-RUN_BFCL_V3     = True
-RUN_TAU2_BENCH  = True   # Requires HF_INFERENCE_TOKEN
+RUN_DECIDEBENCH      = True   # All 4 paper protocols (Table 4)
+RUN_BFCL_V3          = True   # Official multi-candidate AST B=1 (Table 2)
+RUN_BFCL_BATCH_SWEEP = True   # Micro-batching throughput & AST parity sweep (B=1, 8, 32)
+BFCL_BATCH_SIZES     = [1, 8, 32]
+RTX_PRO_4000_USD_HR  = 0.57   # Paper cost model ($/hr)
+RUN_TAU2_BENCH       = False  # Optional; requires HF_INFERENCE_TOKEN (hosted LLM dominates latency)
 
 RESULTS_DIR = Path(PROJECT_ROOT) / "results" / f"{CHECKPOINT_SET}_rust_{EFFECTIVE_COMPUTE_TYPE}_external_eval"
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -191,7 +201,7 @@ CANDLE_BUNDLE_ROOT = Path(PROJECT_ROOT) / "results" / "candle_bundles"
 CANDLE_BUNDLE_ROOT.mkdir(parents=True, exist_ok=True)
 
 # Optional: reuse already-cached BFCL LLM predictions to avoid paying API calls again
-EXISTING_BFCL_LLM_DIR = Path(PROJECT_ROOT) / "results" / "v5_continual_external_eval" / "bfcl_v3"
+EXISTING_BFCL_LLM_DIR = Path(PROJECT_ROOT) / "results" / "v5_base_rust_float16_external_eval" / "bfcl_v3"
 
 LLM_BASE_URL = "https://router.huggingface.co/v1"
 
@@ -213,6 +223,7 @@ if HF_INFERENCE_TOKEN:
 print(
     "Results dir:", RESULTS_DIR,
     "| checkpoint_set:", CHECKPOINT_SET,
+    "| fusion_modes:", FUSION_MODES,
     "| compute_type:", EFFECTIVE_COMPUTE_TYPE,
 )
 """
@@ -313,22 +324,35 @@ def ensure_candle_bundle(mcfg: dict) -> tuple:
     return bundle_dir, rc_dict
 
 
-def start_rust_server(server_bin: Path, bundle_dir: Path, slug: str, startup_timeout_s: float = 90.0) -> tuple:
-    sock_path = Path(f"/tmp/spancall_{slug}_{os.getpid()}.sock")
+def start_rust_server(
+    server_bin: Path,
+    bundle_dir: Path,
+    slug: str,
+    fused: bool = True,
+    max_batch_size: int | None = None,
+    startup_timeout_s: float = 90.0,
+) -> tuple:
+    mode_tag = "fused" if fused else "unfused"
+    mbs = int(max_batch_size if max_batch_size is not None else MAX_BATCH_SIZE)
+    sock_path = Path(f"/tmp/spancall_{slug}_{mode_tag}_b{mbs}_{os.getpid()}.sock")
     if sock_path.exists():
         sock_path.unlink()
-    log_path = RESULTS_DIR / f"spancall_server_{slug}.log"
+    log_path = RESULTS_DIR / f"spancall_server_{slug}_{mode_tag}_b{mbs}.log"
     log_fh = log_path.open("w", encoding="utf-8")
+    env = dict(os.environ)
+    env["SPANCALL_FUSED_CUDA"] = "1" if fused else "0"
+    env["SPANCALL_DISABLE_CUDA_FUSED"] = "0" if fused else "1"
+    env["SPANCALL_DISABLE_METAL_FUSED"] = "0" if fused else "1"
     cmd = [
         str(server_bin),
         "--model-dir", str(bundle_dir),
         "--device", RUST_DEVICE,
         "--compute-type", EFFECTIVE_COMPUTE_TYPE,
         "--unix-socket", str(sock_path),
-        "--max-batch-size", str(MAX_BATCH_SIZE),
+        "--max-batch-size", str(mbs),
         "--max-batch-wait-ms", str(MAX_BATCH_WAIT_MS),
     ]
-    proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, text=True)
+    proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, text=True, env=env)
     proc._log_path = log_path
     proc._log_fh = log_fh
     RUST_SERVER_PROCS.append(proc)
@@ -413,6 +437,13 @@ print("Rust server binary ready:", RUST_SERVER_BIN)
         """from huggingface_hub import snapshot_download
 
 DECIDE_DIR = Path(PROJECT_ROOT) / "data" / "decidebench"
+DECIDE_PROTOCOLS = [
+    ("raw_zero_shot",   {"layouts": ["raw_q_state"],             "pmi_alpha": 0.0, "n_perms": 1}),
+    ("option_split",    {"layouts": ["D_split_body_meta_q_rec"], "pmi_alpha": 0.0, "n_perms": 1}),
+    ("pmi_normalized",  {"layouts": ["D_split_body_meta_q_rec"], "pmi_alpha": 1.0, "n_perms": 1}),
+    ("dev_frozen_tta4", {"layouts": ["D_split_body_meta_q_rec"], "pmi_alpha": 1.0, "n_perms": 4}),
+]
+
 if RUN_DECIDEBENCH:
     if not (DECIDE_DIR / "data" / "v2" / "test.jsonl").is_file():
         snapshot_download(
@@ -422,41 +453,91 @@ if RUN_DECIDEBENCH:
             token=HF_TOKEN or None,
         )
 
+    decide_results = {}
     for mcfg in SPANCALL_MODELS:
         if not mcfg["enabled"]:
             continue
         slug = mcfg["slug"]
         bundle_dir, _rc = CANDLE_BUNDLES[slug]
-        out_dir = RESULTS_DIR / "decidebench_v2" / slug
-        out_dir.mkdir(parents=True, exist_ok=True)
 
-        raw_cfg = out_dir / "cfg_raw_zero_shot.json"
-        raw_cfg.write_text(json.dumps({"layouts": ["raw_q_state"], "pmi_alpha": 0.0, "n_perms": 1}), encoding="utf-8")
-        frozen_cfg = out_dir / "cfg_dev_frozen_tta4.json"
-        frozen_cfg.write_text(json.dumps({"layouts": ["D_split_body_meta_q_rec"], "pmi_alpha": 1.0, "n_perms": 4}), encoding="utf-8")
+        for mode_idx, fusion_mode in enumerate(FUSION_MODES):
+            is_fused = (fusion_mode == "fused")
+            run_slug = slug if is_fused else f"{slug}__unfused"
+            out_dir = RESULTS_DIR / "decidebench_v2" / run_slug
+            out_dir.mkdir(parents=True, exist_ok=True)
 
-        proc, sock_path = start_rust_server(RUST_SERVER_BIN, bundle_dir, f"{slug}_db")
-        try:
-            # Warmup (generous timeout for cold CUDA NVRTC / PTX->SASS JIT)
-            _res = RemoteResolver(unix_socket=sock_path, timeout_s=120.0)
-            _ = _res.try_resolve_candidates([_WARMUP_TOOL], "Can you check order #W1001?")
+            missing_protos = (
+                list(DECIDE_PROTOCOLS)
+                if FORCE_RERUN_RUST
+                else [
+                    (pname, pcfg) for pname, pcfg in DECIDE_PROTOCOLS
+                    if not (out_dir / f"{pname}_test.json").is_file()
+                ]
+            )
+            if not missing_protos:
+                print(f"[DecideBench v2 | Rust {EFFECTIVE_COMPUTE_TYPE} | {fusion_mode}] {slug} already complete; skipping.")
+            else:
+                if mode_idx > 0 and COOLDOWN_BETWEEN_MODES_S > 0:
+                    time.sleep(COOLDOWN_BETWEEN_MODES_S)
+                proc, sock_path = start_rust_server(RUST_SERVER_BIN, bundle_dir, f"{slug}_db", fused=is_fused)
+                try:
+                    _res = RemoteResolver(unix_socket=sock_path, timeout_s=120.0)
+                    for _ in range(3):
+                        _ = _res.try_resolve_candidates([_WARMUP_TOOL], "Can you check order #W1001?")
 
-            env_db = dict(os.environ)
-            env_db["PYTHONPATH"] = str(PROJECT_ROOT)
-            base_cmd = [
-                sys.executable, "-m", "scripts.decidebench.squeeze_decidebench",
-                "--backbone-name", f"{slug}_rust_{EFFECTIVE_COMPUTE_TYPE}",
-                "--backend", "rust",
-                "--unix-socket", sock_path,
-                "--dataset", "test",
-                "--dev-path", str(DECIDE_DIR / "data" / "v2" / "examples.jsonl"),
-                "--test-path", str(DECIDE_DIR / "data" / "v2" / "test.jsonl"),
-            ]
-            subprocess.check_call([*base_cmd, "--config", str(raw_cfg), "--out", str(out_dir / "raw_zero_shot_test.json")], env=env_db)
-            subprocess.check_call([*base_cmd, "--config", str(frozen_cfg), "--out", str(out_dir / "dev_frozen_tta4_test.json")], env=env_db)
-            print(f"[DecideBench v2 | Rust {EFFECTIVE_COMPUTE_TYPE}] completed {slug} -> {out_dir}")
-        finally:
-            stop_server_proc(proc, sock_path)
+                    env_db = dict(os.environ)
+                    env_db["PYTHONPATH"] = str(PROJECT_ROOT)
+                    base_cmd = [
+                        sys.executable, "-m", "scripts.decidebench.squeeze_decidebench",
+                        "--backbone-name", f"{run_slug}_rust_{EFFECTIVE_COMPUTE_TYPE}",
+                        "--backend", "rust",
+                        "--unix-socket", sock_path,
+                        "--dataset", "test",
+                        "--dev-path", str(DECIDE_DIR / "data" / "v2" / "examples.jsonl"),
+                        "--test-path", str(DECIDE_DIR / "data" / "v2" / "test.jsonl"),
+                    ]
+                    for pname, pcfg in missing_protos:
+                        cfg_p = out_dir / f"cfg_{pname}.json"
+                        cfg_p.write_text(json.dumps(pcfg), encoding="utf-8")
+                        subprocess.check_call(
+                            [*base_cmd, "--config", str(cfg_p), "--out", str(out_dir / f"{pname}_test.json")],
+                            env=env_db,
+                        )
+                    print(f"[DecideBench v2 | Rust {EFFECTIVE_COMPUTE_TYPE} | {fusion_mode}] completed {slug} -> {out_dir}")
+                finally:
+                    stop_server_proc(proc, sock_path)
+
+            for pname, _ in DECIDE_PROTOCOLS:
+                rp = out_dir / f"{pname}_test.json"
+                if rp.is_file():
+                    decide_results[(slug, fusion_mode, pname)] = json.loads(rp.read_text(encoding="utf-8"))
+
+    if "unfused" in FUSION_MODES and "fused" in FUSION_MODES:
+        db_ab = {}
+        print("\\n| Model | Protocol | Acc (U -> F) | Pair Acc (U -> F) | Same-Pred (U -> F) | p50 ms (U -> F) | Speedup |")
+        print("| :--- | :--- | :--- | :--- | :--- | :--- | ---: |")
+        for mcfg in SPANCALL_MODELS:
+            if not mcfg["enabled"]:
+                continue
+            slug = mcfg["slug"]
+            for pname, _ in DECIDE_PROTOCOLS:
+                u = decide_results.get((slug, "unfused", pname))
+                f = decide_results.get((slug, "fused", pname))
+                if not u or not f:
+                    continue
+                sp = float(u.get("p50_ms", 0.0)) / max(float(f.get("p50_ms", 0.0)), 1e-6)
+                db_ab[f"{slug}:{pname}"] = {"unfused": u, "fused": f, "speedup_p50": sp}
+                print(
+                    f"| `{slug}` | `{pname}` "
+                    f"| {u['accuracy']*100:.2f}% -> {f['accuracy']*100:.2f}% ({(f['accuracy']-u['accuracy'])*100:+.2f} pp) "
+                    f"| {u.get('pair_accuracy', 0.0)*100:.2f}% -> {f.get('pair_accuracy', 0.0)*100:.2f}% "
+                    f"| {u.get('same_pred_rate', 0.0)*100:.2f}% -> {f.get('same_pred_rate', 0.0)*100:.2f}% "
+                    f"| {u.get('p50_ms', 0.0):.1f} -> {f.get('p50_ms', 0.0):.1f} "
+                    f"| {sp:.2f}x |"
+                )
+        db_ab_path = RESULTS_DIR / "decidebench_v2" / "fusion_ab_decidebench_summary.json"
+        db_ab_path.write_text(json.dumps(db_ab, indent=2) + "\\n", encoding="utf-8")
+        print("Saved ->", db_ab_path)
 else:
     print("RUN_DECIDEBENCH=False; skipping DecideBench v2.")
 """
@@ -517,71 +598,128 @@ if RUN_BFCL_V3:
         bfcl_categories[cat] = list(loader.load())
         print(f"[BFCL v3] loaded {cat:<12}: n={len(bfcl_categories[cat])}")
 
-    # 1) Rust SpanCall encoders (Unix socket + schema cache + quantized compute)
+    # 1) Rust SpanCall encoders (Unix socket + schema cache + Unfused vs. Fused A/B)
     for mcfg in SPANCALL_MODELS:
         if not mcfg["enabled"]:
             continue
         slug = mcfg["slug"]
         bundle_dir, rc_dict = CANDLE_BUNDLES[slug]
-        bfcl_summary.setdefault(slug, {})
-        missing_cats = [
-            c for c in bfcl_categories
-            if c not in bfcl_summary[slug] or not (bfcl_out / f"preds_{slug}_{c}.jsonl").is_file()
-        ]
-        if not missing_cats:
-            print(f"[BFCL v3 | Rust] {slug} already complete; skipping.")
-            continue
-
-        proc, sock_path = start_rust_server(RUST_SERVER_BIN, bundle_dir, f"{slug}_bfcl")
-        try:
-            resolver = RemoteResolver(
-                unix_socket=sock_path,
-                timeout_s=120.0,
-                resolve_mode=str((rc_dict or {}).get("resolve_mode", "two_step")),
-                min_joint_margin=(rc_dict or {}).get("min_joint_margin"),
-                collapse_guard=bool((rc_dict or {}).get("collapse_guard", True)),
-                prevent_param_collapse=bool((rc_dict or {}).get("prevent_param_collapse", True)),
+        for mode_idx, fusion_mode in enumerate(FUSION_MODES):
+            is_fused = (fusion_mode == "fused")
+            run_slug = slug if is_fused else f"{slug}__unfused"
+            bfcl_summary.setdefault(run_slug, {})
+            missing_cats = (
+                list(bfcl_categories)
+                if FORCE_RERUN_RUST
+                else [
+                    c for c in bfcl_categories
+                    if c not in bfcl_summary[run_slug] or not (bfcl_out / f"preds_{run_slug}_{c}.jsonl").is_file()
+                ]
             )
-            # Warmup (3 calls to warm kernels + allocator)
-            for _ in range(3):
-                _ = resolver.try_resolve_candidates([_WARMUP_TOOL], "Check order #W1001")
+            if not missing_cats:
+                print(f"[BFCL v3 | Rust | {fusion_mode}] {run_slug} already complete; skipping.")
+                continue
 
-            for cat in missing_cats:
-                samples = bfcl_categories[cat]
-                preds_by_id = {}
-                kv_hits = 0
-                cache_p = bfcl_out / f"preds_{slug}_{cat}.jsonl"
-                with cache_p.open("w", encoding="utf-8") as fh:
-                    for s in tqdm(samples, desc=f"bfcl:rust:{slug}:{cat}"):
-                        t0 = time.perf_counter()
-                        res = resolver.try_resolve_candidates(
-                            s.tools, s.utterance, recent_context=s.recent_context, now=s.current_time_iso
-                        )
-                        wall_ms = (time.perf_counter() - t0) * 1000.0
-                        feats = getattr(res, "features", None) or {}
-                        if feats.get("kv_cache_hit"):
-                            kv_hits += 1
-                        row = {
-                            "sample_id": s.sample_id,
-                            "hit": bool(res.hit),
-                            "tool_name": res.tool_name,
-                            "payload": res.payload,
-                            "confidence": float(getattr(res, "confidence", 0.0)),
-                            "latency_ms": wall_ms,
-                        }
-                        preds_by_id[s.sample_id] = row
-                        fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\\n")
-                ev = evaluate_bfcl_predictions(samples, preds_by_id)
-                ev.pop("per_row", None)
-                ev["kv_cache_hit_rate"] = kv_hits / max(len(samples), 1)
-                bfcl_summary[slug][cat] = ev
-                print(
-                    f"  [Rust {EFFECTIVE_COMPUTE_TYPE} | {slug} | {cat:<11}] "
-                    f"AST={ev['accuracy']*100:.1f}% tool={ev['tool_accuracy']*100:.1f}% "
-                    f"p50={ev['p50_latency_ms']:.1f}ms p95={ev['p95_latency_ms']:.1f}ms mean={ev['mean_latency_ms']:.1f}ms kv_hit={ev['kv_cache_hit_rate']*100:.1f}%"
+            if mode_idx > 0 and COOLDOWN_BETWEEN_MODES_S > 0:
+                time.sleep(COOLDOWN_BETWEEN_MODES_S)
+
+            proc, sock_path = start_rust_server(RUST_SERVER_BIN, bundle_dir, f"{slug}_bfcl", fused=is_fused)
+            try:
+                resolver = RemoteResolver(
+                    unix_socket=sock_path,
+                    timeout_s=120.0,
+                    resolve_mode=str((rc_dict or {}).get("resolve_mode", "two_step")),
+                    min_joint_margin=(rc_dict or {}).get("min_joint_margin"),
+                    collapse_guard=bool((rc_dict or {}).get("collapse_guard", True)),
+                    prevent_param_collapse=bool((rc_dict or {}).get("prevent_param_collapse", True)),
                 )
-        finally:
-            stop_server_proc(proc, sock_path)
+                # Warmup (3 calls to warm kernels + allocator)
+                for _ in range(3):
+                    _ = resolver.try_resolve_candidates([_WARMUP_TOOL], "Check order #W1001")
+
+                for cat in missing_cats:
+                    samples = bfcl_categories[cat]
+                    preds_by_id = {}
+                    kv_hits = 0
+                    cache_p = bfcl_out / f"preds_{run_slug}_{cat}.jsonl"
+                    with cache_p.open("w", encoding="utf-8") as fh:
+                        for s in tqdm(samples, desc=f"bfcl:rust:{fusion_mode}:{slug}:{cat}"):
+                            t0 = time.perf_counter()
+                            res = resolver.try_resolve_candidates(
+                                s.tools, s.utterance, recent_context=s.recent_context, now=s.current_time_iso
+                            )
+                            wall_ms = (time.perf_counter() - t0) * 1000.0
+                            feats = getattr(res, "features", None) or {}
+                            if feats.get("kv_cache_hit"):
+                                kv_hits += 1
+                            row = {
+                                "sample_id": s.sample_id,
+                                "hit": bool(res.hit),
+                                "tool_name": res.tool_name,
+                                "payload": res.payload,
+                                "confidence": float(getattr(res, "confidence", 0.0)),
+                                "latency_ms": wall_ms,
+                            }
+                            preds_by_id[s.sample_id] = row
+                            fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\\n")
+                    ev = evaluate_bfcl_predictions(samples, preds_by_id)
+                    ev.pop("per_row", None)
+                    ev["kv_cache_hit_rate"] = kv_hits / max(len(samples), 1)
+                    ev["fused"] = is_fused
+                    bfcl_summary[run_slug][cat] = ev
+                    print(
+                        f"  [Rust {EFFECTIVE_COMPUTE_TYPE} | {fusion_mode:<7} | {slug} | {cat:<11}] "
+                        f"AST={ev['accuracy']*100:.1f}% tool={ev['tool_accuracy']*100:.1f}% "
+                        f"p50={ev['p50_latency_ms']:.1f}ms p95={ev['p95_latency_ms']:.1f}ms mean={ev['mean_latency_ms']:.1f}ms kv_hit={ev['kv_cache_hit_rate']*100:.1f}%"
+                    )
+            finally:
+                stop_server_proc(proc, sock_path)
+
+    # 1b) BFCL v3 Unfused vs. Fused A/B summary table
+    if "unfused" in FUSION_MODES and "fused" in FUSION_MODES:
+        bfcl_ab = {}
+        print("\\n| Model | BFCL Split | n | AST (U -> F) | Tool (U -> F) | Agreement | Mean ms (U -> F) | p50 ms (U -> F) | Speedup (Mean / p50) |")
+        print("| :--- | :--- | ---: | :--- | :--- | ---: | :--- | :--- | ---: |")
+        for mcfg in SPANCALL_MODELS:
+            if not mcfg["enabled"]:
+                continue
+            slug = mcfg["slug"]
+            for cat, samples in bfcl_categories.items():
+                eu = (bfcl_summary.get(f"{slug}__unfused") or {}).get(cat)
+                ef = (bfcl_summary.get(slug) or {}).get(cat)
+                pu = bfcl_out / f"preds_{slug}__unfused_{cat}.jsonl"
+                pf = bfcl_out / f"preds_{slug}_{cat}.jsonl"
+                if not eu or not ef or not pu.is_file() or not pf.is_file():
+                    continue
+                ru = {str(r["sample_id"]): r for r in (json.loads(l) for l in pu.read_text().splitlines() if l.strip())}
+                rf = {str(r["sample_id"]): r for r in (json.loads(l) for l in pf.read_text().splitlines() if l.strip())}
+                agree = sum(
+                    1 for s in samples
+                    if ru.get(s.sample_id, {}).get("hit") == rf.get(s.sample_id, {}).get("hit")
+                    and ru.get(s.sample_id, {}).get("tool_name") == rf.get(s.sample_id, {}).get("tool_name")
+                    and ru.get(s.sample_id, {}).get("payload") == rf.get(s.sample_id, {}).get("payload")
+                ) / max(len(samples), 1)
+                sp_mean = eu["mean_latency_ms"] / max(ef["mean_latency_ms"], 1e-6)
+                sp_p50 = eu["p50_latency_ms"] / max(ef["p50_latency_ms"], 1e-6)
+                bfcl_ab[f"{slug}:{cat}"] = {
+                    "n": len(samples),
+                    "agreement": agree,
+                    "unfused": eu,
+                    "fused": ef,
+                    "speedup_mean": sp_mean,
+                    "speedup_p50": sp_p50,
+                }
+                print(
+                    f"| `{slug}` | `{cat}` | {len(samples)} "
+                    f"| {eu['accuracy']*100:.2f}% -> {ef['accuracy']*100:.2f}% ({(ef['accuracy']-eu['accuracy'])*100:+.2f} pp) "
+                    f"| {eu['tool_accuracy']*100:.2f}% -> {ef['tool_accuracy']*100:.2f}% "
+                    f"| {agree*100:.2f}% "
+                    f"| {eu['mean_latency_ms']:.2f} -> {ef['mean_latency_ms']:.2f} "
+                    f"| {eu['p50_latency_ms']:.2f} -> {ef['p50_latency_ms']:.2f} "
+                    f"| {sp_mean:.2f}x / {sp_p50:.2f}x |"
+                )
+        (bfcl_out / "fusion_ab_bfcl_summary.json").write_text(json.dumps(bfcl_ab, indent=2) + "\\n", encoding="utf-8")
+        print("Saved ->", bfcl_out / "fusion_ab_bfcl_summary.json")
 
     # 2) LLM baselines (reuses EXISTING_BFCL_LLM_DIR cache if available, otherwise queries API)
     if RUN_BFCL_LLMS:
@@ -620,7 +758,8 @@ if RUN_BFCL_V3:
                 todo = [s for s in samples if s.sample_id not in cached]
                 if todo:
                     if client is None:
-                        raise RuntimeError("HF_INFERENCE_TOKEN required to run uncached BFCL LLM rows.")
+                        print(f"[BFCL v3] Skipping {lslug}/{cat}: {len(todo)} uncached rows and no HF_INFERENCE_TOKEN.")
+                        continue
 
                     def _run_one(s):
                         resp = call_openai_sdk(
@@ -712,6 +851,153 @@ if RUN_BFCL_V3:
     print("Saved BFCL v3 Rust AST summaries ->", summary_path, "and", r_out)
 else:
     print("RUN_BFCL_V3=False; skipping BFCL v3.")
+"""
+    ),
+    _md("## 4b. BFCL v3 Micro-Batching Throughput & AST Parity Sweep (`B ∈ {1, 8, 32}`, Unfused vs. Fused)"),
+    _code(
+        """if RUN_BFCL_BATCH_SWEEP:
+    bfcl_out = RESULTS_DIR / "bfcl_v3"
+    bfcl_out.mkdir(parents=True, exist_ok=True)
+    batch_cats = {}
+    for cat in ("simple", "multiple", "irrelevance"):
+        loader = BFCLLoader(category=cat, token=HF_TOKEN or None)
+        batch_cats[cat] = list(loader.load())
+
+    batch_max = max(int(b) for b in BFCL_BATCH_SIZES)
+    batch_results = {}
+    for mcfg in SPANCALL_MODELS:
+        if not mcfg["enabled"]:
+            continue
+        slug = mcfg["slug"]
+        bundle_dir, rc_dict = CANDLE_BUNDLES[slug]
+
+        for mode_idx, fusion_mode in enumerate(FUSION_MODES):
+            is_fused = (fusion_mode == "fused")
+            if mode_idx > 0 and COOLDOWN_BETWEEN_MODES_S > 0:
+                time.sleep(COOLDOWN_BETWEEN_MODES_S)
+
+            proc, sock_path = start_rust_server(
+                RUST_SERVER_BIN, bundle_dir, f"{slug}_bfcl_batch", fused=is_fused, max_batch_size=batch_max
+            )
+            try:
+                resolver = RemoteResolver(
+                    unix_socket=sock_path,
+                    timeout_s=180.0,
+                    resolve_mode=str((rc_dict or {}).get("resolve_mode", "two_step")),
+                    min_joint_margin=(rc_dict or {}).get("min_joint_margin"),
+                    collapse_guard=bool((rc_dict or {}).get("collapse_guard", True)),
+                    prevent_param_collapse=bool((rc_dict or {}).get("prevent_param_collapse", True)),
+                )
+                for _ in range(3):
+                    _ = resolver.try_resolve_candidates([_WARMUP_TOOL], "Check order #W1001")
+
+                b1_preds = {}
+                for bsz in BFCL_BATCH_SIZES:
+                    bsz = int(bsz)
+                    for cat, samples in batch_cats.items():
+                        batch_lats = []
+                        preds_by_id = {}
+                        t_start = time.perf_counter()
+                        for i in range(0, len(samples), bsz):
+                            chunk = samples[i:i + bsz]
+                            req_items = [
+                                {
+                                    "tools": s.tools,
+                                    "utterance": s.utterance,
+                                    "recent_context": s.recent_context,
+                                    "now": s.current_time_iso,
+                                }
+                                for s in chunk
+                            ]
+                            t0 = time.perf_counter()
+                            res_list = resolver.resolve_candidates_batch(req_items)
+                            b_ms = (time.perf_counter() - t0) * 1000.0
+                            batch_lats.append(b_ms)
+                            per_item_ms = b_ms / max(len(chunk), 1)
+                            for s, res in zip(chunk, res_list):
+                                preds_by_id[s.sample_id] = {
+                                    "sample_id": s.sample_id,
+                                    "hit": bool(res.hit),
+                                    "tool_name": res.tool_name,
+                                    "payload": res.payload,
+                                    "confidence": float(getattr(res, "confidence", 0.0)),
+                                    "latency_ms": per_item_ms,
+                                }
+                        total_s = time.perf_counter() - t_start
+                        ev = evaluate_bfcl_predictions(samples, preds_by_id)
+                        req_per_s = len(samples) / max(total_s, 1e-6)
+                        ms_per_item = (total_s * 1000.0) / max(len(samples), 1)
+                        bl_sorted = sorted(batch_lats)
+                        batch_p50_ms = bl_sorted[len(bl_sorted) // 2] if bl_sorted else 0.0
+                        usd_per_1m = (RTX_PRO_4000_USD_HR / 3600.0) * (1_000_000.0 / max(req_per_s, 1e-6))
+                        if bsz == 1:
+                            b1_preds[cat] = preds_by_id
+                            parity_vs_b1 = 1.0
+                        elif cat in b1_preds:
+                            ref = b1_preds[cat]
+                            parity_vs_b1 = sum(
+                                1 for s in samples
+                                if ref.get(s.sample_id, {}).get("hit") == preds_by_id.get(s.sample_id, {}).get("hit")
+                                and ref.get(s.sample_id, {}).get("tool_name") == preds_by_id.get(s.sample_id, {}).get("tool_name")
+                                and ref.get(s.sample_id, {}).get("payload") == preds_by_id.get(s.sample_id, {}).get("payload")
+                            ) / max(len(samples), 1)
+                        else:
+                            parity_vs_b1 = None
+                        rec = {
+                            "n": len(samples),
+                            "batch_size": bsz,
+                            "fused": is_fused,
+                            "req_per_s": req_per_s,
+                            "ms_per_item": ms_per_item,
+                            "batch_p50_ms": batch_p50_ms,
+                            "usd_per_1m": usd_per_1m,
+                            "ast_accuracy": ev["accuracy"],
+                            "tool_accuracy": ev["tool_accuracy"],
+                            "parity_vs_b1": parity_vs_b1,
+                        }
+                        batch_results[(slug, fusion_mode, bsz, cat)] = rec
+                        print(
+                            f"  [Batch B={bsz:<2} | {fusion_mode:<7} | {slug} | {cat:<11}] "
+                            f"{req_per_s:6.1f} req/s | {ms_per_item:5.2f} ms/item | batch_p50={batch_p50_ms:5.1f}ms "
+                            f"| ${usd_per_1m:.2f}/1M | AST={ev['accuracy']*100:.1f}%"
+                        )
+            finally:
+                stop_server_proc(proc, sock_path)
+
+    batch_ab = {}
+    if "unfused" in FUSION_MODES and "fused" in FUSION_MODES:
+        print("\\n| Model | Split | B | Throughput req/s (U -> F) | ms/item (U -> F) | Batch p50 ms (U -> F) | $/1M (U -> F) | AST (U -> F) | Speedup |")
+        print("| :--- | :--- | ---: | :--- | :--- | :--- | :--- | :--- | ---: |")
+        for mcfg in SPANCALL_MODELS:
+            if not mcfg["enabled"]:
+                continue
+            slug = mcfg["slug"]
+            for cat in ("simple", "multiple", "irrelevance"):
+                for bsz in BFCL_BATCH_SIZES:
+                    bsz = int(bsz)
+                    u = batch_results.get((slug, "unfused", bsz, cat))
+                    f = batch_results.get((slug, "fused", bsz, cat))
+                    if not u or not f:
+                        continue
+                    sp = f["req_per_s"] / max(u["req_per_s"], 1e-6)
+                    batch_ab[f"{slug}:{cat}:B{bsz}"] = {"unfused": u, "fused": f, "speedup_throughput": sp}
+                    print(
+                        f"| `{slug}` | `{cat}` | {bsz} "
+                        f"| {u['req_per_s']:.1f} -> {f['req_per_s']:.1f} "
+                        f"| {u['ms_per_item']:.2f} -> {f['ms_per_item']:.2f} "
+                        f"| {u['batch_p50_ms']:.1f} -> {f['batch_p50_ms']:.1f} "
+                        f"| ${u['usd_per_1m']:.2f} -> ${f['usd_per_1m']:.2f} "
+                        f"| {u['ast_accuracy']*100:.1f}% -> {f['ast_accuracy']*100:.1f}% "
+                        f"| {sp:.2f}x |"
+                    )
+    else:
+        for (slug, fm, bsz, cat), rec in batch_results.items():
+            batch_ab[f"{slug}:{fm}:{cat}:B{bsz}"] = rec
+    batch_out = bfcl_out / "fusion_ab_bfcl_batch_summary.json"
+    batch_out.write_text(json.dumps(batch_ab, indent=2) + "\\n", encoding="utf-8")
+    print("Saved ->", batch_out)
+else:
+    print("RUN_BFCL_BATCH_SWEEP=False; skipping BFCL v3 micro-batching sweep.")
 """
     ),
     _md("## 5. τ²-bench via Rust `spancall-server` (Post-$H_1$ Gating + Multi-Run)"),

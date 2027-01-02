@@ -137,8 +137,15 @@ HF_DATASET_ID  = "convoicon/spancall"
 HF_EVAL_CONFIG = "v5_eval"
 EVAL_SPLITS    = ["hermes_eval", "hermes_test_ood_schema", "xlam_eval", "xlam_test_ood_schema"]
 
-# Switch between "v5_continual" and "v5_base"
-CHECKPOINT_SET = "v5_continual"
+# Switch between "v5_base" (main paper Tables 1–4) and "v5_continual" (Appendix Table 6)
+CHECKPOINT_SET = "v5_base"
+
+# Layer-fusion A/B toggle:
+#   ["unfused", "fused"] -> matched Unfused vs. Fused comparison (default)
+#   ["fused"]            -> fused-only run
+FUSION_MODES = ["unfused", "fused"]
+COOLDOWN_BETWEEN_MODES_S = 5.0
+FORCE_RERUN_RUST = False  # Set True to overwrite cached Rust prediction .jsonl files
 
 # Override compute type if desired:
 #   "int8_float16" | "int8_bfloat16" | "int8_float32" | "float16" | "bfloat16" | "float32" | "auto"
@@ -256,8 +263,10 @@ if HF_INFERENCE_TOKEN:
 
 print(
     "Splits:", EVAL_SPLITS,
+    "| Checkpoint set:", CHECKPOINT_SET,
+    "| Fusion modes:", FUSION_MODES,
     "| Results:", RESULTS_DIR,
-    "| compute_types (2 best):", RUST_COMPUTE_TYPES,
+    "| compute_types:", RUST_COMPUTE_TYPES,
 )
 """
     ),
@@ -403,12 +412,24 @@ def ensure_candle_bundle(mcfg: dict, compute_type: str = EFFECTIVE_COMPUTE_TYPE)
     return bundle_dir, rc_dict
 
 
-def start_rust_server(server_bin: Path, bundle_dir: Path, slug: str, compute_type: str = EFFECTIVE_COMPUTE_TYPE, startup_timeout_s: float = 90.0) -> tuple:
-    sock_path = Path(f"/tmp/spancall_{slug}_{compute_type}_{os.getpid()}.sock")
+def start_rust_server(
+    server_bin: Path,
+    bundle_dir: Path,
+    slug: str,
+    compute_type: str = EFFECTIVE_COMPUTE_TYPE,
+    fused: bool = True,
+    startup_timeout_s: float = 90.0,
+) -> tuple:
+    mode_tag = "fused" if fused else "unfused"
+    sock_path = Path(f"/tmp/spancall_{slug}_{compute_type}_{mode_tag}_{os.getpid()}.sock")
     if sock_path.exists():
         sock_path.unlink()
-    log_path = RESULTS_DIR / f"spancall_server_{slug}_{compute_type}.log"
+    log_path = RESULTS_DIR / f"spancall_server_{slug}_{compute_type}_{mode_tag}.log"
     log_fh = log_path.open("w", encoding="utf-8")
+    env = dict(os.environ)
+    env["SPANCALL_FUSED_CUDA"] = "1" if fused else "0"
+    env["SPANCALL_DISABLE_CUDA_FUSED"] = "0" if fused else "1"
+    env["SPANCALL_DISABLE_METAL_FUSED"] = "0" if fused else "1"
     cmd = [
         str(server_bin),
         "--model-dir", str(bundle_dir),
@@ -418,7 +439,7 @@ def start_rust_server(server_bin: Path, bundle_dir: Path, slug: str, compute_typ
         "--max-batch-size", str(MAX_BATCH_SIZE),
         "--max-batch-wait-ms", str(MAX_BATCH_WAIT_MS),
     ]
-    proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, text=True)
+    proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT, text=True, env=env)
     proc._log_path = log_path
     proc._log_fh = log_fh
     RUST_SERVER_PROCS.append(proc)
@@ -492,6 +513,7 @@ _WARMUP_TOOL = ToolDefinition(
 
 RUST_SERVER_BIN = build_rust_server_bin()
 SPANCALL_PREDS = {sp: {} for sp in EVAL_SPLITS}
+FUSION_PREDS = {}
 LATENCY_STATS = {}
 
 for ct in RUST_COMPUTE_TYPES:
@@ -499,76 +521,186 @@ for ct in RUST_COMPUTE_TYPES:
         if not mcfg["enabled"]:
             continue
         slug = mcfg["slug"]
-        run_slug = slug if ct == EFFECTIVE_COMPUTE_TYPE else f"{slug}__{ct}"
+        base_slug = slug if ct == EFFECTIVE_COMPUTE_TYPE else f"{slug}__{ct}"
         bundle_dir, rc_dict = ensure_candle_bundle(mcfg, compute_type=ct)
-        missing_splits = [
-            sp for sp in EVAL_SPLITS
-            if not (RESULTS_DIR / f"{sp}__{run_slug}.jsonl").is_file()
-            or sum(1 for _ in (RESULTS_DIR / f"{sp}__{run_slug}.jsonl").open()) != len(v5_eval_ds[sp])
-        ]
-        for sp in EVAL_SPLITS:
-            SPANCALL_PREDS[sp][run_slug] = RESULTS_DIR / f"{sp}__{run_slug}.jsonl"
-        if not missing_splits:
-            print(f"[Rust {ct}] {run_slug} already complete for all splits; skipping.")
-            continue
 
-        proc, sock_path = start_rust_server(RUST_SERVER_BIN, bundle_dir, f"{slug}_core", compute_type=ct)
-        try:
-            # First request on a cold GPU triggers CUDA NVRTC / PTX->SASS JIT compilation (>10s);
-            # use a generous 120s socket timeout so warmup never spuriously times out.
-            resolver = RemoteResolver(
-                unix_socket=sock_path,
-                timeout_s=120.0,
-                resolve_mode=str((rc_dict or {}).get("resolve_mode", "two_step")),
-                min_joint_margin=(rc_dict or {}).get("min_joint_margin"),
-                collapse_guard=bool((rc_dict or {}).get("collapse_guard", True)),
-                prevent_param_collapse=bool((rc_dict or {}).get("prevent_param_collapse", True)),
+        for mode_idx, fusion_mode in enumerate(FUSION_MODES):
+            is_fused = (fusion_mode == "fused")
+            run_slug = base_slug if is_fused else f"{base_slug}__unfused"
+            missing_splits = (
+                list(EVAL_SPLITS)
+                if FORCE_RERUN_RUST
+                else [
+                    sp for sp in EVAL_SPLITS
+                    if not (RESULTS_DIR / f"{sp}__{run_slug}.jsonl").is_file()
+                    or sum(1 for _ in (RESULTS_DIR / f"{sp}__{run_slug}.jsonl").open()) != len(v5_eval_ds[sp])
+                ]
             )
-            for _ in range(3):
-                _ = resolver.try_resolve_candidates([_WARMUP_TOOL], "Check order #W1001")
+            for sp in EVAL_SPLITS:
+                p_out = RESULTS_DIR / f"{sp}__{run_slug}.jsonl"
+                SPANCALL_PREDS[sp][run_slug] = p_out
+                FUSION_PREDS[(slug, ct, fusion_mode, sp)] = p_out
+            if not missing_splits:
+                print(f"[Rust {ct} | {fusion_mode}] {run_slug} already complete for all splits; skipping.")
+                continue
 
-            for sp in missing_splits:
-                pred_path = SPANCALL_PREDS[sp][run_slug]
-                samples = [UnifiedSample.from_hf_row(r) for r in v5_eval_ds[sp]]
-                lats = []
-                kv_hits = 0
-                with pred_path.open("w", encoding="utf-8") as fh:
-                    for s in tqdm(samples, desc=f"rust:{ct}:{slug}:{sp}"):
-                        t0 = time.perf_counter()
-                        res = resolver.try_resolve_candidates(
-                            s.tools, s.utterance, recent_context=s.recent_context, now=s.current_time_iso
-                        )
-                        wall_ms = (time.perf_counter() - t0) * 1000.0
-                        lats.append(wall_ms)
-                        feats = getattr(res, "features", None) or {}
-                        if feats.get("kv_cache_hit"):
-                            kv_hits += 1
-                        rec = {
-                            "sample_id": s.sample_id,
-                            "hit": bool(res.hit),
-                            "tool_name": res.tool_name,
-                            "payload": res.payload,
-                            "confidence": float(getattr(res, "confidence", 0.0)),
-                            "latency_ms": wall_ms,
-                        }
-                        fh.write(json.dumps(rec, ensure_ascii=False, default=str) + "\\n")
-                lats_s = sorted(lats)
-                LATENCY_STATS[f"{run_slug}:{sp}"] = {
-                    "compute_type": ct,
-                    "p50_ms": lats_s[len(lats_s) // 2],
-                    "p95_ms": lats_s[min(len(lats_s) - 1, int(0.95 * len(lats_s)))],
-                    "mean_ms": sum(lats_s) / max(len(lats_s), 1),
-                    "kv_cache_hit_rate": kv_hits / max(len(samples), 1),
-                }
-                st = LATENCY_STATS[f"{run_slug}:{sp}"]
-                print(f"  [Rust {ct:<12} | {slug} | {sp:<22}] p50={st['p50_ms']:.1f}ms p95={st['p95_ms']:.1f}ms mean={st['mean_ms']:.1f}ms kv_hit={st['kv_cache_hit_rate']*100:.1f}%")
-        except Exception:
-            _print_server_log_tail(proc)
-            raise
-        finally:
-            stop_server_proc(proc, sock_path)
+            if mode_idx > 0 and COOLDOWN_BETWEEN_MODES_S > 0:
+                print(f"  [cooldown] sleeping {COOLDOWN_BETWEEN_MODES_S:.1f}s before {fusion_mode} pass...")
+                time.sleep(COOLDOWN_BETWEEN_MODES_S)
+
+            proc, sock_path = start_rust_server(
+                RUST_SERVER_BIN, bundle_dir, f"{slug}_core", compute_type=ct, fused=is_fused
+            )
+            try:
+                # First request on a cold GPU triggers CUDA NVRTC / PTX->SASS JIT compilation (>10s);
+                # use a generous 120s socket timeout so warmup never spuriously times out.
+                resolver = RemoteResolver(
+                    unix_socket=sock_path,
+                    timeout_s=120.0,
+                    resolve_mode=str((rc_dict or {}).get("resolve_mode", "two_step")),
+                    min_joint_margin=(rc_dict or {}).get("min_joint_margin"),
+                    collapse_guard=bool((rc_dict or {}).get("collapse_guard", True)),
+                    prevent_param_collapse=bool((rc_dict or {}).get("prevent_param_collapse", True)),
+                )
+                for _ in range(3):
+                    _ = resolver.try_resolve_candidates([_WARMUP_TOOL], "Check order #W1001")
+
+                for sp in missing_splits:
+                    pred_path = SPANCALL_PREDS[sp][run_slug]
+                    samples = [UnifiedSample.from_hf_row(r) for r in v5_eval_ds[sp]]
+                    lats = []
+                    kv_hits = 0
+                    with pred_path.open("w", encoding="utf-8") as fh:
+                        for s in tqdm(samples, desc=f"rust:{ct}:{fusion_mode}:{slug}:{sp}"):
+                            t0 = time.perf_counter()
+                            res = resolver.try_resolve_candidates(
+                                s.tools, s.utterance, recent_context=s.recent_context, now=s.current_time_iso
+                            )
+                            wall_ms = (time.perf_counter() - t0) * 1000.0
+                            lats.append(wall_ms)
+                            feats = getattr(res, "features", None) or {}
+                            if feats.get("kv_cache_hit"):
+                                kv_hits += 1
+                            rec = {
+                                "sample_id": s.sample_id,
+                                "hit": bool(res.hit),
+                                "tool_name": res.tool_name,
+                                "payload": res.payload,
+                                "confidence": float(getattr(res, "confidence", 0.0)),
+                                "latency_ms": wall_ms,
+                            }
+                            fh.write(json.dumps(rec, ensure_ascii=False, default=str) + "\\n")
+                    lats_s = sorted(lats)
+                    LATENCY_STATS[f"{run_slug}:{sp}"] = {
+                        "compute_type": ct,
+                        "fused": is_fused,
+                        "p50_ms": lats_s[len(lats_s) // 2],
+                        "p95_ms": lats_s[min(len(lats_s) - 1, int(0.95 * len(lats_s)))],
+                        "mean_ms": sum(lats_s) / max(len(lats_s), 1),
+                        "kv_cache_hit_rate": kv_hits / max(len(samples), 1),
+                    }
+                    st = LATENCY_STATS[f"{run_slug}:{sp}"]
+                    print(
+                        f"  [Rust {ct:<8} | {fusion_mode:<7} | {slug} | {sp:<22}] "
+                        f"p50={st['p50_ms']:.1f}ms p95={st['p95_ms']:.1f}ms mean={st['mean_ms']:.1f}ms "
+                        f"kv_hit={st['kv_cache_hit_rate']*100:.1f}%"
+                    )
+            except Exception:
+                _print_server_log_tail(proc)
+                raise
+            finally:
+                stop_server_proc(proc, sock_path)
 
 (RESULTS_DIR / "rust_latency_comparison.json").write_text(json.dumps(LATENCY_STATS, indent=2) + "\\n", encoding="utf-8")
+"""
+    ),
+    _md("## 3b. Layer Fusion A/B Comparison (`Unfused` vs. `Fused` on Core Splits)"),
+    _code(
+        """from spancall.eval.toolcall.evaluator import ToolCallEvaluator as _FusionEvaluator
+
+
+def _lat_summary(rows: list) -> dict:
+    lats = sorted(float(r.get("latency_ms", 0.0)) for r in rows)
+    if not lats:
+        return {"mean_ms": 0.0, "p50_ms": 0.0, "p95_ms": 0.0}
+    return {
+        "mean_ms": sum(lats) / len(lats),
+        "p50_ms": lats[len(lats) // 2],
+        "p95_ms": lats[min(len(lats) - 1, int(0.95 * len(lats)))],
+    }
+
+
+FUSION_AB_CORE = {}
+if "unfused" in FUSION_MODES and "fused" in FUSION_MODES:
+    _fev = _FusionEvaluator()
+    print("| Model | Split | n | Ext. EM (U -> F) | FCR (U -> F) | All EM (U -> F) | Agreement | Mean ms (U -> F) | p50 ms (U -> F) | Speedup (Mean / p50) |")
+    print("| :--- | :--- | ---: | :--- | :--- | :--- | ---: | :--- | :--- | ---: |")
+    for ct in RUST_COMPUTE_TYPES:
+        for mcfg in SPANCALL_MODELS:
+            if not mcfg["enabled"]:
+                continue
+            slug = mcfg["slug"]
+            for sp in EVAL_SPLITS:
+                p_u = FUSION_PREDS.get((slug, ct, "unfused", sp))
+                p_f = FUSION_PREDS.get((slug, ct, "fused", sp))
+                if not p_u or not p_f or not p_u.is_file() or not p_f.is_file():
+                    continue
+                samples = [UnifiedSample.from_hf_row(r) for r in v5_eval_ds[sp]]
+                rows_u = [json.loads(l) for l in p_u.read_text(encoding="utf-8").splitlines() if l.strip()]
+                rows_f = [json.loads(l) for l in p_f.read_text(encoding="utf-8").splitlines() if l.strip()]
+                mu = _fev.evaluate(samples, rows_u)
+                mf = _fev.evaluate(samples, rows_f)
+                map_u = {str(r["sample_id"]): r for r in rows_u}
+                map_f = {str(r["sample_id"]): r for r in rows_f}
+                agree = sum(
+                    1 for s in samples
+                    if map_u.get(s.sample_id, {}).get("hit") == map_f.get(s.sample_id, {}).get("hit")
+                    and map_u.get(s.sample_id, {}).get("tool_name") == map_f.get(s.sample_id, {}).get("tool_name")
+                    and map_u.get(s.sample_id, {}).get("payload") == map_f.get(s.sample_id, {}).get("payload")
+                ) / max(len(samples), 1)
+                lu = _lat_summary(rows_u)
+                lf = _lat_summary(rows_f)
+                sp_mean = lu["mean_ms"] / max(lf["mean_ms"], 1e-6)
+                sp_p50 = lu["p50_ms"] / max(lf["p50_ms"], 1e-6)
+                entry = {
+                    "compute_type": ct,
+                    "n": len(samples),
+                    "agreement": agree,
+                    "unfused": {
+                        "exact_F": mu.metrics_by_stratum["F"]["exact_payload_match"],
+                        "param_f1_F": mu.metrics_by_stratum["F"]["param_f1"],
+                        "fcr_A": mu.metrics_by_stratum["A"]["stratum_a_wrong_call_rate"],
+                        "exact_all": mu.metrics_by_stratum["all"]["exact_payload_match"],
+                        **lu,
+                    },
+                    "fused": {
+                        "exact_F": mf.metrics_by_stratum["F"]["exact_payload_match"],
+                        "param_f1_F": mf.metrics_by_stratum["F"]["param_f1"],
+                        "fcr_A": mf.metrics_by_stratum["A"]["stratum_a_wrong_call_rate"],
+                        "exact_all": mf.metrics_by_stratum["all"]["exact_payload_match"],
+                        **lf,
+                    },
+                    "speedup_mean": sp_mean,
+                    "speedup_p50": sp_p50,
+                }
+                FUSION_AB_CORE[f"{slug}:{ct}:{sp}"] = entry
+                u, f = entry["unfused"], entry["fused"]
+                print(
+                    f"| `{slug}` | `{sp}` | {len(samples)} "
+                    f"| {u['exact_F']*100:.2f}% -> {f['exact_F']*100:.2f}% ({(f['exact_F']-u['exact_F'])*100:+.2f} pp) "
+                    f"| {u['fcr_A']*100:.2f}% -> {f['fcr_A']*100:.2f}% "
+                    f"| {u['exact_all']*100:.2f}% -> {f['exact_all']*100:.2f}% "
+                    f"| {agree*100:.2f}% "
+                    f"| {u['mean_ms']:.2f} -> {f['mean_ms']:.2f} "
+                    f"| {u['p50_ms']:.2f} -> {f['p50_ms']:.2f} "
+                    f"| {sp_mean:.2f}x / {sp_p50:.2f}x |"
+                )
+    (RESULTS_DIR / "fusion_ab_core_summary.json").write_text(
+        json.dumps(FUSION_AB_CORE, indent=2) + "\\n", encoding="utf-8"
+    )
+    print("Saved ->", RESULTS_DIR / "fusion_ab_core_summary.json")
+else:
+    print("Skipping A/B table (requires both 'unfused' and 'fused' in FUSION_MODES).")
 """
     ),
     _md("## 4. Matched LLM Baselines (Reuse Cached Preds or Run Live HF Inference)"),
@@ -808,7 +940,7 @@ with tarfile.open(bundle_path, "w:gz") as tar:
     tar.add(MANIFEST_PATH, arcname="v5_manifest.json")
     for sp, p in SUMMARY_FILES.items():
         tar.add(p, arcname=p.name)
-    for extra_name in ("router_v5_rust_summary.json", "rust_latency_comparison.json"):
+    for extra_name in ("router_v5_rust_summary.json", "rust_latency_comparison.json", "fusion_ab_core_summary.json"):
         ep = RESULTS_DIR / extra_name
         if ep.is_file():
             tar.add(ep, arcname=ep.name)

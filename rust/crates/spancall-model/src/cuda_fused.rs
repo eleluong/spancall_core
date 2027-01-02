@@ -313,6 +313,226 @@ extern "C" __global__ void geglu_f16(
     float gelu = 0.5f * a * (1.0f + erff(a * 0.7071067811865475f));
     out[out_idx] = f32_to_f16(gelu * b);
 }
+
+// x: [M, 2 * I] (f16) -> out: [M, I] (f16)
+extern "C" __global__ void swiglu_f16(
+    const unsigned short* __restrict__ x,
+    unsigned short* __restrict__ out,
+    int M,
+    int I
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int m = blockIdx.y;
+    if (m >= M || i >= I) return;
+    size_t in_idx = (size_t)m * (size_t)(2 * I) + (size_t)i;
+    size_t out_idx = (size_t)m * (size_t)I + (size_t)i;
+    float a = f16_to_f32(x[in_idx]);
+    float b = f16_to_f32(x[in_idx + (size_t)I]);
+    float silu = a / (1.0f + expf(-a));
+    out[out_idx] = f32_to_f16(silu * b);
+}
+
+__device__ __forceinline__ float block_reduce_sum_256(float val) {
+    __shared__ float s_warp[8];
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_xor_sync(0xffffffffU, val, offset);
+    }
+    if (lane == 0) s_warp[warp] = val;
+    __syncthreads();
+    float total = (threadIdx.x < 8) ? s_warp[threadIdx.x] : 0.0f;
+    if (warp == 0) {
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            total += __shfl_xor_sync(0xffffffffU, total, offset);
+        }
+        if (lane == 0) s_warp[0] = total;
+    }
+    __syncthreads();
+    return s_warp[0];
+}
+
+// x: [rows, D] (f16), w: [D] (f16) -> out: [rows, D] (f16)
+// Grid: (rows, 1, 1), Block: (256, 1, 1)
+extern "C" __global__ void rmsnorm_f16(
+    const unsigned short* __restrict__ x,
+    const unsigned short* __restrict__ w,
+    unsigned short* __restrict__ out,
+    int rows,
+    int D,
+    float eps
+) {
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    size_t base = (size_t)row * (size_t)D;
+    const unsigned short* x_row = x + base;
+    unsigned short* out_row = out + base;
+
+    float reg[8];
+    float sum_sq = 0.0f;
+    int k = 0;
+    for (int col = threadIdx.x; col < D; col += 256) {
+        float v = f16_to_f32(x_row[col]);
+        sum_sq += v * v;
+        if (k < 8) reg[k] = v;
+        ++k;
+    }
+    float total_sq = block_reduce_sum_256(sum_sq);
+    float inv_rms = rsqrtf(total_sq / (float)D + eps);
+
+    k = 0;
+    for (int col = threadIdx.x; col < D; col += 256) {
+        float v = (k < 8) ? reg[k] : f16_to_f32(x_row[col]);
+        float wv = f16_to_f32(w[col]);
+        out_row[col] = f32_to_f16(v * inv_rms * wv);
+        ++k;
+    }
+}
+
+// Bias-free LayerNorm: x: [rows, D] (f16), w: [D] (f16) -> out: [rows, D] (f16)
+// Grid: (rows, 1, 1), Block: (256, 1, 1)
+extern "C" __global__ void layernorm_f16(
+    const unsigned short* __restrict__ x,
+    const unsigned short* __restrict__ w,
+    unsigned short* __restrict__ out,
+    int rows,
+    int D,
+    float eps
+) {
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    size_t base = (size_t)row * (size_t)D;
+    const unsigned short* x_row = x + base;
+    unsigned short* out_row = out + base;
+
+    float reg[8];
+    float sum = 0.0f;
+    int k = 0;
+    for (int col = threadIdx.x; col < D; col += 256) {
+        float v = f16_to_f32(x_row[col]);
+        sum += v;
+        if (k < 8) reg[k] = v;
+        ++k;
+    }
+    float mean = block_reduce_sum_256(sum) / (float)D;
+
+    float sum_var = 0.0f;
+    k = 0;
+    for (int col = threadIdx.x; col < D; col += 256) {
+        float v = (k < 8) ? reg[k] : f16_to_f32(x_row[col]);
+        float diff = v - mean;
+        sum_var += diff * diff;
+        if (k < 8) reg[k] = diff;
+        ++k;
+    }
+    float inv_std = rsqrtf(block_reduce_sum_256(sum_var) / (float)D + eps);
+
+    k = 0;
+    for (int col = threadIdx.x; col < D; col += 256) {
+        float diff = (k < 8) ? reg[k] : (f16_to_f32(x_row[col]) - mean);
+        float wv = f16_to_f32(w[col]);
+        out_row[col] = f32_to_f16(diff * inv_std * wv);
+        ++k;
+    }
+}
+
+// Fused residual add + RMSNorm:
+// x: [rows, D] (f16), r: [rows, D] (f16), w: [D] (f16)
+// out: [2, rows, D] (f16) -> plane 0: x + r, plane 1: rmsnorm(x + r, w, eps)
+// Grid: (rows, 1, 1), Block: (256, 1, 1)
+extern "C" __global__ void add_rmsnorm_f16(
+    const unsigned short* __restrict__ x,
+    const unsigned short* __restrict__ r,
+    const unsigned short* __restrict__ w,
+    unsigned short* __restrict__ out,
+    int rows,
+    int D,
+    float eps
+) {
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    size_t plane = (size_t)rows * (size_t)D;
+    size_t base = (size_t)row * (size_t)D;
+    const unsigned short* x_row = x + base;
+    const unsigned short* r_row = r + base;
+    unsigned short* sum_row = out + base;
+    unsigned short* norm_row = out + plane + base;
+
+    float reg[8];
+    float sum_sq = 0.0f;
+    int k = 0;
+    for (int col = threadIdx.x; col < D; col += 256) {
+        float s = f16_to_f32(x_row[col]) + f16_to_f32(r_row[col]);
+        sum_row[col] = f32_to_f16(s);
+        sum_sq += s * s;
+        if (k < 8) reg[k] = s;
+        ++k;
+    }
+    float total_sq = block_reduce_sum_256(sum_sq);
+    float inv_rms = rsqrtf(total_sq / (float)D + eps);
+
+    k = 0;
+    for (int col = threadIdx.x; col < D; col += 256) {
+        float s = (k < 8) ? reg[k] : (f16_to_f32(x_row[col]) + f16_to_f32(r_row[col]));
+        float wv = f16_to_f32(w[col]);
+        norm_row[col] = f32_to_f16(s * inv_rms * wv);
+        ++k;
+    }
+}
+
+// Fused residual add + bias-free LayerNorm:
+// x: [rows, D] (f16), r: [rows, D] (f16), w: [D] (f16)
+// out: [2, rows, D] (f16) -> plane 0: x + r, plane 1: layernorm(x + r, w, eps)
+// Grid: (rows, 1, 1), Block: (256, 1, 1)
+extern "C" __global__ void add_layernorm_f16(
+    const unsigned short* __restrict__ x,
+    const unsigned short* __restrict__ r,
+    const unsigned short* __restrict__ w,
+    unsigned short* __restrict__ out,
+    int rows,
+    int D,
+    float eps
+) {
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    size_t plane = (size_t)rows * (size_t)D;
+    size_t base = (size_t)row * (size_t)D;
+    const unsigned short* x_row = x + base;
+    const unsigned short* r_row = r + base;
+    unsigned short* sum_row = out + base;
+    unsigned short* norm_row = out + plane + base;
+
+    float reg[8];
+    float sum = 0.0f;
+    int k = 0;
+    for (int col = threadIdx.x; col < D; col += 256) {
+        float s = f16_to_f32(x_row[col]) + f16_to_f32(r_row[col]);
+        sum_row[col] = f32_to_f16(s);
+        sum += s;
+        if (k < 8) reg[k] = s;
+        ++k;
+    }
+    float mean = block_reduce_sum_256(sum) / (float)D;
+
+    float sum_var = 0.0f;
+    k = 0;
+    for (int col = threadIdx.x; col < D; col += 256) {
+        float s = (k < 8) ? reg[k] : (f16_to_f32(x_row[col]) + f16_to_f32(r_row[col]));
+        float diff = s - mean;
+        sum_var += diff * diff;
+        if (k < 8) reg[k] = diff;
+        ++k;
+    }
+    float inv_std = rsqrtf(block_reduce_sum_256(sum_var) / (float)D + eps);
+
+    k = 0;
+    for (int col = threadIdx.x; col < D; col += 256) {
+        float diff = (k < 8) ? reg[k] : ((f16_to_f32(x_row[col]) + f16_to_f32(r_row[col])) - mean);
+        float wv = f16_to_f32(w[col]);
+        norm_row[col] = f32_to_f16(diff * inv_std * wv);
+        ++k;
+    }
+}
 "#;
 
 static FUSED_PTX_SRC: OnceLock<std::result::Result<String, String>> = OnceLock::new();
@@ -722,27 +942,29 @@ pub fn fused_scale_mask_softmax_f16(
     }
 }
 
-struct GegluOp;
+struct GateActOp {
+    kernel_name: &'static str,
+}
 
-impl CustomOp1 for GegluOp {
+impl CustomOp1 for GateActOp {
     fn name(&self) -> &'static str {
-        "spancall_fused_geglu_f16"
+        self.kernel_name
     }
 
     fn cpu_fwd(&self, _: &CpuStorage, _: &Layout) -> Result<(CpuStorage, Shape)> {
-        candle_core::bail!("GegluOp only supports CUDA")
+        candle_core::bail!("{} only supports CUDA", self.kernel_name)
     }
 
     fn cuda_fwd(&self, storage: &CudaStorage, layout: &Layout) -> Result<(CudaStorage, Shape)> {
         if !layout.is_contiguous() {
-            candle_core::bail!("GegluOp expects contiguous input");
+            candle_core::bail!("{} expects contiguous input", self.kernel_name);
         }
         let dims = layout.dims();
         let last = *dims
             .last()
-            .ok_or_else(|| candle_core::Error::Msg("GegluOp expects rank >= 1".into()))?;
+            .ok_or_else(|| candle_core::Error::Msg("GateActOp expects rank >= 1".into()))?;
         if last % 2 != 0 {
-            candle_core::bail!("GegluOp expects even last dim, got {last}");
+            candle_core::bail!("GateActOp expects even last dim, got {last}");
         }
         let inter = last / 2;
         let m: usize = dims[..dims.len() - 1].iter().product();
@@ -753,7 +975,7 @@ impl CustomOp1 for GegluOp {
         let x_slice = storage.as_cuda_slice::<f16>()?.slice(layout.start_offset()..);
         let mut out = unsafe { dev.alloc::<f16>(m * inter)? };
         let func = dev.get_or_load_custom_func(
-            "geglu_f16",
+            self.kernel_name,
             FUSED_MODULE_NAME,
             compiled_ptx_src()?,
         )?;
@@ -770,7 +992,7 @@ impl CustomOp1 for GegluOp {
             launch.arg(&x_slice).arg(&mut out).arg(&m_i).arg(&i_i);
             launch
                 .launch(cfg)
-                .map_err(|e| candle_core::Error::Msg(format!("geglu_f16: {e}")))?;
+                .map_err(|e| candle_core::Error::Msg(format!("{}: {e}", self.kernel_name)))?;
         }
         Ok((
             CudaStorage::wrap_cuda_slice(out, dev.clone()),
@@ -782,7 +1004,234 @@ impl CustomOp1 for GegluOp {
 /// Fused `gelu_erf(a) * b` on F16 `[B, L, 2*I]` -> `[B, L, I]`.
 pub fn fused_geglu_f16(proj: &Tensor) -> Result<Tensor> {
     let proj_c = proj.contiguous()?;
-    proj_c.apply_op1_no_bwd(&GegluOp)
+    proj_c.apply_op1_no_bwd(&GateActOp { kernel_name: "geglu_f16" })
+}
+
+/// Fused `silu(a) * b` on F16 `[B, L, 2*I]` -> `[B, L, I]`.
+pub fn fused_swiglu_f16(proj: &Tensor) -> Result<Tensor> {
+    let proj_c = proj.contiguous()?;
+    proj_c.apply_op1_no_bwd(&GateActOp { kernel_name: "swiglu_f16" })
+}
+
+struct FusedNormOp {
+    kernel_name: &'static str,
+    eps: f32,
+}
+
+impl CustomOp2 for FusedNormOp {
+    fn name(&self) -> &'static str {
+        self.kernel_name
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("{} only supports CUDA", self.kernel_name)
+    }
+
+    fn cuda_fwd(
+        &self,
+        x_s: &CudaStorage,
+        x_l: &Layout,
+        w_s: &CudaStorage,
+        w_l: &Layout,
+    ) -> Result<(CudaStorage, Shape)> {
+        if !x_l.is_contiguous() || !w_l.is_contiguous() {
+            candle_core::bail!("{} expects contiguous inputs", self.kernel_name);
+        }
+        let dims = x_l.dims();
+        let d = *dims
+            .last()
+            .ok_or_else(|| candle_core::Error::Msg("FusedNormOp expects rank >= 1".into()))?;
+        let rows: usize = dims[..dims.len() - 1].iter().product();
+        let dev = &x_s.device;
+        let x_slice = x_s.as_cuda_slice::<f16>()?.slice(x_l.start_offset()..);
+        let w_slice = w_s.as_cuda_slice::<f16>()?.slice(w_l.start_offset()..);
+        let mut out = unsafe { dev.alloc::<f16>(rows * d)? };
+        let func = dev.get_or_load_custom_func(
+            self.kernel_name,
+            FUSED_MODULE_NAME,
+            compiled_ptx_src()?,
+        )?;
+        let cfg = LaunchConfig {
+            grid_dim: (rows.max(1) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let rows_i = rows as i32;
+        let d_i = d as i32;
+        let eps_f = self.eps;
+        unsafe {
+            let mut launch = func.builder();
+            launch
+                .arg(&x_slice)
+                .arg(&w_slice)
+                .arg(&mut out)
+                .arg(&rows_i)
+                .arg(&d_i)
+                .arg(&eps_f);
+            launch
+                .launch(cfg)
+                .map_err(|e| candle_core::Error::Msg(format!("{}: {e}", self.kernel_name)))?;
+        }
+        Ok((
+            CudaStorage::wrap_cuda_slice(out, dev.clone()),
+            Shape::from_dims(dims),
+        ))
+    }
+}
+
+/// Fused single-pass RMSNorm on CUDA F16 `[..., D]` with weight `[D]`.
+pub fn fused_rmsnorm_f16(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
+    let x_c = if x.is_contiguous() { x.clone() } else { x.contiguous()? };
+    let w_c = if weight.is_contiguous() { weight.clone() } else { weight.contiguous()? };
+    x_c.apply_op2_no_bwd(
+        &w_c,
+        &FusedNormOp {
+            kernel_name: "rmsnorm_f16",
+            eps: eps as f32,
+        },
+    )
+}
+
+/// Fused single-pass bias-free LayerNorm on CUDA F16 `[..., D]` with weight `[D]`.
+pub fn fused_layernorm_f16(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
+    let x_c = if x.is_contiguous() { x.clone() } else { x.contiguous()? };
+    let w_c = if weight.is_contiguous() { weight.clone() } else { weight.contiguous()? };
+    x_c.apply_op2_no_bwd(
+        &w_c,
+        &FusedNormOp {
+            kernel_name: "layernorm_f16",
+            eps: eps as f32,
+        },
+    )
+}
+
+struct FusedAddNormOp {
+    kernel_name: &'static str,
+    eps: f32,
+}
+
+impl CustomOp3 for FusedAddNormOp {
+    fn name(&self) -> &'static str {
+        self.kernel_name
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+        _: &CpuStorage,
+        _: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        candle_core::bail!("{} only supports CUDA", self.kernel_name)
+    }
+
+    fn cuda_fwd(
+        &self,
+        x_s: &CudaStorage,
+        x_l: &Layout,
+        r_s: &CudaStorage,
+        r_l: &Layout,
+        w_s: &CudaStorage,
+        w_l: &Layout,
+    ) -> Result<(CudaStorage, Shape)> {
+        if !x_l.is_contiguous() || !r_l.is_contiguous() || !w_l.is_contiguous() {
+            candle_core::bail!("{} expects contiguous inputs", self.kernel_name);
+        }
+        let dims = x_l.dims();
+        let d = *dims
+            .last()
+            .ok_or_else(|| candle_core::Error::Msg("FusedAddNormOp expects rank >= 1".into()))?;
+        let rows: usize = dims[..dims.len() - 1].iter().product();
+        let dev = &x_s.device;
+        let x_slice = x_s.as_cuda_slice::<f16>()?.slice(x_l.start_offset()..);
+        let r_slice = r_s.as_cuda_slice::<f16>()?.slice(r_l.start_offset()..);
+        let w_slice = w_s.as_cuda_slice::<f16>()?.slice(w_l.start_offset()..);
+        let mut out = unsafe { dev.alloc::<f16>(2 * rows * d)? };
+        let func = dev.get_or_load_custom_func(
+            self.kernel_name,
+            FUSED_MODULE_NAME,
+            compiled_ptx_src()?,
+        )?;
+        let cfg = LaunchConfig {
+            grid_dim: (rows.max(1) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let rows_i = rows as i32;
+        let d_i = d as i32;
+        let eps_f = self.eps;
+        unsafe {
+            let mut launch = func.builder();
+            launch
+                .arg(&x_slice)
+                .arg(&r_slice)
+                .arg(&w_slice)
+                .arg(&mut out)
+                .arg(&rows_i)
+                .arg(&d_i)
+                .arg(&eps_f);
+            launch
+                .launch(cfg)
+                .map_err(|e| candle_core::Error::Msg(format!("{}: {e}", self.kernel_name)))?;
+        }
+        let mut out_dims = Vec::with_capacity(dims.len() + 1);
+        out_dims.push(2);
+        out_dims.extend_from_slice(dims);
+        Ok((
+            CudaStorage::wrap_cuda_slice(out, dev.clone()),
+            Shape::from_dims(&out_dims),
+        ))
+    }
+}
+
+/// Fused residual add + RMSNorm on CUDA F16: returns `(x + residual, rmsnorm(x + residual))`.
+pub fn fused_add_rmsnorm_f16(
+    x: &Tensor,
+    residual: &Tensor,
+    weight: &Tensor,
+    eps: f64,
+) -> Result<(Tensor, Tensor)> {
+    let x_c = if x.is_contiguous() { x.clone() } else { x.contiguous()? };
+    let r_c = if residual.is_contiguous() { residual.clone() } else { residual.contiguous()? };
+    let w_c = if weight.is_contiguous() { weight.clone() } else { weight.contiguous()? };
+    let packed = x_c.apply_op3_no_bwd(
+        &r_c,
+        &w_c,
+        &FusedAddNormOp {
+            kernel_name: "add_rmsnorm_f16",
+            eps: eps as f32,
+        },
+    )?;
+    Ok((packed.get(0)?, packed.get(1)?))
+}
+
+/// Fused residual add + bias-free LayerNorm on CUDA F16: returns `(x + residual, layernorm(x + residual))`.
+pub fn fused_add_layernorm_f16(
+    x: &Tensor,
+    residual: &Tensor,
+    weight: &Tensor,
+    eps: f64,
+) -> Result<(Tensor, Tensor)> {
+    let x_c = if x.is_contiguous() { x.clone() } else { x.contiguous()? };
+    let r_c = if residual.is_contiguous() { residual.clone() } else { residual.contiguous()? };
+    let w_c = if weight.is_contiguous() { weight.clone() } else { weight.contiguous()? };
+    let packed = x_c.apply_op3_no_bwd(
+        &r_c,
+        &w_c,
+        &FusedAddNormOp {
+            kernel_name: "add_layernorm_f16",
+            eps: eps as f32,
+        },
+    )?;
+    Ok((packed.get(0)?, packed.get(1)?))
 }
 
 #[cfg(test)]
